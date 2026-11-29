@@ -398,7 +398,9 @@ class OneDriveStore:
         self.scopes = config["scopes"]
         self.refresh_token = refresh_token
         self.drive_id = drive_id
-        self.root_folder = root_folder or "AFM cells"
+        # one folder, never the drive's top
+        self.root_folder = (str(root_folder or "").strip().strip("/")
+                            or "AFM cells")
         self._token = None
         self._expires_at = 0.0
         self._root_id = None
