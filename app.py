@@ -33807,7 +33807,7 @@ def sc_figure(traces, clickable=False):
 # rows of each line drawn (rebuilt from the lines), what a click does, the
 # database's own boxes, and passing notes and undo history.
 SC_DB_SKIP = re.compile(
-    r"^((file|sent)\d+(_v\d+)?|chart.*|csv|clickdo|db_.*"
+    r"^((file|sent)\d+(_v\d+)?|chart.*|csv|clickdo|db_.*|cellsave|cellname"
     r"|hl_(col|dash|del|redo|show|txt)_.*|hl_\d+_v\d+"
     r"|(blp_clear|blp_last|blq10|blq25|blq5|pkreset|pkoff|satclr|unsend"
     r"|tobeat)\d+"
@@ -41371,15 +41371,19 @@ def cells_gallery(catalog):
                 st.caption(" · ".join(b for b in more if b)
                            or "nothing saved yet")
                 g1, g2 = st.columns(2)
-                g1.button("Open", key=f"cellsg_open_{cell}",
+                g1.button("🗂 See it", key=f"cellsg_open_{cell}",
                           on_click=cells_open_card, args=(cell,),
                           type="primary" if cell == s.get("db_cell")
                           else "secondary", **STRETCH,
-                          help="Its card, pictures and everything in it.")
-                g2.button("▶️ Continue", key=f"cellsg_go_{cell}",
+                          help="Stays here: its card, pictures, analyses, "
+                               "plots and raw files.")
+                g2.button("▶️ Load its work", key=f"cellsg_go_{cell}",
                           on_click=cells_resume, args=(cell,), **STRETCH,
-                          help="Back where you left it: the latest "
-                               "analysis of each tab put back on its tab.")
+                          disabled=not row["Analyses"],
+                          help="Goes to the tabs: the newest analysis and "
+                               "plot of each tab put back on it, to keep "
+                               "working." if row["Analyses"] else
+                          "Nothing saved in it yet.")
     if len(shown) > many:
         st.button(f"Show more ({len(shown) - many} more)",
                   key="cellsb_more", on_click=lambda: s.update(
@@ -41737,12 +41741,21 @@ class CellsUpload:
         return self._data
 
 
-def cells_files_to_beats(cell):
-    """💓 The chosen raw files of a cell read in Beat analysis, as if added
-    there, the tab opened and the cell the one saved in."""
+def cells_files_to_beats(cell, names):
+    """💓 Raw files of a cell read in Beat analysis, as if added there, the
+    tab opened and the cell the one saved in."""
     s = st.session_state
     store = cell_store()
-    names = list(s.get(f"cells_tobeats_{cell}") or [])
+    # what is open there already is not opened twice
+    here = {str(v.get("name")) for v in (s.get("_bt_sets") or {}).values()}
+    here |= set(s.get("_bt_files") or {})
+    names = [n for n in (names or []) if n not in here
+             and re.sub(r"\.[A-Za-z0-9]+$", "", n) not in here]
+    if not names:
+        s["db_cell"] = str(cell)
+        s["_app_toast"] = "💓 Those files are open here already."
+        app_open_tab("💓 Beat analysis")
+        return
     ups, failed = [], []
     for name in names:
         try:
@@ -41756,7 +41769,6 @@ def cells_files_to_beats(cell):
     bt_add_upload("_cells_tobeats")
     s.pop("_cells_tobeats", None)
     s["db_cell"] = str(cell)
-    s[f"cells_tobeats_{cell}"] = []
     s["_app_toast"] = (f"💓 {len(ups)} file{'s' if len(ups) != 1 else ''} "
                        f"of {cell} open here.")
     if failed:
@@ -41858,6 +41870,103 @@ def cells_every_beat_table(items):
                        key="cellsb_allcsv")
 
 
+# what a cell keeps as plots, apart from its analyses
+CELLS_PLOTS = ("stack", "series", "across")
+CELLS_READABLE = (".ibw", ".csv", ".txt", ".tsv", ".xlsx", ".xls", ".dat")
+
+
+def cells_load_items(cell, items):
+    """Several of a cell's saved items put back on their tabs at once (the
+    newest of each tab), the tab of the first opened; the cell becomes the
+    one saved in."""
+    s = st.session_state
+    store = cell_store()
+    opened, failed, seen = [], [], set()
+    for row in items:
+        kind, item_id = str(row.get("kind")), str(row.get("item_id"))
+        if kind in seen or kind not in CELL_OPENERS:
+            continue
+        seen.add(kind)
+        try:
+            record = store.load_item(cell, kind, item_id)
+            if record is None:
+                raise RuntimeError("not in OneDrive any more")
+            CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
+                               store.item_file(cell, k, i, rel))
+            opened.append((kind, record.get("name", item_id)))
+        except Exception as exc:
+            failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
+    s["db_cell"] = str(cell)
+    if not opened:
+        s["_cells_note"] = "⚠️ Could not open them: " + "; ".join(failed)
+        return
+    s["_cells_note"] = ("✅ Open: " + "; ".join(
+        f"{CELL_KINDS.get(k, k)} “{n}”" for k, n in opened)
+        + (". Not opened: " + "; ".join(failed) if failed else "."))
+    s["_app_toast"] = "📂 " + ", ".join(f"“{n}”" for _, n in opened)
+    app_open_tab(CELL_KINDS.get(opened[0][0]))
+
+
+def cells_items_panel(cell, rows, title, key, empty):
+    """A cell's analyses (or plots), each with its tab, date and 📂 to put
+    it back on its tab; ▶️ Load all puts back the newest of each tab."""
+    h1, h2 = st.columns([1.4, 1], vertical_alignment="center")
+    h1.markdown(f"**{title} ({len(rows)})**")
+    h2.button("▶️ Load all", key=f"cellsl_{key}", on_click=cells_load_items,
+              args=(cell, rows), disabled=not rows, **STRETCH,
+              help="The newest of each tab, put back on its tab.")
+    if not rows:
+        st.caption(f"None yet. {empty}")
+        return
+    for n, row in enumerate(rows[:30]):
+        kind = str(row.get("kind"))
+        i1, i2 = st.columns([4, 1], vertical_alignment="center")
+        when = str(row.get("saved_at") or "")[:16].replace("T", " ")
+        i1.markdown(f"{CELL_KIND_ICONS.get(kind, '•')} **{cells_md(row.get('name'))}**  \n"
+                    f"<span style='font-size:0.8rem;opacity:0.7'>"
+                    f"{html.escape(CELL_KINDS.get(kind, kind))} · {when}"
+                    "</span>", unsafe_allow_html=True)
+        i2.button("📂", key=f"cellsi_{key}_{n}", on_click=cells_open,
+                  args=(cell, kind, str(row.get("item_id"))),
+                  help=f"Open it on {CELL_KINDS.get(kind, kind)}, with its "
+                       "data and every setting.")
+    if len(rows) > 30:
+        st.caption(f"…and {len(rows) - 30} older ones (☁️ Database, "
+                   "📂 Browse).")
+
+
+def cells_files_panel(cell, files):
+    """📎 A cell's raw files: each opened in 💓 Beat analysis, or all of
+    them at once; more added."""
+    s = st.session_state
+    readable = [f["name"] for f in files
+                if str(f["name"]).lower().endswith(CELLS_READABLE)]
+    h1, h2 = st.columns([1.4, 1], vertical_alignment="center")
+    h1.markdown(f"**📎 Raw files ({len(files)})**")
+    h2.button("▶️ Load all", key="cellsl_files", on_click=cells_files_to_beats,
+              args=(cell, readable), disabled=not readable, **STRETCH,
+              help="Every AFM .ibw, CSV and TXT file in 💓 Beat analysis.")
+    if not files:
+        st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
+                   "added below.")
+    for n, f in enumerate(files[:40]):
+        i1, i2 = st.columns([4, 1], vertical_alignment="center")
+        name = cells_md(f["name"])
+        label = (f"[{name}]({cells_href(f['url'])})" if f.get("url")
+                 else name)
+        i1.markdown(f"📄 {label}  \n<span style='font-size:0.8rem;"
+                    f"opacity:0.7'>{f.get('size', 0) / 1e6:.2f} MB</span>",
+                    unsafe_allow_html=True)
+        if f["name"] in readable:
+            i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
+                      args=(cell, [f["name"]]),
+                      help="Open it in 💓 Beat analysis.")
+    st.file_uploader("Add files", accept_multiple_files=True,
+                     key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}")
+    st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
+              args=(cell,), **STRETCH)
+
+
 def cells_one(store, items):
     """🧫 One cell: its card, its pictures, everything saved in it (each
     opened again on its tab), its fitted moduli and its raw files; more of
@@ -41895,62 +42004,37 @@ def cells_one(store, items):
                   type="primary", on_click=cells_resume, args=(cell,),
                   help="The latest analysis saved from each tab put back "
                        "on its tab, to keep analysing.")
-    cells_card_box(store, cell)
-    with st.container(border=True):
-        cells_pictures_box(cell)
-    st.markdown(f"**🗄 Saved in it ({len(mine)})**")
+    if s.get(f"_cells_files_{cell}") is None:
+        try:
+            s[f"_cells_files_{cell}"] = store.cell_files(cell)
+        except Exception:
+            s[f"_cells_files_{cell}"] = []
+    files = s[f"_cells_files_{cell}"]
+    rows = (mine.sort_values("saved_at", ascending=False)
+            if "saved_at" in mine else mine).to_dict("records")
+    analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS]
+    plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
+    st.markdown("#### What is in it")
+    k1, k2, k3 = st.columns(3, gap="medium")
+    with k1.container(border=True):
+        cells_items_panel(cell, analyses, "🔬 Analyses", "analyses",
+                          "Beat analysis, AFM output, force curves, Fourier… "
+                          "saved from their tabs.")
+    with k2.container(border=True):
+        cells_items_panel(cell, plots, "📈 Plots", "plots",
+                          "Stack & compare, Series and 📊 Across cells "
+                          "plots saved in it.")
+    with k3.container(border=True):
+        cells_files_panel(cell, files)
     if not mine.empty and "analysed_by" in mine:
         names = sorted({str(v).strip() for v in mine["analysed_by"]
                         if str(v).strip() not in ("", "nan", "None")})
-        st.caption("Analysed by: " + (", ".join(names) if names
-                                       else "nobody named yet"))
-    if mine.empty:
-        st.caption("Nothing saved in this cell yet. Open an analysis tab "
-                   "(💓 Beat analysis, 🔬 AFM output analysis, …) with this "
-                   "cell chosen and save from ☁️ Database (bottom right) "
-                   "or the tab's 🗄 Cell database box.")
-    else:
-        shown = mine.copy()
-        shown.insert(0, "Tab", shown["kind"].map(
-            lambda k: CELL_KINDS.get(str(k), str(k))))
-        shown["saved_at"] = shown["saved_at"].astype(str).str[:16] \
-            .str.replace("T", " ")
-        if "analysed_by" not in shown:
-            shown["analysed_by"] = ""
-        keep = ["Tab", "name", "analysed_by", "saved_at", "notes"] + [
-            c for c in shown.columns if c not in (
-                "Tab", "name", "analysed_by", "saved_at", "notes",
-                "item_id", "cell", "kind", "onedrive_path", "folder_url",
-                "source", "file")
-            and shown[c].notna().any()]
-        st.dataframe(shown[keep].rename(columns={
-            "name": "Name", "analysed_by": "Analysed by",
-            "saved_at": "Saved", "notes": "Notes"}),
-            hide_index=True, **STRETCH)
-        rows = {f"{r['kind']}|{r['item_id']}": r
-                for r in mine.to_dict("records")}
-        o1, o2, o3 = st.columns([3, 1.2, 1], vertical_alignment="bottom")
-        o1.selectbox(
-            "Open", list(rows), key="cells_pick",
-            format_func=lambda k: (
-                f"{CELL_KINDS.get(str(rows[k]['kind']), rows[k]['kind'])}"
-                f" · {rows[k].get('name')} · "
-                f"{str(rows[k].get('saved_at', ''))[:16].replace('T', ' ')}"
-                + db_by(rows[k])))
-        row = rows.get(s.get("cells_pick")) or {}
-        if row:
-            o2.button("📂 Open on its tab", key="cellsb_open",
-                      type="primary", on_click=cells_open,
-                      args=(cell, str(row["kind"]), str(row["item_id"])),
-                      **STRETCH,
-                      help="Puts it back on its own tab, with its data "
-                           "and every setting.")
-            if str(row.get("folder_url") or "").startswith("http"):
-                o3.link_button("↗ Its folder", row["folder_url"],
-                               **STRETCH)
-        st.caption("➕ To add another analysis: open its tab with this "
-                   "cell chosen and save it from ☁️ Database (bottom "
-                   "right). 📊 Across cells compares it with the others.")
+        if names:
+            st.caption("Analysed by: " + ", ".join(names))
+    # then what the cell is: its card and its pictures
+    cells_card_box(store, cell)
+    with st.container(border=True):
+        cells_pictures_box(cell)
     # its fitted moduli, when the 🧮 Fitting tab saved it
     fitted = db_fitted()
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
@@ -41960,40 +42044,6 @@ def cells_one(store, items):
             st.dataframe(one.drop(columns=[c for c in (
                 "onedrive_path", "video_url") if c in one.columns]),
                 hide_index=True, **STRETCH)
-    st.markdown("**📎 The cell's raw files**")
-    if s.get(f"_cells_files_{cell}") is None:
-        try:
-            s[f"_cells_files_{cell}"] = store.cell_files(cell)
-        except Exception:
-            s[f"_cells_files_{cell}"] = []
-    files = s[f"_cells_files_{cell}"]
-    if files:
-        st.markdown("\n".join(
-            f"- [{cells_md(f['name'])}]({cells_href(f['url'])}) · "
-            f"{f['size'] / 1e6:.2f} MB" if f.get("url")
-            else f"- {cells_md(f['name'])}" for f in files))
-        readable = [f["name"] for f in files if str(f["name"]).lower()
-                    .endswith((".ibw", ".csv", ".txt", ".tsv", ".xlsx",
-                               ".xls", ".dat"))]
-        if readable:
-            r1, r2 = st.columns([3, 1.4], vertical_alignment="bottom")
-            r1.multiselect("Open in 💓 Beat analysis", readable,
-                           key=f"cells_tobeats_{cell}",
-                           placeholder="choose files (AFM .ibw, CSV, TXT…)")
-            r2.button("💓 Open them there", key="cellsb_tobeats",
-                      type="primary", on_click=cells_files_to_beats,
-                      args=(cell,), **STRETCH,
-                      disabled=not s.get(f"cells_tobeats_{cell}"),
-                      help="Read in Beat analysis as if added there; this "
-                           "cell is the one saved in.")
-    else:
-        st.caption("None yet.")
-    f1, f2 = st.columns([3, 1], vertical_alignment="bottom")
-    f1.file_uploader("Add files to this cell (force files, AFM files, "
-                     "anything…)", accept_multiple_files=True,
-                     key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}")
-    f2.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
-              args=(cell,), **STRETCH)
     return cell
 
 
