@@ -507,8 +507,14 @@ class OneDriveStore:
     def ensure_folder(self, name, parent_path=""):
         """Create a folder if it is not already there; return its path."""
         path = f"{parent_path.strip('/')}/{name}".strip("/")
+        # a folder seen once is not asked about again (each lookup was a
+        # request: reading one saved file took three)
+        known = self.__dict__.setdefault("_folders_seen", set())
+        if path in known:
+            return path
         try:
             _request("GET", self._by_path(path), token=self.token())
+            known.add(path)
             return path
         except OneDriveError as exc:
             if "404" not in str(exc) and "not found" not in str(exc).lower():
@@ -523,6 +529,7 @@ class OneDriveStore:
                               else f"{parent}/children", name)
         except OneDriveError as exc:
             raise OneDriveError(f"{exc} (making the folder {path})") from exc
+        known.add(path)
         return path
 
     def _make_folder(self, children, name):
@@ -950,6 +957,30 @@ class OneDriveStore:
                     json.dumps(record, indent=2, default=str))
         self.append_to_items_index(record)
         return record
+
+    def delete_item(self, cell, kind, item_id):
+        """An analysis taken out of its cell: its folder to OneDrive's
+        recycle bin (from where it can be restored), its line out of the
+        list of analyses."""
+        folder = self._item_folder(cell, kind, item_id)
+        self.__dict__.setdefault("_folders_seen", set()).discard(folder)
+        try:
+            _request("DELETE", self._by_path(folder), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        frame = self.load_items_index()
+        if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+            gone = ((frame["item_id"].astype(str) == str(item_id))
+                    & (frame["cell"].astype(str) == str(cell))
+                    & (frame["kind"].astype(str) == str(kind)))
+            self._put_items_index(frame[~gone])
+
+    def delete_cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files to OneDrive's recycle bin."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        _request("DELETE", self._by_path(path), token=self.token())
 
     def load_item(self, cell, kind, item_id):
         """An analysis's record (item.json), or None."""
