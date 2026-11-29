@@ -11736,6 +11736,201 @@ def tab_open(cell, kind, item_ids):
         app_open_tab(CELL_KINDS.get(kind))
 
 
+# ---- the cells' names, files and cards, used by the tabs too
+# what a cell keeps as plots, apart from its analyses
+CELLS_PLOTS = ("stack", "series", "across", "figure")
+CELLS_READABLE = (".ibw", ".csv", ".txt", ".tsv", ".xlsx", ".xls", ".dat")
+
+
+def cells_md(text):
+    """A cell's ID as Markdown shows it as typed (no _ or * read as
+    italics)."""
+    return re.sub(r"([\\`*_{}\[\]()#+!|<>~])", r"\\\1", str(text))
+
+
+def cells_href(url):
+    """A link's address as Markdown and HTML take it whole (spaces and
+    brackets written out)."""
+    return (str(url).replace(" ", "%20").replace("(", "%28")
+            .replace(")", "%29"))
+
+
+def cells_ensure_card(store, cell, **fields):
+    """A card for a cell that has none, so it is listed in 🗂 All cells
+    from now on (with the date its ID holds); ``fields`` set on it."""
+    card = db_card(cell)
+    if not hasattr(store, "save_cell_info") or (card and not fields):
+        return
+    info = dict(card, cell=cell, **fields)
+    if not info.get("date") and hasattr(onedrive_store, "date_in_id"):
+        info["date"] = onedrive_store.date_in_id(cell)
+    store.save_cell_info(info)
+    db_cards(refresh=True)
+    for name, value in fields.items():
+        st.session_state[f"cellcard_{name}_{cell}"] = value
+
+
+class CellsUpload:
+    """A file of a cell, read from OneDrive, handed to a tab as if
+    uploaded there."""
+
+    def __init__(self, name, data):
+        self.name, self._data = name, data
+
+    def getvalue(self):
+        return self._data
+
+
+def cells_files_to_beats(cell, names):
+    """💓 Raw files of a cell read in Beat analysis, as if added there, the
+    tab opened and the cell the one saved in."""
+    s = st.session_state
+    store = cell_store()
+    # what is open there already is not opened twice
+    here = {str(v.get("name")) for v in (s.get("_bt_sets") or {}).values()}
+    here |= set(s.get("_bt_files") or {})
+    names = [n for n in (names or []) if n not in here
+             and re.sub(r"\.[A-Za-z0-9]+$", "", n) not in here]
+    if not names:
+        s["db_cell"] = str(cell)
+        s["_app_toast"] = "💓 Those files are open here already."
+        app_open_tab("💓 Beat analysis")
+        return
+    ups, failed = [], []
+    for name in names:
+        try:
+            ups.append(CellsUpload(name, store.cell_file(cell, name)))
+        except Exception as exc:
+            failed.append(f"{name}: {exc}")
+    if not ups:
+        s["_cells_note"] = "⚠️ Could not read them: " + "; ".join(failed)
+        return
+    s["_cells_tobeats"] = ups
+    bt_add_upload("_cells_tobeats")
+    s.pop("_cells_tobeats", None)
+    s["db_cell"] = str(cell)
+    s["_app_toast"] = (f"💓 {len(ups)} file{'s' if len(ups) != 1 else ''} "
+                       f"of {cell} open here.")
+    if failed:
+        s["_bt_note"] = "⚠️ Not read: " + "; ".join(failed)
+    app_open_tab("💓 Beat analysis")
+
+
+def tab_files_add(cell, kind):
+    """⬆️ Files added to the cell from a tab: a file of the same name
+    takes the old one's place in OneDrive."""
+    s = st.session_state
+    ups = s.get(f"tlf_up_{kind}_{int(s.get('_cells_upver', 0) or 0)}") or []
+    store = cell_store()
+    if not ups or store is None or not cell:
+        s["_tab_open_note"] = "⚠️ Choose the files first."
+        return
+    try:
+        store.add_cell_files(cell, {u.name: u.getvalue() for u in ups})
+        cells_ensure_card(store, cell)
+        s.pop(f"_cells_files_{cell}", None)
+        s["_tab_open_note"] = (
+            f"✅ {len(ups)} file{'s' if len(ups) != 1 else ''} in {cell} "
+            "now (one of the same name took the old one's place).")
+    except Exception as exc:
+        s["_tab_open_note"] = f"⚠️ Could not add them: {exc}"
+    s["_cells_upver"] = int(s.get("_cells_upver", 0) or 0) + 1
+
+
+def tab_files_delete(cell, kind, names):
+    """🗑 Confirmed: these raw files of the cell to OneDrive's recycle
+    bin."""
+    s = st.session_state
+    store = cell_store()
+    s.pop(f"_tab_del_{kind}", None)
+    gone, failed = [], []
+    for name in names:
+        try:
+            cells_delete_file(store, cell, name)
+            gone.append(name)
+        except Exception as exc:
+            failed.append(f"{name}: {exc}")
+    s.pop(f"_cells_files_{cell}", None)
+    s[f"tlf_{kind}_{cell}"] = []
+    s["_tab_open_note"] = (
+        (f"✅ 🗑 {len(gone)} file{'s' if len(gone) != 1 else ''} of {cell} "
+         "in OneDrive's recycle bin (onedrive.live.com → Recycle bin, to "
+         "restore). " if gone else "")
+        + ("⚠️ Not deleted: " + "; ".join(failed) if failed else ""))
+    if not gone:
+        s["_tab_open_note"] = "⚠️ Not deleted: " + "; ".join(failed)
+
+
+def tab_files_box(cell, kind):
+    """
+    📎 The cell's raw files, from any tab: opened in 💓 Beat analysis, and
+    more added (or one changed, by putting a file of the same name in).
+    """
+    s = st.session_state
+    store = cell_store()
+    if s.get(f"_cells_files_{cell}") is None:
+        try:
+            s[f"_cells_files_{cell}"] = store.cell_files(cell)
+        except Exception:
+            s[f"_cells_files_{cell}"] = []
+    files = s[f"_cells_files_{cell}"] or []
+    readable = [f["name"] for f in files
+                if str(f["name"]).lower().endswith(CELLS_READABLE)]
+    st.markdown(f"**📎 Its raw files ({len(files)})**")
+    pick = f"tlf_{kind}_{cell}"
+    if files:
+        every = [f["name"] for f in files]
+        chosen = [n for n in (s.get(pick) or []) if n in every]
+        if chosen != list(s.get(pick) or []):
+            s[pick] = chosen
+        f1, f2, f3 = st.columns([3, 1.4, 0.7],
+                                vertical_alignment="bottom")
+        f1.multiselect("Files", every, key=pick,
+                       placeholder="choose files (AFM .ibw, CSV, TXT…)",
+                       label_visibility="collapsed")
+        picked = list(s.get(pick) or [])
+        f2.button("💓 Open in Beat analysis", key=f"tlf_open_{kind}",
+                  on_click=cells_files_to_beats,
+                  args=(cell, [n for n in picked if n in readable]),
+                  disabled=not [n for n in picked if n in readable],
+                  **STRETCH,
+                  help="Read as recorded, beside what is already open "
+                       "there.")
+        f3.button("🗑", key=f"tlf_del_{kind}", disabled=not picked, **STRETCH,
+                  on_click=lambda: s.update(
+                      {f"_tab_del_{kind}": list(s.get(pick) or [])}),
+                  help="Delete the chosen files (to OneDrive's recycle "
+                       "bin, after you say yes).")
+        going = list(s.get(f"_tab_del_{kind}") or [])
+        if going:
+            with st.container(border=True):
+                st.warning("Delete " + ", ".join(cells_md(n)
+                                                 for n in going[:4])
+                           + (f" and {len(going) - 4} more" if len(going) > 4
+                              else "") + f" from {cell}? They go to "
+                           "OneDrive's recycle bin, where they can be "
+                           "restored.", icon="🗑")
+                y1, y2 = st.columns(2)
+                y1.button("🗑 Yes, delete them", key=f"tlf_yes_{kind}",
+                          type="primary", **STRETCH,
+                          on_click=tab_files_delete, args=(cell, kind, going))
+                y2.button("Keep them", key=f"tlf_no_{kind}", **STRETCH,
+                          on_click=lambda: s.pop(f"_tab_del_{kind}", None))
+        st.caption(" · ".join(f"[{cells_md(f['name'])}]"
+                              f"({cells_href(f['url'])})" if f.get("url")
+                              else cells_md(f["name"]) for f in files[:12])
+                   + ("…" if len(files) > 12 else ""))
+    else:
+        st.caption("None yet.")
+    u1, u2 = st.columns([3, 1.4], vertical_alignment="bottom")
+    u1.file_uploader("Add files to this cell, or change one (same name)",
+                     accept_multiple_files=True,
+                     key=f"tlf_up_{kind}_"
+                         f"{int(s.get('_cells_upver', 0) or 0)}")
+    u2.button("⬆️ Add them", key=f"tlf_add_{kind}", **STRETCH,
+              on_click=tab_files_add, args=(cell, kind))
+
+
 def tab_cell_pick(kind):
     st.session_state["db_cell"] = str(st.session_state.get(f"tlc_{kind}")
                                       or "")
@@ -11775,6 +11970,10 @@ def tab_cell_loader(kind):
         if not mine:
             c2.caption(f"Nothing from {CELL_KINDS.get(kind, kind)} saved in "
                        f"{cell or 'it'} yet.")
+            tab_files_box(cell, kind)
+            note = s.pop("_tab_open_note", None)
+            if note:
+                (st.success if note.startswith("✅") else st.warning)(note)
             return
         labels = {str(r["item_id"]): (
             f"{r.get('name')} · "
@@ -11806,9 +12005,11 @@ def tab_cell_loader(kind):
         b2.button(f"📂 Open {'these' if len(chosen) > 1 else 'this one'}",
                   key=f"tlb_pick_{kind}", **STRETCH, disabled=not chosen,
                   on_click=tab_open, args=(cell, kind, chosen))
+        st.divider()
+        tab_files_box(cell, kind)
         note = s.pop("_tab_open_note", None)
         if note:
-            st.warning(note)
+            (st.success if note.startswith("✅") else st.warning)(note)
 
 
 def video_from_cell(cell, name, folder):
@@ -41919,19 +42120,6 @@ def cells_new_card():
     s["cells_mode"] = CELLS_MODES[1]
 
 
-def cells_md(text):
-    """A cell's ID as Markdown shows it as typed (no _ or * read as
-    italics)."""
-    return re.sub(r"([\\`*_{}\[\]()#+!|<>~])", r"\\\1", str(text))
-
-
-def cells_href(url):
-    """A link's address as Markdown and HTML take it whole (spaces and
-    brackets written out)."""
-    return (str(url).replace(" ", "%20").replace("(", "%28")
-            .replace(")", "%29"))
-
-
 def cells_img(url, height, link="", video=False):
     """
     A picture from OneDrive as HTML: cropped to ``height`` pixels, so the
@@ -42150,21 +42338,6 @@ def cells_save_card(cell, names):
         s["_cells_note"] = f"✅ Saved {cell}'s card."
     except Exception as exc:
         s["_cells_note"] = f"⚠️ Could not save the card: {exc}"
-
-
-def cells_ensure_card(store, cell, **fields):
-    """A card for a cell that has none, so it is listed in 🗂 All cells
-    from now on (with the date its ID holds); ``fields`` set on it."""
-    card = db_card(cell)
-    if not hasattr(store, "save_cell_info") or (card and not fields):
-        return
-    info = dict(card, cell=cell, **fields)
-    if not info.get("date") and hasattr(onedrive_store, "date_in_id"):
-        info["date"] = onedrive_store.date_in_id(cell)
-    store.save_cell_info(info)
-    db_cards(refresh=True)
-    for name, value in fields.items():
-        st.session_state[f"cellcard_{name}_{cell}"] = value
 
 
 def cells_set_cover(cell, name):
@@ -42411,52 +42584,6 @@ def cells_pictures_box(cell):
               on_click=cells_add_pictures, args=(cell,), **STRETCH)
 
 
-class CellsUpload:
-    """A file of a cell, read from OneDrive, handed to a tab as if
-    uploaded there."""
-
-    def __init__(self, name, data):
-        self.name, self._data = name, data
-
-    def getvalue(self):
-        return self._data
-
-
-def cells_files_to_beats(cell, names):
-    """💓 Raw files of a cell read in Beat analysis, as if added there, the
-    tab opened and the cell the one saved in."""
-    s = st.session_state
-    store = cell_store()
-    # what is open there already is not opened twice
-    here = {str(v.get("name")) for v in (s.get("_bt_sets") or {}).values()}
-    here |= set(s.get("_bt_files") or {})
-    names = [n for n in (names or []) if n not in here
-             and re.sub(r"\.[A-Za-z0-9]+$", "", n) not in here]
-    if not names:
-        s["db_cell"] = str(cell)
-        s["_app_toast"] = "💓 Those files are open here already."
-        app_open_tab("💓 Beat analysis")
-        return
-    ups, failed = [], []
-    for name in names:
-        try:
-            ups.append(CellsUpload(name, store.cell_file(cell, name)))
-        except Exception as exc:
-            failed.append(f"{name}: {exc}")
-    if not ups:
-        s["_cells_note"] = "⚠️ Could not read them: " + "; ".join(failed)
-        return
-    s["_cells_tobeats"] = ups
-    bt_add_upload("_cells_tobeats")
-    s.pop("_cells_tobeats", None)
-    s["db_cell"] = str(cell)
-    s["_app_toast"] = (f"💓 {len(ups)} file{'s' if len(ups) != 1 else ''} "
-                       f"of {cell} open here.")
-    if failed:
-        s["_bt_note"] = "⚠️ Not read: " + "; ".join(failed)
-    app_open_tab("💓 Beat analysis")
-
-
 def cells_add_files(cell):
     s = st.session_state
     ups = s.get(f"cellsf_{int(s.get('_cells_upver', 0) or 0)}") or []
@@ -42549,11 +42676,6 @@ def cells_every_beat_table(items):
                        items.to_csv(index=False).encode("utf-8"),
                        file_name="cell_database.csv", mime="text/csv",
                        key="cellsb_allcsv")
-
-
-# what a cell keeps as plots, apart from its analyses
-CELLS_PLOTS = ("stack", "series", "across", "figure")
-CELLS_READABLE = (".ibw", ".csv", ".txt", ".tsv", ".xlsx", ".xls", ".dat")
 
 
 def cells_fig_open(record, fetch):
