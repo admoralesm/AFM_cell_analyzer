@@ -24465,6 +24465,7 @@ APP_TAB_LABELS = [
     # the cells first: where work starts, and is taken up again
     "🗂 Cells",
     "📊 Across cells",
+    "🖼 Figure for publication",
     "💓 Beat analysis",
     "🎬 Video: clip and analyze",
     "🔬 AFM output analysis",
@@ -24484,7 +24485,8 @@ APP_TAB_FRAGMENTS = {
     "💓 Beat analysis": "bt_tab", "🔬 AFM output analysis": "ai_tab",
     "📚 Stack & compare": "sc_stack", "🔗 Series": "sc_series",
     "🤝 Force and motion": "fm_tab", "〰 Fourier": "ft_tab",
-    "🗂 Cells": "cells_tab", "📊 Across cells": "xc_tab"}
+    "🗂 Cells": "cells_tab", "📊 Across cells": "xc_tab",
+    "🖼 Figure for publication": "pub_tab"}
 
 
 def app_tab_opened():
@@ -24518,13 +24520,14 @@ except TypeError:
 (
     tab_beats, tab_motion, tab_afm, tab_stack, tab_series, tab_fm,
     tab_fourier, tab_force, tab_igor, tab_fitting, tab_celldb, tab_across,
-    tab_video, tab_db,
+    tab_video, tab_db, tab_pub,
 ) = [dict(zip(APP_TAB_LABELS, _APP_TABS))[label] for label in (
     "💓 Beat analysis", "🎬 Video: clip and analyze",
     "🔬 AFM output analysis", "📚 Stack & compare", "🔗 Series",
     "🤝 Force and motion", "〰 Fourier", "📈 Single force curve",
     "🔧 Create force-ε file from ibw files", "🧮 Fitting", "🗂 Cells",
-    "📊 Across cells", "🎥 Compression video", "📋 Database")]
+    "📊 Across cells", "🎥 Compression video", "📋 Database",
+    "🖼 Figure for publication")]
 FITTING_TAB_NUMBER = APP_TAB_LABELS.index("🧮 Fitting") + 1
 
 
@@ -43538,6 +43541,381 @@ with tab_across:
     app_fragment(xc_tab, key="xc_tab")()
 
 
+
+# ====================================== 🖼 Figure for publication ==
+#
+# One figure of several panels (A, B, C…), each from anywhere: a figure
+# sent to a cell, a plot drawn on a tab now, or the data an analysis saved
+# (its beats, results, signal…) from as many cells as wanted, one line or
+# set of dots each. Laid out in a grid, lettered, one font, exported at a
+# size for a journal. Keys pub_*.
+
+PUB_SOURCES = ("📌 A figure sent to a cell", "🖌 A plot drawn on a tab now",
+               "📄 Data saved by analyses (several cells)")
+PUB_MODES = ("Lines", "Dots", "Lines and dots")
+PUB_PALETTE = CELL_COLORS
+
+
+def pub_items(kinds=None):
+    """Every saved analysis of every cell (of ``kinds``), newest first:
+    {"cell|kind|item_id": row}."""
+    items = db_items()
+    if items is None or items.empty or "kind" not in items:
+        return {}
+    rows = items
+    if kinds:
+        rows = rows[rows["kind"].astype(str).isin(kinds)]
+    if "saved_at" in rows:
+        rows = rows.sort_values("saved_at", ascending=False)
+    return {f"{r['cell']}|{r['kind']}|{r['item_id']}": r
+            for r in rows.to_dict("records")}
+
+
+def pub_label(row):
+    return (f"{row.get('cell')} · {CELL_KIND_ICONS.get(str(row.get('kind')), '')}"
+            f" {row.get('name')} · "
+            f"{str(row.get('saved_at') or '')[:10]}")
+
+
+def pub_files(key):
+    """The files an analysis saved (read once)."""
+    s = st.session_state
+    kept = s.setdefault("_pub_files", {})
+    if key not in kept:
+        cell, kind, item = key.split("|", 2)
+        try:
+            kept[key] = cell_store().item_files(cell, kind, item)
+        except Exception:
+            kept[key] = []
+    return kept[key]
+
+
+def pub_table(key, rel):
+    """One CSV an analysis saved, as a table (read once)."""
+    s = st.session_state
+    kept = s.setdefault("_pub_tables", {})
+    if (key, rel) not in kept:
+        cell, kind, item = key.split("|", 2)
+        try:
+            kept[(key, rel)] = pd.read_csv(io.BytesIO(
+                cell_store().item_file(cell, kind, item, rel)))
+        except Exception as exc:
+            kept[(key, rel)] = str(exc)
+    return kept[(key, rel)]
+
+
+def pub_figure_json(key):
+    """A figure sent to a cell (its figure.json), read once."""
+    s = st.session_state
+    kept = s.setdefault("_cells_figs", {})
+    cell, kind, item = key.split("|", 2)
+    if item not in kept:
+        try:
+            kept[item] = pio.from_json(cell_store().item_file(
+                cell, kind, item, "figure.json").decode("utf-8"))
+        except Exception as exc:
+            kept[item] = str(exc)
+    return kept[item]
+
+
+def pub_add(source):
+    s = st.session_state
+    panels = s.setdefault("_pub_panels", [])
+    s["_pub_n"] = int(s.get("_pub_n", 0) or 0) + 1
+    panels.append({"id": s["_pub_n"], "source": source})
+
+
+def pub_remove(pid):
+    s = st.session_state
+    s["_pub_panels"] = [p for p in s.get("_pub_panels") or []
+                        if p["id"] != pid]
+
+
+def pub_move(pid, step):
+    s = st.session_state
+    panels = list(s.get("_pub_panels") or [])
+    i = next((n for n, p in enumerate(panels) if p["id"] == pid), None)
+    j = None if i is None else i + step
+    if i is not None and 0 <= j < len(panels):
+        panels[i], panels[j] = panels[j], panels[i]
+        s["_pub_panels"] = panels
+
+
+def pub_panel_box(panel, letter):
+    """One panel's choices; -> (traces, x title, y title, log x, log y) or
+    None while it is not chosen yet."""
+    s = st.session_state
+    pid = panel["id"]
+    key = lambda name: f"pub_{name}_{pid}"  # noqa: E731
+    with st.container(border=True):
+        h1, h2, h3, h4 = st.columns([5, 0.6, 0.6, 0.6],
+                                    vertical_alignment="center")
+        h1.markdown(f"**{letter}** · {panel['source']}")
+        h2.button("↑", key=key("up"), on_click=pub_move, args=(pid, -1),
+                  help="Earlier in the figure.")
+        h3.button("↓", key=key("down"), on_click=pub_move, args=(pid, 1),
+                  help="Later in the figure.")
+        h4.button("✕", key=key("rm"), on_click=pub_remove, args=(pid,),
+                  help="Take this panel out.")
+        st.text_input("Panel title", key=key("title"),
+                      placeholder="(none)")
+        source = panel["source"]
+        if source == PUB_SOURCES[0]:
+            figs = pub_items(["figure"])
+            if not figs:
+                st.caption("No figure sent to a cell yet (☁️ Database → 📌 "
+                           "Send a figure, on any tab).")
+                return None
+            if s.get(key("fig")) not in figs:
+                s[key("fig")] = next(iter(figs))
+            st.selectbox("Figure", list(figs), key=key("fig"),
+                         format_func=lambda k: pub_label(figs[k]))
+            figure = pub_figure_json(s[key("fig")])
+            if isinstance(figure, str):
+                st.caption(f"Could not read it: {figure[:120]}")
+                return None
+            return pub_from_figure(figure)
+        if source == PUB_SOURCES[1]:
+            drawn = {}
+            for tab, figs in (s.get("_figs") or {}).items():
+                for name, (_k, figure) in figs.items():
+                    drawn[f"{tab or 'a tab'} · {name}"] = figure
+            if not drawn:
+                st.caption("Draw something on a tab first.")
+                return None
+            names = list(drawn)
+            if s.get(key("drawn")) not in names:
+                s[key("drawn")] = names[0]
+            st.selectbox("Plot", names, key=key("drawn"))
+            return pub_from_figure(drawn[s[key("drawn")]])
+        # data saved by analyses, from several cells
+        items = pub_items([k for k in CELL_KINDS
+                           if k not in ("figure", "across")])
+        if not items:
+            st.caption("No analysis saved in a cell yet.")
+            return None
+        chosen = [k for k in (s.get(key("items")) or []) if k in items]
+        if chosen != list(s.get(key("items")) or []):
+            s[key("items")] = chosen
+        st.multiselect("Analyses (any cells)", list(items), key=key("items"),
+                       format_func=lambda k: pub_label(items[k]),
+                       placeholder="choose one or more…",
+                       help="Each is one line (or set of dots) in this "
+                            "panel, named by its cell.")
+        chosen = list(s.get(key("items")) or [])
+        if not chosen:
+            return None
+        csvs = [f for f in pub_files(chosen[0]) if f.lower().endswith(".csv")]
+        names = sorted({f.split("/")[-1] for f in csvs})
+        if not names:
+            st.caption("That analysis saved no table.")
+            return None
+        if s.get(key("file")) not in names:
+            s[key("file")] = "beats.csv" if "beats.csv" in names else names[0]
+        f1, f2, f3, f4 = st.columns(4)
+        f1.selectbox("Table", names, key=key("file"),
+                     help="The same table of each analysis chosen.")
+        first = None
+        for rel in csvs:
+            if rel.split("/")[-1] == s[key("file")]:
+                first = pub_table(chosen[0], rel)
+                break
+        if not isinstance(first, pd.DataFrame) or first.empty:
+            st.caption("That table could not be read.")
+            return None
+        numeric = [c for c in first.columns if pd.to_numeric(
+            first[c], errors="coerce").notna().any()]
+        if len(numeric) < 1:
+            st.caption("No numbers in that table.")
+            return None
+        if s.get(key("x")) not in numeric:
+            s[key("x")] = numeric[0]
+        if s.get(key("y")) not in numeric:
+            s[key("y")] = numeric[1] if len(numeric) > 1 else numeric[0]
+        if s.get(key("mode")) not in PUB_MODES:
+            s[key("mode")] = PUB_MODES[0] if s[key("file")] == "data.csv" \
+                else PUB_MODES[2]
+        f2.selectbox("Across (x)", numeric, key=key("x"))
+        f3.selectbox("Up (y)", numeric, key=key("y"))
+        f4.selectbox("Drawn as", PUB_MODES, key=key("mode"))
+        traces = []
+        mode = {"Lines": "lines", "Dots": "markers",
+                "Lines and dots": "lines+markers"}[s[key("mode")]]
+        for n, item in enumerate(chosen):
+            row = items[item]
+            rels = [f for f in pub_files(item)
+                    if f.split("/")[-1] == s[key("file")]]
+            for rel in rels:
+                table = pub_table(item, rel)
+                if not isinstance(table, pd.DataFrame) or s[key("x")] not in \
+                        table or s[key("y")] not in table:
+                    continue
+                x = pd.to_numeric(table[s[key("x")]], errors="coerce")
+                y = pd.to_numeric(table[s[key("y")]], errors="coerce")
+                part = rel.split("/")[0] if "/" in rel else ""
+                name = f"{row['cell']} · {row.get('name')}" + (
+                    f" · {part[3:]}" if part else "")
+                colour = PUB_PALETTE[len(traces) % len(PUB_PALETTE)]
+                traces.append(go.Scatter(
+                    x=x, y=y, mode=mode, name=name,
+                    line=dict(color=colour, width=1.6),
+                    marker=dict(color=colour, size=6)))
+        return traces, s[key("x")], s[key("y")], False, False, {}
+
+
+def pub_from_figure(figure):
+    """A figure's traces and axis titles (and its own tick labels, a box
+    plot's groups, say), for a panel."""
+    layout = figure.layout
+    try:
+        xt, yt = layout.xaxis.title.text or "", layout.yaxis.title.text or ""
+        lx, ly = layout.xaxis.type == "log", layout.yaxis.type == "log"
+    except Exception:
+        xt = yt = ""
+        lx = ly = False
+    ticks = {}
+    for axis in ("xaxis", "yaxis"):
+        try:
+            own = getattr(layout, axis)
+            if own.tickvals is not None:
+                ticks[axis] = dict(tickvals=own.tickvals,
+                                   ticktext=own.ticktext)
+        except Exception:
+            pass
+    return (list(figure.data), xt, yt, lx, ly, ticks)
+
+
+def pub_compose(panels, made):
+    """The panels in one figure: a grid, each lettered, one font."""
+    from plotly.subplots import make_subplots
+
+    s = st.session_state
+    cols = int(s.get("pub_cols", 2) or 2)
+    rows = max(1, -(-len(made) // cols))
+    letters = [chr(65 + n) for n in range(len(made))]
+    titles = [f"<b>{letter}</b>  " + str(s.get(f"pub_title_{p['id']}") or "")
+              if s.get("pub_letters", True) else
+              str(s.get(f"pub_title_{p['id']}") or "")
+              for letter, p in zip(letters, panels)]
+    figure = make_subplots(rows=rows, cols=cols, subplot_titles=titles,
+                           horizontal_spacing=0.12, vertical_spacing=0.16)
+    seen = set()
+    for n, (traces, xt, yt, lx, ly, ticks) in enumerate(made):
+        r, c = n // cols + 1, n % cols + 1
+        for trace in traces:
+            trace = copy.deepcopy(trace)
+            name = getattr(trace, "name", None)
+            if name in seen:
+                trace.showlegend = False
+            seen.add(name)
+            try:
+                figure.add_trace(trace, row=r, col=c)
+            except Exception:
+                continue
+        figure.update_xaxes(title_text=xt, row=r, col=c,
+                            type="log" if lx else None)
+        figure.update_yaxes(title_text=yt, row=r, col=c,
+                            type="log" if ly else None)
+        if "xaxis" in ticks:
+            figure.update_xaxes(row=r, col=c, **ticks["xaxis"])
+        if "yaxis" in ticks:
+            figure.update_yaxes(row=r, col=c, **ticks["yaxis"])
+    size = int(s.get("pub_font", 14) or 14)
+    figure.update_layout(template="plotly_white",
+                         height=int(s.get("pub_h", 380) or 380) * rows,
+                         font=dict(size=size, color="black",
+                                   family="Arial, Helvetica, sans-serif"),
+                         legend=dict(orientation="h", y=-0.12 / rows),
+                         margin=dict(l=70, r=30, t=60, b=80),
+                         showlegend=bool(s.get("pub_legend", True)))
+    figure.update_annotations(font_size=size + 2)
+    for update in (figure.update_xaxes, figure.update_yaxes):
+        update(showline=True, linecolor="black", mirror=True,
+               ticks="outside", showgrid=False, tickcolor="black",
+               tickfont=dict(color="black"), title_font=dict(color="black"))
+    return figure
+
+
+def pub_tab():
+    s = st.session_state
+    st.caption("One figure of several panels (A, B, C…) for a paper or a "
+               "poster: each panel a figure sent to a cell, a plot drawn on "
+               "a tab, or the tables analyses saved, from as many cells as "
+               "you like. The 📷 on the figure downloads it (SVG to edit, "
+               "or PNG), at the size below.")
+    if cell_store() is None:
+        st.info("Connect OneDrive (☁️ Database, bottom right) to use what "
+                "the cells keep; plots drawn on the tabs work without it.",
+                icon="🖼")
+    a1, a2, a3 = st.columns(3)
+    for col, source in zip((a1, a2, a3), PUB_SOURCES):
+        col.button(f"➕ {source}", key=f"pubb_add_{PUB_SOURCES.index(source)}",
+                   on_click=pub_add, args=(source,), **STRETCH)
+    panels = list(s.get("_pub_panels") or [])
+    if not panels:
+        st.caption("Add a panel to start.")
+        return
+    left, right = st.columns([1, 1.6], gap="medium")
+    made, kept = [], []
+    with left:
+        for n, panel in enumerate(panels):
+            got = pub_panel_box(panel, chr(65 + n))
+            if got is not None:
+                made.append(got)
+                kept.append(panel)
+        with st.expander("⚙️ Layout and size", expanded=True):
+            l1, l2 = st.columns(2)
+            l1.number_input("Panels per row", 1, 4, key="pub_cols",
+                            value=None if "pub_cols" in s else 2)
+            l2.number_input("Height of a row (px)", 200, 1200, step=20,
+                            key="pub_h", value=None if "pub_h" in s else 380)
+            l3, l4 = st.columns(2)
+            l3.number_input("Font size", 6, 32, key="pub_font",
+                            value=None if "pub_font" in s else 14)
+            l4.number_input("Width to export (px)", 400, 4000, step=50,
+                            key="pub_w", value=None if "pub_w" in s else 1400)
+            l5, l6 = st.columns(2)
+            l5.toggle("Letters A, B, C…", key="pub_letters",
+                      value=s.get("pub_letters", True))
+            l6.toggle("Legend", key="pub_legend",
+                      value=s.get("pub_legend", True))
+    with right:
+        if not made:
+            st.caption("Choose what each panel shows, on the left.")
+            return
+        figure = pub_compose(kept, made)
+        width = int(s.get("pub_w", 1400) or 1400)
+        st.plotly_chart(figure, **STRETCH, key="pub_chart", config={
+            "displaylogo": False,
+            "toImageButtonOptions": {
+                "format": "svg", "filename": "figure",
+                "width": width, "height": figure.layout.height, "scale": 1}})
+        d1, d2 = st.columns(2)
+        d1.download_button("💾 The figure (HTML)", figure.to_html(
+            include_plotlyjs="cdn").encode("utf-8"), file_name="figure.html",
+            mime="text/html", key="pubb_html", **STRETCH)
+        cell = str(s.get("db_cell") or "")
+        if cell and cell_store() is not None:
+            if d2.button(f"📌 Keep it in {cell}", key="pubb_keep",
+                         **STRETCH, help="On the cell's page, among its "
+                                         "figures."):
+                try:
+                    db_save_item("figure", lambda n, nt: (
+                        {"source": "🖼 Figure for publication", "file": ""},
+                        {"figure.json": figure.to_json(),
+                         "plot.html": figure.to_html(include_plotlyjs="cdn")}),
+                        cell, "Figure for publication", "",
+                        str(s.get("db_analyst") or ""))
+                    st.success(f"✅ Kept in {cell}.")
+                except Exception as exc:
+                    st.error(f"Could not keep it: {exc}")
+
+
+with tab_pub:
+    section("Figure for publication: panels from any cells and tabs")
+    app_fragment(pub_tab, key="pub_tab")()
+
+
 # ================================================== ☁️ the floating menu ==
 #
 # The cell database from any tab, without scrolling to a tab's foot or
@@ -43551,6 +43929,10 @@ FDB_CSS = """<style>
   z-index: 999990; width: auto !important;}
 .st-key-fdb_open button {border-radius: 999px; padding: 0.5rem 1.05rem;
   box-shadow: 0 3px 14px rgba(0, 0, 0, 0.25); font-weight: 600;}
+.st-key-fdb_refresh_all {position: fixed; right: 1.1rem; bottom: 7.6rem;
+  z-index: 999990; width: auto !important;}
+.st-key-fdb_refresh_all button {border-radius: 999px; padding: 0.4rem 0.8rem;
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.2);}
 </style>"""
 
 
@@ -43871,6 +44253,24 @@ def fdb_button():
                          "is saved." if connected else
                          "not connected: how to connect.")):
         FDB_DIALOG()
+    st.button("🔄", key="fdb_refresh_all", on_click=app_refresh_all,
+              help="Read everything saved again, from OneDrive (what was "
+                   "made in another window or on another computer).")
+
+
+def app_refresh_all():
+    """🔄 Everything read again from OneDrive: the cells, what is saved,
+    the cards, pictures, figures and files; then the whole app."""
+    s = st.session_state
+    cells_read_again()
+    for key in ("_cells_figs", "_pub_files", "_pub_tables", "_db_mended"):
+        s.pop(key, None)
+    holder = od_holder()
+    if holder is not None:
+        holder["read_at"] = holder["cards_at"] = 0.0
+        holder.pop("mended", None)
+    s["_app_toast"] = "🔄 Read again from OneDrive."
+    st.rerun()
 
 
 if FDB_DIALOG is not None:
