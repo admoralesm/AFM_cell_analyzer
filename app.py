@@ -11605,6 +11605,251 @@ def db_lists_mended(store, holder):
         s["_db_read_error"] = f"the cells' folders, to list them: {exc}"
 
 
+
+# how long OneDrive's thumbnail links are taken as good (seconds)
+CELLS_PICTURES_FOR = 1200
+
+
+def db_cards(refresh=False):
+    """Every cell's card (cells_index.csv) as a frame of text; empty with
+    none yet, or with an onedrive_store.py too old to keep them. Shared by
+    every window like the list of saved items."""
+    s = st.session_state
+    store = cell_store()
+    if store is None or not hasattr(store, "load_cells_index"):
+        return pd.DataFrame()
+    if refresh or s.get("_db_cards") is None:
+        holder = od_holder()
+        shared = holder is not None and holder.get("store") is store
+        if (shared and not refresh and holder.get("cards") is not None
+                and time.time() - float(holder.get("cards_at") or 0.0)
+                < DB_SHARED_FOR):
+            s["_db_cards"] = holder["cards"].copy()
+        else:
+            try:
+                s["_db_cards"] = store.load_cells_index()
+            except Exception as exc:
+                s["_db_cards"] = pd.DataFrame()
+                s["_db_read_error"] = f"the list of cells: {exc}"
+            if shared:
+                holder.update(cards=s["_db_cards"].copy(),
+                              cards_at=time.time())
+    return s["_db_cards"]
+
+
+def db_card(cell):
+    """One cell's card as a dict ({} when it has none)."""
+    cards = db_cards()
+    if cards is None or cards.empty or "cell" not in cards:
+        return {}
+    mine = cards[cards["cell"].astype(str) == str(cell)]
+    return {} if mine.empty else {k: ("" if str(v) == "nan" else v)
+                                  for k, v in mine.iloc[-1].items()}
+
+
+def db_pictures(cells, refresh=False):
+    """{cell: its pictures} (store.cell_pictures), read for the cells not
+    read lately; OneDrive's thumbnail links last a while only."""
+    s = st.session_state
+    store = cell_store()
+    if store is None or not hasattr(store, "cell_pictures"):
+        return {}
+    kept = s.setdefault("_db_pics", {})
+    now = time.time()
+    need = [c for c in cells if refresh or c not in kept
+            or now - kept[c][0] > CELLS_PICTURES_FOR]
+    if need:
+        try:
+            found = store.cell_pictures(need)
+            s.pop("_db_pics_error", None)
+        except Exception as exc:
+            found = {}
+            s["_db_pics_error"] = str(exc)
+        for cell in need:
+            mine = found.get(cell, [])
+            # a photo just added has no thumbnail for a moment: read again
+            # in a minute or two, not in twenty
+            soon = any(p["kind"] == "image" and not p.get("thumb")
+                       for p in mine)
+            kept[cell] = (now - CELLS_PICTURES_FOR + 120 if soon else now,
+                          mine)
+    return {c: kept[c][1] for c in cells if c in kept}
+
+
+def db_fitted():
+    """The 🧮 Fitting tab's fitted cells (its index.csv), read once."""
+    s = st.session_state
+    if s.get("_cells_fitted") is None:
+        store = cell_store()
+        try:
+            s["_cells_fitted"] = store.load_index()
+        except Exception:
+            s["_cells_fitted"] = pd.DataFrame()
+    return s["_cells_fitted"]
+
+# ------------------------------------------- 📂 open from a cell, on a tab
+#
+# At the top of each analysis tab: a cell, what this tab saved in it
+# (newest first), opened here in one click; the latest at once.
+
+def tab_open(cell, kind, item_ids):
+    """📂 Saved items of a cell opened on their tab (the newest first)."""
+    rows = [{"kind": kind, "item_id": i} for i in item_ids]
+    if len(rows) == 1:
+        globals()["cells_open"](cell, kind, rows[0]["item_id"])
+    else:
+        # every one of them, not only the newest of the tab
+        store = cell_store()
+        s = st.session_state
+        done = []
+        for row in rows:
+            try:
+                record = store.load_item(cell, kind, row["item_id"])
+                CELL_OPENERS[kind](record, lambda rel, i=row["item_id"]:
+                                   store.item_file(cell, kind, i, rel))
+                done.append(record.get("name", row["item_id"]))
+            except Exception as exc:
+                s["_tab_open_note"] = f"⚠️ Not opened: {exc}"
+        s["db_cell"] = str(cell)
+        s["_app_toast"] = "📂 " + ", ".join(f"“{n}”" for n in done)
+        app_open_tab(CELL_KINDS.get(kind))
+
+
+def tab_cell_pick(kind):
+    st.session_state["db_cell"] = str(st.session_state.get(f"tlc_{kind}")
+                                      or "")
+
+
+def tab_cell_loader(kind):
+    """📂 Open from a cell: what this tab saved in a cell, newest first,
+    the latest opened in one click, or any of them, or (Beat analysis)
+    several at once."""
+    s = st.session_state
+    if cell_store() is None:
+        return
+    cells = list(db_cells())
+    cell = str(s.get("db_cell") or "")
+    items = db_items()
+    mine = []
+    if cell and items is not None and not items.empty and "cell" in items:
+        part = items[(items["cell"].astype(str) == cell)
+                     & (items["kind"].astype(str) == kind)]
+        if "saved_at" in part:
+            part = part.sort_values("saved_at", ascending=False)
+        mine = part.to_dict("records")
+    title = (f"📂 Open from a cell: {cell} ({len(mine)} saved here)" if cell
+             else "📂 Open from a cell")
+    with st.expander(title, expanded=False):
+        if not cells:
+            st.caption("No cell yet: make one in 🗂 Cells.")
+            return
+        if cell and cell not in cells:
+            cells = [cell] + cells
+        s[f"tlc_{kind}"] = cell if cell in cells else cells[0]
+        c1, c2 = st.columns([1.2, 2], vertical_alignment="bottom")
+        c1.selectbox("Cell", cells, key=f"tlc_{kind}",
+                     on_change=tab_cell_pick, args=(kind,),
+                     help="The cell every tab saves in and opens from.")
+        if not mine:
+            c2.caption(f"Nothing from {CELL_KINDS.get(kind, kind)} saved in "
+                       f"{cell or 'it'} yet.")
+            return
+        labels = {str(r["item_id"]): (
+            f"{r.get('name')} · "
+            f"{str(r.get('saved_at') or '')[:16].replace('T', ' ')}")
+            for r in mine}
+        ids = list(labels)
+        if kind == "beats":
+            key = f"tli_{kind}_{cell}"
+            if not isinstance(s.get(key), list) or not set(
+                    s.get(key) or []) <= set(ids):
+                s[key] = ids[:1]
+            c2.multiselect("Analyses (newest first)", ids, key=key,
+                           format_func=labels.get,
+                           help="Each opens as its own signals, beside "
+                                "what is on the tab.")
+            chosen = list(s.get(key) or [])
+        else:
+            key = f"tli_{kind}_{cell}"
+            if s.get(key) not in ids:
+                s[key] = ids[0]
+            c2.selectbox("Saved (newest first)", ids, key=key,
+                         format_func=labels.get)
+            chosen = [s[key]]
+        b1, b2 = st.columns(2)
+        b1.button(f"📂 Open the latest: {mine[0].get('name')}",
+                  key=f"tlb_last_{kind}", type="primary", **STRETCH,
+                  on_click=tab_open, args=(cell, kind, ids[:1]),
+                  help="As you left it: its data, every setting and mark.")
+        b2.button(f"📂 Open {'these' if len(chosen) > 1 else 'this one'}",
+                  key=f"tlb_pick_{kind}", **STRETCH, disabled=not chosen,
+                  on_click=tab_open, args=(cell, kind, chosen))
+        note = s.pop("_tab_open_note", None)
+        if note:
+            st.warning(note)
+
+
+def video_from_cell(cell, name, folder):
+    """🎬 A cell's video opened in the Video tab (and the compression
+    video), read once from OneDrive."""
+    s = st.session_state
+    try:
+        data = cell_store().cell_file(cell, name, folder)
+        destination = os.path.join(tempfile.gettempdir(),
+                                   f"afm_video_{onedrive_store.safe_name(name)}")
+        with open(destination, "wb") as f:
+            f.write(data)
+        s["video_path"], s["video_name"] = destination, name
+        s["video_track"] = None
+        s["video_saved_frame"] = s["video_saved_frame_index"] = None
+        try:
+            s["video_info"] = va.probe(destination)
+        except Exception:
+            s["video_info"] = None
+        s["db_cell"] = str(cell)
+        s["_app_toast"] = f"🎬 {name} of {cell}, open here."
+        app_open_tab("🎬 Video: clip and analyze")
+    except Exception as exc:
+        s["_tab_open_note"] = f"⚠️ Could not open the video: {exc}"
+
+
+def video_cell_loader():
+    """🎬 Open a cell's video here: the videos of the chosen cell."""
+    s = st.session_state
+    if cell_store() is None:
+        return
+    cell = str(s.get("db_cell") or "")
+    videos = [p for p in (db_pictures([cell]).get(cell, []) if cell else [])
+              if p.get("kind") == "video"]
+    with st.expander(f"📂 Open a cell's video: {cell or 'choose a cell'} "
+                     f"({len(videos)})"):
+        cells = list(db_cells())
+        if not cells:
+            st.caption("No cell yet: make one in 🗂 Cells.")
+            return
+        if cell and cell not in cells:
+            cells = [cell] + cells
+        s["tlc_video"] = cell if cell in cells else cells[0]
+        c1, c2, c3 = st.columns([1.2, 2, 1.2], vertical_alignment="bottom")
+        c1.selectbox("Cell", cells, key="tlc_video",
+                     on_change=tab_cell_pick, args=("video",))
+        if not videos:
+            c2.caption("No video in this cell yet (🗂 Cells → 🖼 Pictures "
+                       "adds one).")
+            return
+        names = [v["name"] for v in videos]
+        if s.get("tlv_name") not in names:
+            s["tlv_name"] = names[0]
+        c2.selectbox("Video", names, key="tlv_name")
+        chosen = next(v for v in videos if v["name"] == s["tlv_name"])
+        c3.button("🎬 Open it", key="tlb_video", type="primary", **STRETCH,
+                  on_click=video_from_cell,
+                  args=(cell, chosen["name"], chosen.get("folder", "")))
+        note = s.pop("_tab_open_note", None)
+        if note:
+            st.warning(note)
+
+
 def db_cells():
     db_items()
     return list(st.session_state.get("_db_cells") or [])
@@ -27576,6 +27821,7 @@ with tab_explore:
 
 with tab_motion:
     section("Video — track the cell, or clip the recording")
+    app_fragment(video_cell_loader)()
 
     if ct is None or TRACKING_ERROR:
         st.error(
@@ -30181,6 +30427,7 @@ def fc_cell_box(file_name=None, data=None):
 with tab_force:
     if not outdated_notice("force_curve.py") \
             and not outdated_notice("stack_compare.py"):
+        app_fragment(tab_cell_loader)("force")
         force_curve_tab()
 
 
@@ -32443,6 +32690,7 @@ def ai_time_figure(processed, units, tlabel):
 
 with tab_afm:
     section("AFM output analysis: 2D, 3D and the signal against time")
+    app_fragment(tab_cell_loader)("afm")
     if ai is None or AFM_IMAGE_ERROR:
         st.error("This tab needs **afm_images.py** beside app.py"
                  + (f" ({AFM_IMAGE_ERROR})." if AFM_IMAGE_ERROR else "."),
@@ -34485,6 +34733,7 @@ def sc_place_panel(place):
 
 with tab_stack:
     section("Stack & compare: files one above the other")
+    app_fragment(tab_cell_loader)("stack")
     if sc is None or STACK_ERROR:
         st.error("This tab needs **stack_compare.py** beside app.py"
                  + (f" ({STACK_ERROR})." if STACK_ERROR else "."), icon="🚫")
@@ -34493,6 +34742,7 @@ with tab_stack:
 
 with tab_series:
     section("Series: files one after another")
+    app_fragment(tab_cell_loader)("series")
     if sc is None or STACK_ERROR:
         st.error("This tab needs **stack_compare.py** beside app.py"
                  + (f" ({STACK_ERROR})." if STACK_ERROR else "."), icon="🚫")
@@ -39709,6 +39959,7 @@ def beat_tab():
 with tab_beats:
     _BEATS_LOADING.empty()
     section("Beat analysis: peaks, areas and energy per beat")
+    app_fragment(tab_cell_loader)("beats")
     if "afm_images.py" in OUTDATED:
         st.warning("**afm_images.py** on the server is older than app.py: "
                    "AFM .ibw files cannot be added here until the latest "
@@ -40525,6 +40776,7 @@ def fm_tab():
 with tab_fm:
     section("Force and motion: the AFM force and the cell's length change, "
             "beat by beat")
+    app_fragment(tab_cell_loader)("force_motion")
     if bta is None or BEAT_ERROR:
         st.error("This tab needs **beat_analysis.py** beside app.py.",
                  icon="🚫")
@@ -41174,6 +41426,7 @@ def fourier_tab():
 
 with tab_fourier:
     section("Fourier: the frequencies a signal is made of")
+    app_fragment(tab_cell_loader)("fourier")
     if ftr is None or FOURIER_ERROR:
         st.error("This tab needs **fourier.py** beside app.py"
                  + (f" ({FOURIER_ERROR})." if FOURIER_ERROR else "."),
@@ -41281,86 +41534,6 @@ CELL_KIND_ICONS["fitting"] = "🧮"
 CELLS_SORT = ("Newest first", "Oldest first", "ID, A to Z")
 CELLS_VIEW = ("🖼 Cards", "📋 Table")
 CELLS_PER_PAGE = 24
-# how long OneDrive's thumbnail links are taken as good (seconds)
-CELLS_PICTURES_FOR = 1200
-
-
-def db_cards(refresh=False):
-    """Every cell's card (cells_index.csv) as a frame of text; empty with
-    none yet, or with an onedrive_store.py too old to keep them. Shared by
-    every window like the list of saved items."""
-    s = st.session_state
-    store = cell_store()
-    if store is None or not hasattr(store, "load_cells_index"):
-        return pd.DataFrame()
-    if refresh or s.get("_db_cards") is None:
-        holder = od_holder()
-        shared = holder is not None and holder.get("store") is store
-        if (shared and not refresh and holder.get("cards") is not None
-                and time.time() - float(holder.get("cards_at") or 0.0)
-                < DB_SHARED_FOR):
-            s["_db_cards"] = holder["cards"].copy()
-        else:
-            try:
-                s["_db_cards"] = store.load_cells_index()
-            except Exception as exc:
-                s["_db_cards"] = pd.DataFrame()
-                s["_db_read_error"] = f"the list of cells: {exc}"
-            if shared:
-                holder.update(cards=s["_db_cards"].copy(),
-                              cards_at=time.time())
-    return s["_db_cards"]
-
-
-def db_card(cell):
-    """One cell's card as a dict ({} when it has none)."""
-    cards = db_cards()
-    if cards is None or cards.empty or "cell" not in cards:
-        return {}
-    mine = cards[cards["cell"].astype(str) == str(cell)]
-    return {} if mine.empty else {k: ("" if str(v) == "nan" else v)
-                                  for k, v in mine.iloc[-1].items()}
-
-
-def db_pictures(cells, refresh=False):
-    """{cell: its pictures} (store.cell_pictures), read for the cells not
-    read lately; OneDrive's thumbnail links last a while only."""
-    s = st.session_state
-    store = cell_store()
-    if store is None or not hasattr(store, "cell_pictures"):
-        return {}
-    kept = s.setdefault("_db_pics", {})
-    now = time.time()
-    need = [c for c in cells if refresh or c not in kept
-            or now - kept[c][0] > CELLS_PICTURES_FOR]
-    if need:
-        try:
-            found = store.cell_pictures(need)
-            s.pop("_db_pics_error", None)
-        except Exception as exc:
-            found = {}
-            s["_db_pics_error"] = str(exc)
-        for cell in need:
-            mine = found.get(cell, [])
-            # a photo just added has no thumbnail for a moment: read again
-            # in a minute or two, not in twenty
-            soon = any(p["kind"] == "image" and not p.get("thumb")
-                       for p in mine)
-            kept[cell] = (now - CELLS_PICTURES_FOR + 120 if soon else now,
-                          mine)
-    return {c: kept[c][1] for c in cells if c in kept}
-
-
-def db_fitted():
-    """The 🧮 Fitting tab's fitted cells (its index.csv), read once."""
-    s = st.session_state
-    if s.get("_cells_fitted") is None:
-        store = cell_store()
-        try:
-            s["_cells_fitted"] = store.load_index()
-        except Exception:
-            s["_cells_fitted"] = pd.DataFrame()
-    return s["_cells_fitted"]
 
 
 def cells_cover(card, pictures):
@@ -41928,6 +42101,12 @@ def cells_pictures_box(cell):
                             "text-overflow:ellipsis;white-space:nowrap' "
                             f"title='{html.escape(picture['name'], True)}'>"
                             f"{label}</div>", unsafe_allow_html=True)
+                if video:
+                    st.button("🎬 Open in the Video tab",
+                              key=f"cellsp_vid_{cell}_{start + n}",
+                              on_click=video_from_cell,
+                              args=(cell, picture["name"],
+                                    picture.get("folder", "")), **STRETCH)
                 here = cover is not None and cover["name"] == picture["name"]
                 st.button("⭐ Shown for the cell" if here
                           else "☆ Show for the cell",
@@ -42185,6 +42364,51 @@ def cells_load_items(cell, items):
     app_open_tab(CELL_TAB_OF.get(opened[0][0], CELL_KINDS.get(opened[0][0])))
 
 
+def cells_delete(cell, what):
+    """🗑 Confirmed: an analysis (or a raw file) of the cell to OneDrive's
+    recycle bin."""
+    s = st.session_state
+    store = cell_store()
+    s.pop("_cells_del", None)
+    try:
+        if what["type"] == "item":
+            store.delete_item(cell, what["kind"], what["item_id"])
+            db_items_stale()
+            for key in ("_opened_" + str(what["kind"]),):
+                if (s.get(key) or {}).get("item_id") == what["item_id"]:
+                    s.pop(key, None)
+        else:
+            store.delete_cell_file(cell, what["name"])
+            s.pop(f"_cells_files_{cell}", None)
+        s["_cells_note"] = (f"✅ 🗑 “{what['label']}” is in OneDrive's "
+                            "recycle bin (onedrive.live.com → Recycle bin, "
+                            "to restore it).")
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not delete it: {exc}"
+
+
+def cells_delete_ask(cell, what):
+    """🗑 pressed: asked once more before it goes."""
+    st.session_state["_cells_del"] = dict(what, cell=cell)
+
+
+def cells_delete_box(cell):
+    """The question before deleting: yes, or keep it."""
+    s = st.session_state
+    what = s.get("_cells_del")
+    if not what or what.get("cell") != cell:
+        return
+    with st.container(border=True):
+        st.warning(f"Delete “{what['label']}” from {cell}? It goes to "
+                   "OneDrive's recycle bin, where it can be restored.",
+                   icon="🗑")
+        y1, y2 = st.columns(2)
+        y1.button("🗑 Yes, delete it", key="cellsb_delyes", type="primary",
+                  on_click=cells_delete, args=(cell, what), **STRETCH)
+        y2.button("Keep it", key="cellsb_delno", **STRETCH,
+                  on_click=lambda: s.pop("_cells_del", None))
+
+
 def cells_items_panel(cell, rows, title, key, empty):
     """A cell's analyses (or plots), each with its tab, date and 📂 to put
     it back on its tab; ▶️ Load all puts back the newest of each tab."""
@@ -42198,7 +42422,7 @@ def cells_items_panel(cell, rows, title, key, empty):
         return
     for n, row in enumerate(rows[:30]):
         kind = str(row.get("kind"))
-        i1, i2 = st.columns([4, 1], vertical_alignment="center")
+        i1, i2, i3 = st.columns([4, 1, 1], vertical_alignment="center")
         when = str(row.get("saved_at") or "")[:16].replace("T", " ")
         i1.markdown(f"{CELL_KIND_ICONS.get(kind, '•')} **{cells_md(row.get('name'))}**  \n"
                     f"<span style='font-size:0.8rem;opacity:0.7'>"
@@ -42208,6 +42432,12 @@ def cells_items_panel(cell, rows, title, key, empty):
                   args=(cell, kind, str(row.get("item_id"))),
                   help=f"Open it on {CELL_KINDS.get(kind, kind)}, with its "
                        "data and every setting.")
+        i3.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
+                  args=(cell, {"type": "item", "kind": kind,
+                               "item_id": str(row.get("item_id")),
+                               "label": str(row.get("name"))}),
+                  help="Delete it (to OneDrive's recycle bin, after you "
+                       "say yes).")
     if len(rows) > 30:
         st.caption(f"…and {len(rows) - 30} older ones (☁️ Database, "
                    "📂 Browse).")
@@ -42230,7 +42460,7 @@ def cells_files_panel(cell, files):
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
     for n, f in enumerate(files[:40]):
-        i1, i2 = st.columns([4, 1], vertical_alignment="center")
+        i1, i2, i3 = st.columns([4, 1, 1], vertical_alignment="center")
         name = cells_md(f["name"])
         label = (f"[{name}]({cells_href(f['url'])})" if f.get("url")
                  else name)
@@ -42241,6 +42471,11 @@ def cells_files_panel(cell, files):
             i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
                       args=(cell, [f["name"]]),
                       help="Open it in 💓 Beat analysis.")
+        i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
+                  args=(cell, {"type": "file", "name": f["name"],
+                               "label": f["name"]}),
+                  help="Delete it (to OneDrive's recycle bin, after you "
+                       "say yes).")
     st.file_uploader("Add files", accept_multiple_files=True,
                      key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}")
     st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
@@ -42294,6 +42529,7 @@ def cells_one(store, items):
             if "saved_at" in mine else mine).to_dict("records")
     analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
+    cells_delete_box(cell)
     cells_figures(store, cell, rows)
     st.markdown("#### What is in it")
     k1, k2, k3 = st.columns(3, gap="medium")
