@@ -246,6 +246,36 @@ class OneDriveError(RuntimeError):
     """Raised with a message meant to be shown to the user as-is."""
 
 
+class _NoTokenElsewhere(urllib.request.HTTPRedirectHandler):
+    """
+    A redirect followed without the sign-in token when it leaves for
+    another host. Graph sends a file's content from a download address of
+    its own (a redirect); that address carries its own permission and can
+    refuse a request that also brings a token, so the file read as missing
+    and a list of what was saved came back empty.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc \
+                != urllib.parse.urlsplit(req.full_url).netloc:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_NoTokenElsewhere)
+
+
+def _missing(exc):
+    """Whether an error means the file is not there (not that it could not
+    be read)."""
+    text = str(exc).lower()
+    return "404" in text or "not found" in text or "itemnotfound" in text
+
+
 def _request(method, url, token=None, data=None, headers=None, timeout=60,
              raw=False):
     """
@@ -260,7 +290,7 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             body = response.read()
             if raw:
                 return body
@@ -368,7 +398,9 @@ class OneDriveStore:
         self.scopes = config["scopes"]
         self.refresh_token = refresh_token
         self.drive_id = drive_id
-        self.root_folder = root_folder or "AFM cells"
+        # one folder, never the drive's top
+        self.root_folder = (str(root_folder or "").strip().strip("/")
+                            or "AFM cells")
         self._token = None
         self._expires_at = 0.0
         self._root_id = None
@@ -477,7 +509,8 @@ class OneDriveStore:
             return path
         except OneDriveError as exc:
             if "404" not in str(exc) and "not found" not in str(exc).lower():
-                raise
+                raise OneDriveError(f"{exc} (looking for the folder {path})"
+                                    ) from exc
         parent = self._by_path(parent_path)
         try:
             # a folder's children by its path: root:/a/b:/children (without
@@ -858,7 +891,8 @@ class OneDriveStore:
 
     ITEM_FOLDERS = {"afm": "AFM output", "stack": "Stack",
                     "series": "Series", "beats": "Beat analysis",
-                    "fourier": "Fourier", "force": "Force curve"}
+                    "fourier": "Fourier", "force": "Force curve",
+                    "across": "Across cells"}
     ITEMS_FIRST = ["item_id", "cell", "kind", "name", "analysed_by",
                    "saved_at", "notes", "source", "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
@@ -898,6 +932,10 @@ class OneDriveStore:
         for need in ("cell", "kind", "item_id"):
             if not str(record.get(need, "")).strip():
                 raise OneDriveError(f"The analysis needs a {need}.")
+        # its folder's name in letters, digits, spaces, - and _ only:
+        # OneDrive can refuse a path with brackets and the like (400,
+        # Invalid request); its name is kept as typed
+        record = dict(record, item_id=plain_name(record["item_id"]))
         folder = self._item_folder(record["cell"], record["kind"],
                                    record["item_id"], make=True)
         self._write_files(folder, files)
@@ -932,7 +970,12 @@ class OneDriveStore:
         try:
             text = self._download(self.items_index_path()).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text))
-        except Exception:
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of saved "
+                                    "analyses)") from exc
+            return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
+        except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
         if "saved_at" in frame.columns:
             frame = frame.sort_values("saved_at", ascending=False)
@@ -976,12 +1019,23 @@ class OneDriveStore:
         item.json."""
         import pandas as pd
 
-        rows = []
-        for cell in self._children(self.cells_folder()):
+        rows, cards = [], []
+        cells = self.cells_folder()
+        for cell in self._children(cells):
             if "folder" not in cell:
                 continue
+            here = f"{cells}/{cell['name']}"
+            inside = {c["name"] for c in self._children(here)}
+            if "cell.json" in inside:
+                try:
+                    cards.append(json.loads(self._download(
+                        f"{here}/cell.json").decode("utf-8")))
+                except Exception:
+                    pass
             for kind, where in self.ITEM_FOLDERS.items():
-                base = f"{self.cells_folder()}/{cell['name']}/{where}"
+                if where not in inside:
+                    continue
+                base = f"{here}/{where}"
                 for item in self._children(base):
                     if "folder" not in item:
                         continue
@@ -991,7 +1045,28 @@ class OneDriveStore:
                     except Exception:
                         continue
                     rows.append(self.item_row(record))
+        if cards:
+            # the cards' list too, from each cell.json
+            frame = pd.DataFrame(cards)
+            for column in self.CELL_FIELDS:
+                if column not in frame:
+                    frame[column] = ""
+            self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                        frame[self.CELL_FIELDS].to_csv(index=False))
         return self._put_items_index(pd.DataFrame(rows))
+
+    def cell_folders(self):
+        """Every cell's folder in OneDrive (its name), the lists apart."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        names, url = [], f"{self._by_path(root)}:/children?$top=999"
+        while url:
+            try:
+                page = _request("GET", url, token=self.token())
+            except OneDriveError:
+                break
+            names += [c["name"] for c in page.get("value", []) if "folder" in c]
+            url = page.get("@odata.nextLink")
+        return names
 
     # ------------------------------------------------- a cell's card
     #
@@ -1017,7 +1092,12 @@ class OneDriveStore:
             text = self._download(self.cells_index_path()).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text), dtype=str,
                                 keep_default_na=False)
-        except Exception:
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of cells)"
+                                    ) from exc
+            return pd.DataFrame(columns=self.CELL_FIELDS)
+        except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=self.CELL_FIELDS)
         for column in self.CELL_FIELDS:
             if column not in frame.columns:
@@ -1131,6 +1211,8 @@ class OneDriveStore:
         frame = self.load_items_index()
         if "cell" in frame.columns:
             names |= {str(c) for c in frame["cell"].dropna() if str(c).strip()}
+        # every cell's folder too: a cell is there even when a list missed it
+        names |= {str(c) for c in self.cell_folders() if str(c).strip()}
         try:
             fitted = self.load_index()
             if "cell_id" in fitted.columns:
@@ -1343,6 +1425,12 @@ class OneDriveStore:
 # As with the cells, analysis.json is the source of truth and the index is
 # only a cache: it goes up last, so a save that fails half way leaves no
 # entry pointing at a folder with files missing.
+
+def plain_name(name):
+    """A folder name of letters, digits, spaces, '-', '.' and '_' only."""
+    text = re.sub(r"[^\w\- .]", "_", str(name), flags=re.UNICODE)
+    return re.sub(r"_+", "_", text).strip(" ._") or "untitled"
+
 
 def safe_name(name):
     """A name OneDrive accepts: the characters it refuses replaced."""
