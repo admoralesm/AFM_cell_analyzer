@@ -11542,6 +11542,7 @@ def db_items(refresh=False):
             s["_db_items"] = store.load_items_index()
             s["_db_cells"] = store.cell_names()
             s.pop("_db_read_error", None)
+            db_lists_mended(store, holder)
             if shared:
                 holder.update(items=s["_db_items"].copy(),
                               cells=list(s["_db_cells"]),
@@ -11552,6 +11553,46 @@ def db_items(refresh=False):
             s["_od_problem"] = f"could not read the database: {exc}"
             s["_db_read_error"] = f"the list of saved analyses: {exc}"
     return s["_db_items"]
+
+
+def db_lists_mended(store, holder):
+    """
+    A cell's folder in OneDrive that the lists do not know (a list lost
+    or never written): the lists of analyses and cards written again from
+    every cell's folder, once per app run, and read again.
+    """
+    s = st.session_state
+    if not hasattr(store, "rebuild_items_index") or s.get("_db_mended") \
+            or (holder or {}).get("mended"):
+        return
+    items = s.get("_db_items")
+    known = set()
+    if items is not None and "cell" in getattr(items, "columns", []):
+        known |= {str(c) for c in items["cell"].dropna()}
+    try:
+        cards = store.load_cells_index()
+        known |= {str(c) for c in cards.get("cell", [])}
+        folders = set(store.cell_folders()) if hasattr(store, "cell_folders") \
+            else set()
+    except Exception:
+        return
+    if not folders - {onedrive_store.safe_name(c) for c in known}:
+        return
+    s["_db_mended"] = True
+    if holder is not None:
+        holder["mended"] = True
+    try:
+        store.rebuild_items_index()
+        s["_db_items"] = store.load_items_index()
+        s["_db_cells"] = store.cell_names()
+        s["_db_cards"] = None
+        if holder is not None:
+            holder["cards_at"] = 0.0
+        s["_cells_note"] = ("✅ The lists of cells and analyses were written "
+                            "again from OneDrive's folders: everything saved "
+                            "shows again.")
+    except Exception as exc:
+        s["_db_read_error"] = f"the cells' folders, to list them: {exc}"
 
 
 def db_cells():
