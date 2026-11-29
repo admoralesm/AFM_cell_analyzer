@@ -29,6 +29,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
 import streamlit as st
 
 # ------------------------------------------------------ companion imports ---
@@ -11294,7 +11295,9 @@ CELL_KINDS = {"afm": "🔬 AFM output analysis", "stack": "📚 Stack & compare"
               "series": "🔗 Series", "beats": "💓 Beat analysis",
               "fourier": "〰 Fourier", "force": "📈 Single force curve",
               "force_motion": "🤝 Force and motion",
-              "across": "📊 Across cells"}
+              "across": "📊 Across cells", "figure": "📌 Figure"}
+# where an item of a kind opens, when not on the tab of its name
+CELL_TAB_OF = {"figure": "🗂 Cells"}
 DB_NEW_CELL = "➕ New cell…"
 
 
@@ -24280,6 +24283,76 @@ except TypeError:
 FITTING_TAB_NUMBER = APP_TAB_LABELS.index("🧮 Fitting") + 1
 
 
+# ---------------------------------------------- 📌 the figures drawn ----
+#
+# Every plotly figure a tab draws is kept (the latest, by its name) for the
+# tab it is on, so the ☁️ menu can send any of them to the cell, as part of
+# the cell's own page.
+
+FIG_KEEP = 25
+
+
+def fig_name(figure, key):
+    """A figure's name: its title, else its y axis's, else its key."""
+    try:
+        layout = figure.layout
+        title = layout.title.text or ""
+        if not title:
+            title = layout.yaxis.title.text or ""
+            x = layout.xaxis.title.text or ""
+            if title and x:
+                title = f"{title} against {x}"
+    except Exception:
+        title = ""
+    text = re.sub(r"<[^>]+>", " ", str(title or "")).strip()
+    return re.sub(r"\s+", " ", text) or str(key or "a figure")
+
+
+def fig_record(figure, key=None):
+    """A figure being drawn, kept for the tab drawing it."""
+    s = st.session_state
+    if figure is None or not hasattr(figure, "to_json"):
+        return
+    kept = s.setdefault("_figs", {}).setdefault(s.get("_fig_tab") or "", {})
+    name = fig_name(figure, key)
+    if name in kept and kept[name][0] != key and key:
+        name = f"{name} ({key})"
+    kept.pop(name, None)
+    kept[name] = (key, figure)
+    while len(kept) > FIG_KEEP:
+        kept.pop(next(iter(kept)))
+
+
+def fig_recorder():
+    """st.plotly_chart (and a column's) keeping each figure (fig_record)
+    before drawing it. Once per server."""
+    from streamlit.delta_generator import DeltaGenerator
+
+    if not getattr(DeltaGenerator.plotly_chart, "_app_records", False):
+        original = DeltaGenerator.plotly_chart
+
+        def plotly_chart(self, figure_or_data=None, *args, **kwargs):
+            try:
+                fig_record(figure_or_data, kwargs.get("key"))
+            except Exception:
+                pass
+            return original(self, figure_or_data, *args, **kwargs)
+
+        plotly_chart._app_records = True
+        DeltaGenerator.plotly_chart = plotly_chart
+    main = getattr(st, "_main", None)
+    if main is not None:
+        st.plotly_chart = main.plotly_chart
+
+
+try:
+    fig_recorder()
+except Exception:  # pragma: no cover - another Streamlit
+    pass
+# a whole run: the figures of the tabs that are not fragments drawn again
+st.session_state.setdefault("_figs", {})[""] = {}
+
+
 def app_fragment(func, key=None):
     """
     ``func`` (a tab's whole content, or a section of one) as a fragment: a
@@ -24300,7 +24373,18 @@ def app_fragment(func, key=None):
         if st.session_state.pop("_app_rerun_all", False) \
                 and app_running_alone():
             st.rerun()
-        return func(*args, **kwargs)
+        # 📌 the figures it draws, kept as this tab's (afresh when it is
+        # the whole tab)
+        s = st.session_state
+        label = {v: k for k, v in APP_TAB_FRAGMENTS.items()}.get(key)
+        before = s.get("_fig_tab")
+        if label:
+            s["_fig_tab"] = label
+            s.setdefault("_figs", {})[label] = {}
+        try:
+            return func(*args, **kwargs)
+        finally:
+            s["_fig_tab"] = before if label else s.get("_fig_tab")
 
     # its name and module are func's: what Streamlit tells fragments by
     body.__name__, body.__qualname__ = func.__name__, func.__qualname__
@@ -35269,6 +35353,79 @@ def bt_auto_out(sid, x, events):
     return reasons
 
 
+def bt_rh_key(t):
+    """A beat's name in the types said by hand: its time, rounded."""
+    return f"{float(t):.4f}"
+
+
+def bt_rh_manual_edit(sid, key):
+    """✋ The types typed in the table kept: by each beat's time, a blank
+    (or the automatic one) given back to the automatic sorting."""
+    s = st.session_state
+    table = s.get(f"_bt_rhtab_{sid}")
+    edits = (s.get(key) or {}).get("edited_rows") or {}
+    if table is None:
+        return
+    manual = dict(s.get(f"bt_rhman_{sid}") or {})
+    for row, change in edits.items():
+        if "By hand" not in change:
+            continue
+        row = int(row)
+        if row >= len(table):
+            continue
+        when = bt_rh_key(table.iloc[row]["_t"])
+        said = change["By hand"]
+        if said and said in bta.RHYTHMS and said != table.iloc[row][
+                "Automatic"]:
+            manual[when] = said
+        else:
+            manual.pop(when, None)
+    s[f"bt_rhman_{sid}"] = manual
+    app_rerun_fragment("bt_tab")
+
+
+def bt_rh_manual_box(sid, got):
+    """✋ Each beat's type said by hand, over the automatic sorting: a
+    phenomenon seen on the trace that the rules miss, or a beat they put
+    in the wrong type. Kept with the analysis when it is saved."""
+    s = st.session_state
+    rh = got.get("rhythm") or {}
+    beats = got.get("beats") or []
+    if not beats:
+        return
+    manual = s.get(f"bt_rhman_{sid}") or {}
+    auto = rh.get("auto") or rh.get("labels") or []
+    times = [bta.beat_time(b) for b in beats]
+    table = pd.DataFrame({
+        "Beat": np.arange(1, len(beats) + 1),
+        f"Time ({got['x_unit']})".replace(" ()", ""): [
+            float(f"{x:.4g}") for x in times],
+        "Automatic": list(auto),
+        "By hand": [manual.get(bt_rh_key(x), "") for x in times],
+        "_t": times})
+    s[f"_bt_rhtab_{sid}"] = table
+    with st.expander(f"✋ Mark beats by hand ({len(manual)} marked)",
+                     expanded=bool(manual)):
+        st.caption("Choose a beat's type in By hand to say what it is when "
+                   "the automatic sorting misses it (blank gives it back). "
+                   "Every count, plot and table here uses it, and it is "
+                   "saved with the analysis. A beat is found by its time, "
+                   "so a mark stays when other settings change.")
+        key = f"rhed_{sid}_{len(manual)}_{len(beats)}"
+        st.data_editor(
+            table.drop(columns=["_t"]), key=key, hide_index=True,
+            **STRETCH, height=min(36 * (len(table) + 1) + 4, 320),
+            disabled=[c for c in table.columns if c not in ("By hand",)],
+            column_config={"By hand": st.column_config.SelectboxColumn(
+                "By hand", options=[""] + list(bta.RHYTHMS),
+                help="What this beat is, by hand.")},
+            on_change=bt_rh_manual_edit, args=(sid, key))
+        if manual:
+            st.button("Clear every mark", key=f"btb_rhclear_{sid}",
+                      on_click=lambda: (s.update({f"bt_rhman_{sid}": {}}),
+                                        app_rerun_fragment("bt_tab")))
+
+
 def bt_classify(sid, beats):
     """🫀 What each of a signal's beats is (bta.classify_rhythm), by its
     settings (BT_RH_DEFAULTS; percentages here, fractions there)."""
@@ -35357,6 +35514,14 @@ def bt_analyse_fresh(sid, e_unit=None):
     bta.add_symmetry(beats, x, ys, base)
     # 🫀 what each beat is: regular, premature, after a pause, in a run…
     rhythm = bt_classify(sid, beats)
+    # ✋ then what was said by hand, beat by beat (by its time)
+    rhythm["auto"] = list(rhythm["labels"])
+    manual = s.get(f"bt_rhman_{sid}") or {}
+    if manual:
+        for i, beat in enumerate(beats):
+            said = manual.get(bt_rh_key(bta.beat_time(beat)))
+            if said in bta.RHYTHMS:
+                rhythm["labels"][i] = said
     fu = s[key("fu")]
     x_unit = bta.unit_of(xcol)
     y_unit = shown or bta.unit_of(ycol)
@@ -37378,6 +37543,7 @@ def bt_rhythm_box(sid, got):
             st.caption(note)
             if picked:
                 bt_pick_panel(picked, f"rh_{sid}")
+        bt_rh_manual_box(sid, got)
         with st.expander("What each type is, and how many"):
             st.markdown("\n".join(
                 f"- **{kind}**: {count[kind]} "
@@ -37609,7 +37775,8 @@ def bt_figure(got, clickable=False, peak_click=False):
 BT_DB_SETTINGS = ("x", "y", "sm", "bmode", "base", "hi", "lo", "minw",
                   "merge", "gap", "order", "fu", "k", "nz0", "nz1",
                   "nzmode", "nzval", "nzk", "ma", "mb", "tmode", "tk",
-                  "tpct", "minh", "skip0", "cut", *BT_RH_DEFAULTS)
+                  "tpct", "minh", "skip0", "cut", *BT_RH_DEFAULTS,
+                  "rhman")
 
 
 def bt_db_store():
@@ -41003,7 +41170,7 @@ def cells_open(cell, kind, item_id):
         return
     s["_app_toast"] = (f"📂 “{record.get('name', item_id)}” of {cell}, open "
                        "here.")
-    app_open_tab(CELL_KINDS.get(kind))
+    app_open_tab(CELL_TAB_OF.get(kind, CELL_KINDS.get(kind)))
 
 
 def cells_resume(cell):
@@ -41048,7 +41215,7 @@ def cells_resume(cell):
                         + (". Not opened: " + "; ".join(failed)
                            if failed else "."))
     s["_app_toast"] = f"▶️ {cell}, where you left it."
-    app_open_tab(CELL_KINDS.get(opened[0][0]))
+    app_open_tab(CELL_TAB_OF.get(opened[0][0], CELL_KINDS.get(opened[0][0])))
 
 
 # a tab's analyses in a cell, as a count on its card: the tab's emoji
@@ -41871,8 +42038,61 @@ def cells_every_beat_table(items):
 
 
 # what a cell keeps as plots, apart from its analyses
-CELLS_PLOTS = ("stack", "series", "across")
+CELLS_PLOTS = ("stack", "series", "across", "figure")
 CELLS_READABLE = (".ibw", ".csv", ".txt", ".tsv", ".xlsx", ".xls", ".dat")
+
+
+def cells_fig_open(record, fetch):
+    """📌 A figure sent to a cell: shown on its page in 🗂 Cells."""
+    s = st.session_state
+    s["cells_mode"] = CELLS_MODES[1]
+    s["_cells_fig_open"] = str(record.get("item_id") or "")
+
+
+CELL_OPENERS["figure"] = cells_fig_open
+
+
+def cells_figures(store, cell, rows):
+    """📌 The figures sent to the cell, drawn on its page, two to a row
+    (each read once from OneDrive)."""
+    s = st.session_state
+    figs = [r for r in rows if str(r.get("kind")) == "figure"]
+    if not figs:
+        return
+    kept = s.setdefault("_cells_figs", {})
+    first = s.pop("_cells_fig_open", None)
+    if first:
+        figs.sort(key=lambda r: str(r.get("item_id")) != first)
+    st.markdown(f"#### 📌 Figures ({len(figs)})")
+    many = int(s.get(f"_cells_figmany_{cell}", 4))
+    for start in range(0, min(len(figs), many), 2):
+        cols = st.columns(2)
+        for col, row in zip(cols, figs[start:start + 2]):
+            item = str(row.get("item_id"))
+            if item not in kept:
+                try:
+                    kept[item] = pio.from_json(store.item_file(
+                        cell, "figure", item, "figure.json").decode("utf-8"))
+                except Exception as exc:
+                    kept[item] = str(exc)
+            with col.container(border=True):
+                st.markdown(f"**{cells_md(row.get('name'))}**")
+                figure = kept[item]
+                if isinstance(figure, str):
+                    st.caption(f"Could not read it: {figure[:120]}")
+                else:
+                    st.plotly_chart(figure, **STRETCH,
+                                    key=f"cellsfig_{item}",
+                                    config={"displaylogo": False})
+                note = str(row.get("notes") or "")
+                if note not in ("", "nan"):
+                    st.caption(note)
+                st.caption(f"From {row.get('source') or 'a tab'} · "
+                           f"{str(row.get('saved_at'))[:16].replace('T', ' ')}")
+    if len(figs) > many:
+        st.button(f"Show all {len(figs)} figures", key=f"cellsb_figs_{cell}",
+                  on_click=lambda: s.update(
+                      {f"_cells_figmany_{cell}": len(figs)}))
 
 
 def cells_load_items(cell, items):
@@ -41904,7 +42124,7 @@ def cells_load_items(cell, items):
         f"{CELL_KINDS.get(k, k)} “{n}”" for k, n in opened)
         + (". Not opened: " + "; ".join(failed) if failed else "."))
     s["_app_toast"] = "📂 " + ", ".join(f"“{n}”" for _, n in opened)
-    app_open_tab(CELL_KINDS.get(opened[0][0]))
+    app_open_tab(CELL_TAB_OF.get(opened[0][0], CELL_KINDS.get(opened[0][0])))
 
 
 def cells_items_panel(cell, rows, title, key, empty):
@@ -41942,10 +42162,12 @@ def cells_files_panel(cell, files):
     readable = [f["name"] for f in files
                 if str(f["name"]).lower().endswith(CELLS_READABLE)]
     h1, h2 = st.columns([1.4, 1], vertical_alignment="center")
-    h1.markdown(f"**📎 Raw files ({len(files)})**")
+    h1.markdown(f"**📎 Raw files, as recorded ({len(files)})**")
     h2.button("▶️ Load all", key="cellsl_files", on_click=cells_files_to_beats,
               args=(cell, readable), disabled=not readable, **STRETCH,
-              help="Every AFM .ibw, CSV and TXT file in 💓 Beat analysis.")
+              help="Every AFM .ibw, CSV and TXT file in 💓 Beat analysis, "
+                   "from scratch (an analysis saved keeps your processing: "
+                   "open that instead to go on with it).")
     if not files:
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
@@ -42014,12 +42236,15 @@ def cells_one(store, items):
             if "saved_at" in mine else mine).to_dict("records")
     analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
+    cells_figures(store, cell, rows)
     st.markdown("#### What is in it")
     k1, k2, k3 = st.columns(3, gap="medium")
     with k1.container(border=True):
-        cells_items_panel(cell, analyses, "🔬 Analyses", "analyses",
-                          "Beat analysis, AFM output, force curves, Fourier… "
-                          "saved from their tabs.")
+        cells_items_panel(cell, analyses, "🔬 Analyses, processed", "analyses",
+                          "Your worked versions of the recordings (Beat "
+                          "analysis, AFM output, force curves, Fourier…): "
+                          "the baseline, peaks, beat types and marks by "
+                          "hand, as you left them.")
     with k2.container(border=True):
         cells_items_panel(cell, plots, "📈 Plots", "plots",
                           "Stack & compare, Series and 📊 Across cells "
@@ -42201,7 +42426,8 @@ def xc_kinds():
     kinds = []
     if items is not None and not items.empty and "kind" in items:
         saved = set(items["kind"].astype(str))
-        kinds = [k for k in CELL_KINDS if k in saved and k != "across"]
+        kinds = [k for k in CELL_KINDS if k in saved
+                 and k not in ("across", "figure")]
     fitted = db_fitted()
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         kinds.append(XC_FITTING)
@@ -42873,18 +43099,32 @@ def xc_tab():
                       "sample, cantilever, date), the cell, or who analysed "
                       "it.")
     group = dict(groups)[s["xc_group"]]
-    other = None
+    other, other_frame, okind = None, None, kind
     if view == XC_VIEWS[3]:
-        others = [p for p in params if p != column]
-        okey = f"xc_other_{kind}"
+        # the result across can come from another tab: cell by cell
+        if s.get("xc_okind") not in kinds:
+            s["xc_okind"] = kind
+        d3.selectbox("Against a result from", kinds, key="xc_okind",
+                     format_func=xc_kind_name,
+                     help="Another tab's results (a cell's beat rate "
+                          "against its stiffness, say): each dot is then a "
+                          "cell, its mean of each.")
+        okind = s["xc_okind"]
+        if okind == kind:
+            others = [p for p in params if p != column]
+        else:
+            other_frame = xc_frame(okind)
+            others = xc_parameters(other_frame, okind) \
+                if not other_frame.empty else []
+        okey = f"xc_other_{okind}"
         if others:
             if s.get(okey) not in others:
                 s[okey] = others[0]
-            d3.selectbox("Against", others, key=okey,
+            st.selectbox("Against (across)", others, key=okey,
                          help="The result across (x).")
             other = s[okey]
         else:
-            d3.caption("Only one result to set against it.")
+            st.caption("No other result to set against it.")
     elif view == XC_VIEWS[2]:
         if s.get("xc_order") not in XC_ORDER:
             s["xc_order"] = XC_ORDER[0]
@@ -42928,7 +43168,19 @@ def xc_tab():
                                mime="text/csv", key="xcb_cellscsv")
         return
     columns = [column] + ([other] if other else [])
-    points = xc_points(shown, columns, s["xc_each"], group)
+    if other_frame is not None and other:
+        # two tabs' results, each cell's mean of each, side by side
+        label = f"{other} · {xc_kind_name(okind)}"
+        mine = xc_points(shown, [column], XC_EACH[1], group)
+        theirs = xc_points(other_frame[other_frame["cell"].isin(
+            shown["cell"])], [other], XC_EACH[1], "")
+        theirs = theirs.groupby("cell")[other].mean().rename(label)
+        points = mine.join(theirs, on="cell")
+        other, columns = label, [column, label]
+        st.caption("Each dot is a cell: its mean of each result, the two "
+                   "from different tabs.")
+    else:
+        points = xc_points(shown, columns, s["xc_each"], group)
     colours = xc_colours(all_groups)
     good = np.isfinite(points[column])
     used = (int(points.loc[good, "_n"].sum()) if s["xc_each"] == XC_EACH[1]
@@ -43078,6 +43330,49 @@ def fdb_save_part(cell, who):
             st.error("Not saved: " + "; ".join(failed))
 
 
+def fdb_figure_part(cell, who):
+    """📌 Send a figure of this tab to the cell: any plot drawn here, kept
+    on the cell's own page (and as a file to open in a browser)."""
+    s = st.session_state
+    label = s.get("app_tab") or APP_TAB_LABELS[0]
+    figs = dict((s.get("_figs") or {}).get(label) or {})
+    if label not in APP_TAB_FRAGMENTS:
+        figs.update((s.get("_figs") or {}).get("") or {})
+    if not figs or label in ("🗂 Cells", "📊 Across cells"):
+        return
+    with st.expander(f"📌 Send a figure of {label} to {cell}"):
+        names = list(reversed(list(figs)))
+        if s.get("fdb_fig") not in names:
+            s["fdb_fig"] = names[0]
+        st.selectbox("Figure", names, key="fdb_fig",
+                     help="Every plot drawn on this tab, newest first.")
+        f1, f2 = st.columns(2)
+        f1.text_input("Name", key="fdb_fig_name",
+                      placeholder=s["fdb_fig"][:60])
+        f2.text_input("Note", key="fdb_fig_note",
+                      placeholder="what it shows…")
+        figure = figs[s["fdb_fig"]][1]
+        st.plotly_chart(figure, **STRETCH, key="fdb_fig_preview",
+                        config={"displaylogo": False})
+        if st.button(f"📌 Send it to {cell}", key="fdb_fig_send",
+                     type="primary", **STRETCH):
+            name = (str(s.get("fdb_fig_name") or "").strip()
+                    or s["fdb_fig"][:80])
+
+            def package(n, notes):
+                return ({"source": label, "file": ""},
+                        {"figure.json": figure.to_json(),
+                         "plot.html": figure.to_html(
+                             include_plotlyjs="cdn")})
+            try:
+                db_save_item("figure", package, cell, name,
+                             str(s.get("fdb_fig_note") or ""), who)
+                st.success(f"✅ Sent to {cell}: it is on the cell's page in "
+                           "🗂 Cells.")
+            except Exception as exc:
+                st.error(f"Could not send it: {exc}")
+
+
 FDB_TABS = ("This tab", "Every tab")
 
 
@@ -43206,6 +43501,7 @@ def fdb_body():
         pass
     st.divider()
     fdb_save_part(cell, who)
+    fdb_figure_part(cell, who)
     st.divider()
     fdb_open_part(store, cell)
 
