@@ -412,7 +412,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 5}
+COMPANION_VERSIONS = {"onedrive_store": 6}
 
 
 def import_companion(name):
@@ -11501,7 +11501,23 @@ def od_store():
     one (a sign-in made in any window of the app, or the Secrets'), else
     connected from the secrets by itself the first time it is asked for in
     a session."""
+    global onedrive_store, OneDriveStore
     s = st.session_state
+    # an older onedrive_store.py still in memory, the new one on disk:
+    # loaded again (once), so its new abilities are there
+    if onedrive_store is not None and getattr(
+            onedrive_store, "STORE_VERSION", 0) < COMPANION_VERSIONS.get(
+            "onedrive_store", 0) and not getattr(
+            onedrive_store, "_app_reload_tried", False):
+        onedrive_store._app_reload_tried = True
+        try:
+            import importlib
+
+            onedrive_store = importlib.reload(onedrive_store)
+            OneDriveStore = getattr(onedrive_store, "OneDriveStore",
+                                    OneDriveStore)
+        except Exception:
+            pass
     # a connection made by an older onedrive_store.py, still in memory
     # after the new one was uploaded: given the new one's abilities, its
     # sign-in kept
@@ -42373,6 +42389,11 @@ def cells_delete(cell, what):
     s = st.session_state
     store = cell_store()
     s.pop("_cells_del", None)
+    if not hasattr(store, "delete_item"):
+        s["_cells_note"] = ("⚠️ Could not delete it: onedrive_store.py on "
+                            "GitHub is older than app.py. Upload the new "
+                            "onedrive_store.py too, then 🔄.")
+        return
     try:
         if what["type"] == "item":
             store.delete_item(cell, what["kind"], what["item_id"])
