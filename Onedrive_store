@@ -246,6 +246,36 @@ class OneDriveError(RuntimeError):
     """Raised with a message meant to be shown to the user as-is."""
 
 
+class _NoTokenElsewhere(urllib.request.HTTPRedirectHandler):
+    """
+    A redirect followed without the sign-in token when it leaves for
+    another host. Graph sends a file's content from a download address of
+    its own (a redirect); that address carries its own permission and can
+    refuse a request that also brings a token, so the file read as missing
+    and a list of what was saved came back empty.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc \
+                != urllib.parse.urlsplit(req.full_url).netloc:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_NoTokenElsewhere)
+
+
+def _missing(exc):
+    """Whether an error means the file is not there (not that it could not
+    be read)."""
+    text = str(exc).lower()
+    return "404" in text or "not found" in text or "itemnotfound" in text
+
+
 def _request(method, url, token=None, data=None, headers=None, timeout=60,
              raw=False):
     """
@@ -260,7 +290,7 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             body = response.read()
             if raw:
                 return body
@@ -938,7 +968,12 @@ class OneDriveStore:
         try:
             text = self._download(self.items_index_path()).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text))
-        except Exception:
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of saved "
+                                    "analyses)") from exc
+            return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
+        except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
         if "saved_at" in frame.columns:
             frame = frame.sort_values("saved_at", ascending=False)
@@ -1023,7 +1058,12 @@ class OneDriveStore:
             text = self._download(self.cells_index_path()).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text), dtype=str,
                                 keep_default_na=False)
-        except Exception:
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of cells)"
+                                    ) from exc
+            return pd.DataFrame(columns=self.CELL_FIELDS)
+        except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=self.CELL_FIELDS)
         for column in self.CELL_FIELDS:
             if column not in frame.columns:
