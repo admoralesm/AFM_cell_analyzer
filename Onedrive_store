@@ -858,7 +858,8 @@ class OneDriveStore:
 
     ITEM_FOLDERS = {"afm": "AFM output", "stack": "Stack",
                     "series": "Series", "beats": "Beat analysis",
-                    "fourier": "Fourier", "force": "Force curve"}
+                    "fourier": "Fourier", "force": "Force curve",
+                    "across": "Across cells"}
     ITEMS_FIRST = ["item_id", "cell", "kind", "name", "analysed_by",
                    "saved_at", "notes", "source", "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
