@@ -11841,7 +11841,7 @@ def db_open_zip(kind, restore):
         s[f"_db_note_{kind}"] = f"⚠️ Could not open {up.name}: {exc}"
 
 
-def db_save_item(kind, package, cell, name, notes, who):
+def db_save_item(kind, package, cell, name, notes, who, item_id=None):
     """``package(name, notes)`` (record, files) saved in ``cell`` as an item
     of ``kind``, dated and signed. -> what OneDrive said (its folder_url);
     raises when it cannot."""
@@ -11851,7 +11851,7 @@ def db_save_item(kind, package, cell, name, notes, who):
     now = datetime.now()
     record, files = package(name, notes)
     record.update(cell=cell, kind=kind, name=name, notes=notes,
-                  item_id=f"{now:%Y-%m-%d %H%M%S} {name}",
+                  item_id=item_id or f"{now:%Y-%m-%d %H%M%S} {name}",
                   saved_at=now.isoformat(timespec="seconds"),
                   tab=CELL_KINDS[kind], analysed_by=who)
     saved = store.save_item(record, files)
@@ -37838,10 +37838,61 @@ def bt_db_package(sid, got, name, notes=""):
     return record, files
 
 
+def bt_db_package_all(name, notes=""):
+    """
+    (record, files) for every signal on the tab as one analysis (a
+    recording before a treatment, after it, the cue…): each signal's own
+    files in a folder of its own, each with every setting and mark, and
+    the figures drawn on the tab (the ⚖️ comparisons among them). Its
+    results, in the list of analyses, are the signal shown's.
+    """
+    s = st.session_state
+    sets = s.get("_bt_sets") or {}
+    shown = s.get("bt_pick") if s.get("bt_pick") in sets else next(
+        iter(sets))
+    record, files, parts = None, {}, []
+    for n, sid in enumerate(sets, start=1):
+        got = bt_analyse(sid)
+        if got is None:
+            continue
+        label = str(sets[sid].get("name") or sid)
+        one, own = bt_db_package(sid, got, label, notes)
+        folder = f"{n:02d} {onedrive_store.plain_name(label)}"
+        one["folder"] = folder
+        parts.append(one)
+        files.update({f"{folder}/{k}": v for k, v in own.items()})
+        if sid == shown or record is None:
+            record = dict(one)
+    if record is None:
+        raise RuntimeError("no signal to save")
+    for title, (_key, figure) in ((s.get("_figs") or {}).get(
+            "💓 Beat analysis") or {}).items():
+        stem = onedrive_store.plain_name(title)[:80] or "figure"
+        try:
+            files[f"figures/{stem}.html"] = figure.to_html(
+                include_plotlyjs="cdn")
+            files[f"figures/{stem}.json"] = figure.to_json()
+        except Exception:
+            pass
+    record.update(name=name, notes=notes, parts=parts,
+                  signal=f"{len(parts)} signals")
+    record.pop("folder", None)
+    return record, files
+
+
 def bt_db_restore(record, fetch):
     """A saved analysis back on the tab, as a new signal with its
-    settings and its peaks removed by hand."""
+    settings and its peaks removed by hand (every signal of one saved
+    together, each with its own)."""
     s = st.session_state
+    if record.get("parts"):
+        for part in record["parts"]:
+            folder = part.get("folder") or ""
+            bt_db_restore(dict(part, parts=None),
+                          lambda rel, f=folder: fetch(f"{f}/{rel}"))
+        s["_bt_db_note"] = (f"✅ Opened “{record.get('name', '')}”: "
+                            f"{len(record['parts'])} signals.")
+        return
     frame = pd.read_csv(io.BytesIO(fetch("data.csv")))
     sid = send_to_analysis(record.get("signal") or record.get("name") or
                            "saved analysis", frame,
@@ -41161,6 +41212,9 @@ def cells_open(cell, kind, item_id):
             raise RuntimeError("it is not in OneDrive any more")
         CELL_OPENERS[kind](record, lambda rel: store.item_file(
             cell, kind, item_id, rel))
+        # what is open there now, to add to it and save it in its place
+        s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
+                                "name": record.get("name", item_id)}
         # its cell becomes the one saved in, to keep working on it
         s["db_cell"] = str(cell)
         s["_cells_note"] = (f"✅ “{record.get('name', item_id)}” is open on "
@@ -41203,6 +41257,8 @@ def cells_resume(cell):
                 raise RuntimeError("not in OneDrive any more")
             CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
                                store.item_file(cell, k, i, rel))
+            s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
+                                    "name": record.get("name", item_id)}
             opened.append((kind, record.get("name", item_id)))
         except Exception as exc:
             failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
@@ -42113,6 +42169,8 @@ def cells_load_items(cell, items):
                 raise RuntimeError("not in OneDrive any more")
             CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
                                store.item_file(cell, k, i, rel))
+            s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
+                                    "name": record.get("name", item_id)}
             opened.append((kind, record.get("name", item_id)))
         except Exception as exc:
             failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
@@ -43286,6 +43344,38 @@ def fdb_save_part(cell, who):
     notes = str(s.get("fdb_notes") or "").strip()
     sets = s.get("_bt_sets") or {}
     many = kind == "beats" and len(sets) > 1
+    opened = s.get(f"_opened_{kind}") or {}
+    if kind == "beats" and sets:
+        together = st.button(
+            f"☁️ Save every signal ({len(sets)}) together, as “{name}”, in "
+            f"“{cell}”" if name else "☁️ Save every signal together",
+            key="fdb_save_together", type="primary", **STRETCH,
+            disabled=not name,
+            help="One analysis holding every signal on the tab (before, "
+                 "after, the cue…), each with its settings, peaks and "
+                 "marks, and the figures drawn here (the ⚖️ comparisons). "
+                 "It opens again with all of them.")
+        update = False
+        if opened.get("item_id"):
+            update = st.button(
+                f"🔄 Save into “{opened['name']}” ({opened['cell']}), with "
+                f"every signal now on the tab", key="fdb_update", **STRETCH,
+                help="The analysis you opened, saved again in its place "
+                     "with what you added to it (another recording, marks, "
+                     "figures).")
+        if together or update:
+            where = opened["cell"] if update else cell
+            title = opened["name"] if update else name
+            with st.spinner(f"Saving to {where}…"):
+                try:
+                    db_save_item("beats", bt_db_package_all, where, title,
+                                 notes, who, item_id=opened.get("item_id")
+                                 if update else None)
+                    st.success(f"✅ Saved “{title}” in {where}: "
+                               f"{len(sets)} signals and their figures.")
+                except Exception as exc:
+                    st.error(f"Could not save it: {exc}")
+        st.caption("Or one signal on its own:")
     b1, b2 = st.columns(2) if many else (st.container(), None)
     one = b1.button(f"☁️ Save “{name}” to “{cell}”" if name else "☁️ Save",
                     key="fdb_save", type="primary", **STRETCH,
