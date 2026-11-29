@@ -11275,7 +11275,8 @@ def send_to_analysis(name, frame, source="the video", stats=None,
 CELL_KINDS = {"afm": "🔬 AFM output analysis", "stack": "📚 Stack & compare",
               "series": "🔗 Series", "beats": "💓 Beat analysis",
               "fourier": "〰 Fourier", "force": "📈 Single force curve",
-              "force_motion": "🤝 Force and motion"}
+              "force_motion": "🤝 Force and motion",
+              "across": "📊 Across cells"}
 DB_NEW_CELL = "➕ New cell…"
 
 
@@ -40860,6 +40861,51 @@ def cells_open(cell, kind, item_id):
     app_open_tab(CELL_KINDS.get(kind))
 
 
+def cells_resume(cell):
+    """▶️ A cell taken up where it was left: the latest analysis saved from
+    each tab put back on that tab, and the newest of them opened. It
+    becomes the cell every tab saves in."""
+    s = st.session_state
+    store = cell_store()
+    s["db_cell"] = str(cell)
+    items = db_items()
+    mine = pd.DataFrame()
+    if items is not None and not items.empty and "cell" in items:
+        mine = items[items["cell"].astype(str) == str(cell)]
+    if mine.empty or "kind" not in mine:
+        s["_cells_note"] = (f"✅ {cell} is the cell every tab saves in now. "
+                            "Nothing is saved in it yet: analyse on any tab "
+                            "and save.")
+        s["cells_mode"] = CELLS_MODES[1]
+        return
+    mine = mine.sort_values("saved_at", ascending=False)
+    latest = mine.drop_duplicates("kind")
+    opened, failed = [], []
+    for row in latest.to_dict("records"):
+        kind, item_id = str(row["kind"]), str(row["item_id"])
+        if kind not in CELL_OPENERS:
+            continue
+        try:
+            record = store.load_item(cell, kind, item_id)
+            if record is None:
+                raise RuntimeError("not in OneDrive any more")
+            CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
+                               store.item_file(cell, k, i, rel))
+            opened.append((kind, record.get("name", item_id)))
+        except Exception as exc:
+            failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
+    if not opened:
+        s["_cells_note"] = "⚠️ Could not open it: " + "; ".join(failed)
+        return
+    s["_cells_note"] = ("✅ " + cell + " is back where you left it: "
+                        + "; ".join(f"{CELL_KINDS.get(k, k)} “{n}”"
+                                    for k, n in opened)
+                        + (". Not opened: " + "; ".join(failed)
+                           if failed else "."))
+    s["_app_toast"] = f"▶️ {cell}, where you left it."
+    app_open_tab(CELL_KINDS.get(opened[0][0]))
+
+
 # a tab's analyses in a cell, as a count on its card: the tab's emoji
 CELL_KIND_ICONS = {kind: label.split(" ")[0] for kind, label in
                    CELL_KINDS.items()}
@@ -41178,12 +41224,16 @@ def cells_gallery(catalog):
                 more = [row["Saved"], f"🖼 {len(mine)}" if mine else ""]
                 st.caption(" · ".join(b for b in more if b)
                            or "nothing saved yet")
-                st.button("Open", key=f"cellsg_open_{cell}",
+                g1, g2 = st.columns(2)
+                g1.button("Open", key=f"cellsg_open_{cell}",
                           on_click=cells_open_card, args=(cell,),
                           type="primary" if cell == s.get("db_cell")
                           else "secondary", **STRETCH,
-                          help="The cell every tab saves in now."
-                          if cell == s.get("db_cell") else None)
+                          help="Its card, pictures and everything in it.")
+                g2.button("▶️ Continue", key=f"cellsg_go_{cell}",
+                          on_click=cells_resume, args=(cell,), **STRETCH,
+                          help="Back where you left it: the latest "
+                               "analysis of each tab put back on its tab.")
     if len(shown) > many:
         st.button(f"Show more ({len(shown) - many} more)",
                   key="cellsb_more", on_click=lambda: s.update(
@@ -41543,6 +41593,11 @@ def cells_one(store, items):
              card.get("condition") or ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
+    if not mine.empty:
+        st.button("▶️ Pick up where I left off", key="cellsb_resume",
+                  type="primary", on_click=cells_resume, args=(cell,),
+                  help="The latest analysis saved from each tab put back "
+                       "on its tab, to keep analysing.")
     cells_card_box(store, cell)
     with st.container(border=True):
         cells_pictures_box(cell)
@@ -41779,7 +41834,7 @@ def xc_kinds():
     kinds = []
     if items is not None and not items.empty and "kind" in items:
         saved = set(items["kind"].astype(str))
-        kinds = [k for k in CELL_KINDS if k in saved]
+        kinds = [k for k in CELL_KINDS if k in saved and k != "across"]
     fitted = db_fitted()
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         kinds.append(XC_FITTING)
@@ -42160,6 +42215,112 @@ def xc_neat(frame):
     return out
 
 
+def xc_highlight(figure, marked):
+    """✨ The highlighted cells' dots (and lines) stand out, the rest
+    fade."""
+    marked = {str(c) for c in marked or []}
+    if not marked:
+        return figure
+    for trace in figure.data:
+        data = getattr(trace, "customdata", None)
+        if data is None or not len(data):
+            continue
+        cells = [str(d[0]).rsplit("::", 1)[0] for d in data]
+        mode = str(getattr(trace, "mode", "") or "")
+        if "lines" in mode:
+            here = cells[0] in marked
+            trace.opacity = 1.0 if here else 0.2
+            trace.line.width = 4 if here else 1.5
+            continue
+        size = trace.marker.size
+        size = size if isinstance(size, (int, float)) else 9
+        trace.marker.size = [size + 6 if c in marked else size
+                             for c in cells]
+        trace.marker.opacity = [1.0 if c in marked else 0.25 for c in cells]
+        trace.marker.line = dict(
+            color=["#111111" if c in marked else "white" for c in cells],
+            width=[2.5 if c in marked else 1 for c in cells])
+    return figure
+
+
+XC_KEEP = ("xc_view", "xc_group", "xc_each", "xc_order", "xc_rel", "xc_out",
+           "xc_when_on", "xc_mark")
+
+
+def xc_settings(kind):
+    """What is shown on 📊 Across cells, to put back later."""
+    s = st.session_state
+    keys = ["xc_kind", f"xc_param_{kind}", f"xc_other_{kind}"] + list(
+        XC_KEEP) + [k for k in s if str(k).startswith("xc_f_")]
+    return {k: s[k] for k in keys if k in s}
+
+
+def xc_db_restore(record, fetch):
+    """A kept view put back on 📊 Across cells."""
+    s = st.session_state
+    for key, value in (record.get("settings") or {}).items():
+        s[key] = value
+    if "xc_view" in s:
+        s["_xc_view_last"] = s["xc_view"]
+
+
+def xc_package(figure, tables, kind, column):
+    """What 📌 keeps in a cell: the plot (to open in a browser), its
+    tables, and the view, to put it back on this tab."""
+    def package(name, notes):
+        files = {"plot.html": figure.to_html(include_plotlyjs="cdn")}
+        for file, table in tables.items():
+            if table is not None and not table.empty:
+                files[file] = table.to_csv(index=False)
+        record = {"source": f"📊 Across cells: {xc_kind_name(kind)}",
+                  "file": "", "result": column,
+                  "settings": xc_settings(kind)}
+        return record, files
+    return package
+
+
+def xc_add_box(figure, tables, kind, column, picked):
+    """📌 Add this to a cell: the plot and its tables, kept in a cell with
+    a note, to find among its analyses and open again here."""
+    s = st.session_state
+    package = xc_package(figure, tables, kind, column)
+    db_keep_saver("across", package, f"{column}", True)
+    with st.expander("📌 Add this to a cell", expanded=bool(picked)):
+        cells = list(db_cells())
+        first = str((picked or {}).get("cell") or s.get("db_cell") or "")
+        if first and first not in cells:
+            cells = [first] + cells
+        if not cells:
+            st.caption("Make a cell first (🗂 Cells, ➕ New cell).")
+            return
+        if s.get("xc_add_cell") not in cells or picked:
+            s["xc_add_cell"] = first if first in cells else cells[0]
+        a1, a2 = st.columns(2)
+        a1.selectbox("Cell", cells, key="xc_add_cell",
+                     help="A dot clicked chooses its cell.")
+        a2.text_input("Name", key="xc_add_name",
+                      placeholder=f"{column}, by {s.get('xc_group', '')}")
+        st.text_input("Note", key="xc_add_note",
+                      placeholder="what it shows, what to look at…")
+        if st.button("📌 Add to the cell", key="xcb_add", type="primary",
+                     **STRETCH):
+            cell = s["xc_add_cell"]
+            name = (str(s.get("xc_add_name") or "").strip()
+                    or f"{column}, by {s.get('xc_group', '')}")
+            try:
+                db_save_item("across", package, cell, name,
+                             str(s.get("xc_add_note") or ""),
+                             str(s.get("db_analyst") or ""))
+                st.success(f"✅ Added to {cell}: open it from 🗂 Cells, "
+                           "among its analyses.")
+            except Exception as exc:
+                st.error(f"Could not add it: {exc}")
+
+
+# a kept view opens again on this tab, from 🗂 Cells
+CELL_OPENERS["across"] = xc_db_restore
+
+
 def xc_show_cell(cell):
     """🗂 The cell on its own, on 🗂 Cells."""
     cells_open_card(cell)
@@ -42363,6 +42524,13 @@ def xc_tab():
         d3.selectbox("Analyses in the order", XC_ORDER, key="xc_order",
                      format_func=lambda o: f"… {o}")
     shown = xc_filter(frame)
+    marks = sorted(frame["cell"].unique(), key=xc_key)
+    kept = [c for c in (s.get("xc_mark") or []) if c in marks]
+    if kept != list(s.get("xc_mark") or []):
+        s["xc_mark"] = kept
+    st.multiselect("✨ Highlight cells", marks, key="xc_mark",
+                   placeholder="none",
+                   help="Their dots stand out on every plot; the rest fade.")
     if shown.empty:
         st.caption("No analysis is left: change 🔎 Which cells.")
         return
@@ -42378,9 +42546,11 @@ def xc_tab():
                                         s["xc_order"], relative, picks)
         used = int(table["Analyses"].sum()) if len(table) else 0
         st.caption(f"{len(table)} cells · {used} analyses")
+        xc_highlight(figure, s.get("xc_mark"))
         picked = xc_chart(figure, picks, "xc_chart_cells")
         if picked:
             xc_picked(picked, column, kind)
+        xc_add_box(figure, {"each_cell.csv": table}, kind, column, picked)
         if not table.empty:
             if not group or group == "cell":
                 table = table.drop(columns=["Group"])
@@ -42414,6 +42584,7 @@ def xc_tab():
         figure = xc_group_figure(points, column, colours, picks,
                                  s["xc_group"] if group else "")
         words = ""
+    xc_highlight(figure, s.get("xc_mark"))
     picked = xc_chart(figure, picks, f"xc_chart_{XC_VIEWS.index(view)}")
     if words:
         st.caption(words)
@@ -42445,6 +42616,8 @@ def xc_tab():
                        key="xcb_valcsv", **STRETCH)
     with st.expander(f"📋 Every dot ({len(values)})"):
         st.dataframe(xc_neat(values), hide_index=True, **STRETCH)
+    xc_add_box(figure, {"summary.csv": summary, "values.csv": values}, kind,
+               column, picked)
 
 
 with tab_across:
