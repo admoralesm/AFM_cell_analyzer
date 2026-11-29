@@ -11721,8 +11721,13 @@ def tab_open(cell, kind, item_ids):
         for row in rows:
             try:
                 record = store.load_item(cell, kind, row["item_id"])
+                s["_cell_open_ctx"] = {
+                    "cell": str(cell), "kind": kind,
+                    "item_id": row["item_id"],
+                    "name": record.get("name", row["item_id"])}
                 CELL_OPENERS[kind](record, lambda rel, i=row["item_id"]:
                                    store.item_file(cell, kind, i, rel))
+                s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
                 done.append(record.get("name", row["item_id"]))
             except Exception as exc:
                 s["_tab_open_note"] = f"⚠️ Not opened: {exc}"
@@ -11734,6 +11739,7 @@ def tab_open(cell, kind, item_ids):
 def tab_cell_pick(kind):
     st.session_state["db_cell"] = str(st.session_state.get(f"tlc_{kind}")
                                       or "")
+    db_cell_everywhere()
 
 
 def tab_cell_loader(kind):
@@ -11781,7 +11787,7 @@ def tab_cell_loader(kind):
                     s.get(key) or []) <= set(ids):
                 s[key] = ids[:1]
             c2.multiselect("Analyses (newest first)", ids, key=key,
-                           format_func=labels.get,
+                           format_func=lambda k: labels.get(k, str(k)),
                            help="Each opens as its own signals, beside "
                                 "what is on the tab.")
             chosen = list(s.get(key) or [])
@@ -11790,7 +11796,7 @@ def tab_cell_loader(kind):
             if s.get(key) not in ids:
                 s[key] = ids[0]
             c2.selectbox("Saved (newest first)", ids, key=key,
-                         format_func=labels.get)
+                         format_func=lambda k: labels.get(k, str(k)))
             chosen = [s[key]]
         b1, b2 = st.columns(2)
         b1.button(f"📂 Open the latest: {mine[0].get('name')}",
@@ -11871,10 +11877,17 @@ def db_cells():
     return list(st.session_state.get("_db_cells") or [])
 
 
+def db_cell_everywhere():
+    """A cell chosen in one place: the whole app runs again, so every
+    tab's 📂 Open from a cell and save box shows it too."""
+    st.session_state["_app_rerun_all"] = True
+
+
 def db_cell_chosen(where):
     s = st.session_state
     value = s.get(f"dbc_{where}")
     s["db_cell"] = "" if value == DB_NEW_CELL else str(value or "")
+    db_cell_everywhere()
 
 
 def db_cell_typed(where):
@@ -11884,6 +11897,7 @@ def db_cell_typed(where):
         s["db_cell"] = value
         s[f"dbn_{where}"] = ""
         db_cell_made(where, value)
+        db_cell_everywhere()
 
 
 def db_cell_made(where, cell):
@@ -11932,6 +11946,7 @@ def db_cell_new_id(where):
     cell = db_next_id()
     st.session_state["db_cell"] = cell
     db_cell_made(where, cell)
+    db_cell_everywhere()
 
 
 def db_video_id():
@@ -35392,6 +35407,70 @@ def bt_files_panel():
                   key="btb_files_clear", on_click=bt_files_clear, **STRETCH)
 
 
+# what a recording is usually called in an experiment, to tag it with in
+# one click (anything else can be typed)
+BT_TAGS = ("before", "after", "cue", "wash", "control", "drug")
+
+
+def bt_signal_label(one):
+    """A signal in the list: its name, and its tag after it."""
+    tag = str(one.get("tag") or "").strip()
+    return f"{one['name']}  🏷 {tag}" if tag else str(one["name"])
+
+
+def bt_rename(sid):
+    """✏️ The name typed kept on the signal (its file is untouched)."""
+    s = st.session_state
+    name = str(s.get(f"bt_name_{sid}") or "").strip()
+    if name:
+        s["_bt_sets"][sid]["name"] = name
+        s["_bt_tab_ver"] = int(s.get("_bt_tab_ver", 0) or 0) + 1
+
+
+def bt_retag(sid, tag=None):
+    """🏷 The tag typed, or one of the usual ones clicked."""
+    s = st.session_state
+    if tag is not None:
+        s[f"bt_tag_{sid}"] = "" if s["_bt_sets"][sid].get("tag") == tag \
+            else tag
+    s["_bt_sets"][sid]["tag"] = str(s.get(f"bt_tag_{sid}") or "").strip()
+    s["_bt_tab_ver"] = int(s.get("_bt_tab_ver", 0) or 0) + 1
+
+
+def bt_name_box(sid, one):
+    """
+    ✏️ What this signal is called here and 🏷 what it is: a tag such as
+    before, after or cue, saved with the analysis, shown in the lists and
+    in 📊 Across cells, where the cells can be grouped by it.
+    """
+    s = st.session_state
+    s.setdefault(f"bt_name_{sid}", str(one.get("name") or ""))
+    s.setdefault(f"bt_tag_{sid}", str(one.get("tag") or ""))
+    # a label that does not change, so the box stays open while it is
+    # typed in (Streamlit draws a new, closed one when the label changes)
+    with st.expander("✏️ Name and tag"):
+        st.text_input("Name here", key=f"bt_name_{sid}",
+                      on_change=bt_rename, args=(sid,),
+                      help="What this recording is called on this tab, in "
+                           "the comparisons and when it is saved. The file "
+                           "itself is not renamed.")
+        st.text_input("🏷 Tag", key=f"bt_tag_{sid}", on_change=bt_retag,
+                      args=(sid,), placeholder="before compression, after…",
+                      help="What this recording is in the experiment. It "
+                           "is saved with the analysis, and 📊 Across cells "
+                           "can group and choose the cells by it.")
+        cols = st.columns(len(BT_TAGS))
+        for col, tag in zip(cols, BT_TAGS):
+            col.button(tag, key=f"btb_tag_{sid}_{tag}", on_click=bt_retag,
+                       args=(sid, tag), **STRETCH,
+                       type="primary" if one.get("tag") == tag
+                       else "secondary",
+                       help="Click again to take it off."
+                       if one.get("tag") == tag else None)
+    st.caption(f"From {one['source']}."
+               + (f" 🏷 {one['tag']}" if one.get("tag") else ""))
+
+
 def bt_remove(sid):
     s = st.session_state
     s.get("_bt_sets", {}).pop(sid, None)
@@ -36239,15 +36318,10 @@ def bt_settings(sid, got):
                          "coming back) are ignored.")
     st.markdown("**🧹 Left out by themselves**")
     xu = got.get("x_unit") or ""
-    f1, f2 = st.columns(2, vertical_alignment="bottom")
-    f1.number_input("Smallest peak, % of the large", key=key("minh"),
-                    min_value=0.0, max_value=100.0, step=5.0, format="%.0f",
-                    help="Peaks smaller than this share of the large ones "
-                         "of their sign (the 90th percentile of their "
-                         "heights) are left out: the small bumps between "
-                         "beats. 0: keep them all. Click a ✕ on the plot to "
-                         "put one back.")
-    f2.number_input(f"Skip at the start ({xu})" if xu else
+    st.caption(f"Smallest peak: {s.get(key('minh'), BT_MINH_DEFAULT):.0f}% "
+               "of the large ones, set in 🧹 Remove… above the plot (with "
+               "✨ Suggest).")
+    st.number_input(f"Skip at the start ({xu})" if xu else
                     "Skip at the start", key=key("skip0"), min_value=0.0,
                     format="%.4g",
                     help="Peaks starting in the first this-long of the "
@@ -36314,6 +36388,163 @@ def bt_add_out(sid, marks):
     """These peaks removed too (one step for ↶ Undo)."""
     s = st.session_state
     bt_set_out(sid, list(s.get(f"_bt_out_{sid}") or []) + list(marks))
+
+
+BT_WINDOWS = ("Whole recording", "30", "10", "5", "2", "1")
+
+
+def bt_window_set(got):
+    """🔎 The window's width chosen: the view set around where it is now
+    (the middle of the recording the first time)."""
+    s = st.session_state
+    x = np.asarray(got["x"], float)
+    x = x[np.isfinite(x)]
+    if not x.size:
+        return
+    first, last = float(x.min()), float(x.max())
+    width = str(s.get("bt_window") or BT_WINDOWS[0])
+    if width == BT_WINDOWS[0]:
+        s["bt_xmin"] = s["bt_xmax"] = None
+        return
+    span = float(width)
+    a, b = s.get("bt_xmin"), s.get("bt_xmax")
+    middle = (float(a) + float(b)) / 2 if (a is not None and b is not None) \
+        else first
+    middle = min(max(middle, first), max(last - span, first))
+    s["bt_xmin"], s["bt_xmax"] = middle, min(middle + span, last)
+
+
+def bt_window_move(got, step):
+    """◀ ▶ The window moved by ``step`` windows (a whole one, so nothing
+    is skipped and nothing seen twice)."""
+    s = st.session_state
+    a, b = s.get("bt_xmin"), s.get("bt_xmax")
+    if a is None or b is None:
+        return
+    x = np.asarray(got["x"], float)
+    x = x[np.isfinite(x)]
+    first, last = float(x.min()), float(x.max())
+    span = float(b) - float(a)
+    start = min(max(float(a) + step * span, first), max(last - span, first))
+    s["bt_xmin"], s["bt_xmax"] = start, min(start + span, last)
+
+
+def bt_window_box(sid, got):
+    """
+    🔎 A window of the recording that stays where it is: its width, and
+    ◀ ▶ to walk through the recording. Dragging on the plot zooms too,
+    but the plot is drawn again after every peak removed, which takes
+    that zoom back; this window is remembered, so peaks can be clicked
+    out one after another without losing the place.
+    """
+    s = st.session_state
+    x = np.asarray(got["x"], float)
+    x = x[np.isfinite(x)]
+    if not x.size:
+        return
+    first, last = float(x.min()), float(x.max())
+    xu = got.get("x_unit") or ""
+    if s.get("bt_window") not in BT_WINDOWS:
+        s["bt_window"] = BT_WINDOWS[0]
+    w1, w2, w3, w4 = st.columns([2.6, 0.5, 2.4, 0.5],
+                                vertical_alignment="center")
+    w1.segmented_control(
+        "🔎 Window", BT_WINDOWS, key="bt_window", label_visibility="collapsed",
+        format_func=lambda v: v if v == BT_WINDOWS[0] else f"{v} {xu}".strip(),
+        on_change=bt_window_set, args=(got,),
+        help="How much of the recording is shown. A window stays where it "
+             "is while peaks are clicked out; dragging on the plot zooms "
+             "too, but that zoom goes when the plot is drawn again.")
+    a, b = s.get("bt_xmin"), s.get("bt_xmax")
+    if s["bt_window"] == BT_WINDOWS[0] or a is None or b is None:
+        w3.caption("Drag on the plot to zoom, or choose a window to walk "
+                   "through the recording.")
+        return
+    span = float(b) - float(a)
+    w2.button("◀", key=f"btb_wleft_{sid}", on_click=bt_window_move,
+              args=(got, -1), disabled=float(a) <= first + 1e-9,
+              help="A window back.")
+    w4.button("▶", key=f"btb_wright_{sid}", on_click=bt_window_move,
+              args=(got, 1), disabled=float(b) >= last - 1e-9,
+              help="A window on.")
+    top = max(last - span, first)
+    if top > first:
+        # where the window is now, so the slider follows ◀ ▶ as well
+        where = f"bt_wat_{sid}"
+        s[where] = float(min(max(float(a), first), top))
+        w3.slider("Where", first, top, key=where,
+                  label_visibility="collapsed",
+                  on_change=lambda: s.update(
+                      bt_xmin=s[where], bt_xmax=min(s[where] + span, last)))
+    else:
+        w3.caption("The whole recording fits in this window.")
+
+
+def bt_suggest_minh(sid, got):
+    """
+    ✨ A % that splits the small bumps from the beats, from the peaks
+    themselves: their heights as a share of the large ones of their sign,
+    and the widest gap among the small ones. Both signs, the larger of
+    the two, so one setting cleans both.
+    """
+    s = st.session_state
+    events = list(got.get("events") or ())
+    best = 0.0
+    for sign in (1, -1):
+        mine = sorted(abs(e["peak"]) for e in events if e["sign"] == sign)
+        if len(mine) < 4:
+            continue
+        large = float(np.percentile(mine, 90))
+        if large <= 0:
+            continue
+        share = np.array(mine) / large
+        # the small ones, and the first of the big ones to close the gap
+        low = share[share < 0.75]
+        if low.size < 1 or low.size == share.size:
+            continue
+        edges = np.append(low, share[low.size])
+        gaps = np.diff(edges)
+        if not gaps.size or gaps.max() <= 0.02:
+            continue
+        i = int(np.argmax(gaps))
+        best = max(best, (edges[i] + edges[i + 1]) / 2)
+    # to the nearest 5, as the slider moves
+    s[f"bt_minh_{sid}"] = float(min(max(round(best * 20) * 5, 0), 90))
+    s["_bt_minh_note"] = (f"✨ Smallest peak set to {s[f'bt_minh_{sid}']:.0f}%"
+                          " of the large ones." if best else
+                          "✨ No clear gap between small and large peaks: "
+                          "the setting is unchanged.")
+
+
+def bt_small_box(sid, got):
+    """🧹 How small a peak has to be to be left out, with how many that
+    is, and ✨ a suggestion from the peaks themselves."""
+    s = st.session_state
+    st.markdown("**🧹 The small ones, left out by themselves**")
+    # an analysis saved with a % the slider cannot show, brought in range
+    try:
+        now = float(s.get(f"bt_minh_{sid}", BT_MINH_DEFAULT) or 0.0)
+    except (TypeError, ValueError):
+        now = BT_MINH_DEFAULT
+    s[f"bt_minh_{sid}"] = float(min(max(round(now / 5) * 5, 0), 90))
+    c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+    c1.slider("Smaller than this % of the large peaks", 0.0, 90.0,
+              step=5.0, key=f"bt_minh_{sid}",
+              help="A peak smaller than this share of the large ones of "
+                   "its sign (the 90th percentile of their heights) is "
+                   "left out, shown ✕. 0: every peak counts.")
+    c2.button("✨ Suggest", key=f"btb_minh_{sid}", **STRETCH,
+              on_click=bt_suggest_minh, args=(sid, got),
+              help="The widest gap between the small bumps and the beats, "
+                   "worked out from the peaks of this recording.")
+    note = s.pop("_bt_minh_note", None)
+    if note:
+        st.caption(note)
+    small = sum(1 for e in got.get("left_out") or ()
+                if "smaller than" in str(e.get("auto_out") or ""))
+    st.caption(f"{small} peak{'s' if small != 1 else ''} left out as small, "
+               f"of {len(got.get('events') or ())} the lines found. Click a "
+               "✕ on the plot to put one back.")
 
 
 def bt_quick_remove(sid, got):
@@ -36400,6 +36631,8 @@ def bt_plot(sid, got):
                               "off, settling, small: 💓 Beats) stay out; "
                               "click one to put it back.")
     with m5.popover("🧹 Remove…", **STRETCH):
+        bt_small_box(sid, got)
+        st.divider()
         bt_quick_remove(sid, got)
     with m2.popover("🎨 Plot", **STRETCH):
         st.button("📄 Publication style", key="btb_pub",
@@ -36447,6 +36680,7 @@ def bt_plot(sid, got):
             st.toggle("Shade each full beat", key="bt_shade")
             st.button("Show all", key="btb_showall", on_click=bt_show_all,
                       args=(True,), **STRETCH)
+    bt_window_box(sid, got)
     drawing = mouse in (BT_BASE, BT_UP, BT_LOW)
     boxing = mouse in (BT_BOX, BT_QUIET)
     measuring = mouse == BT_MEASURE
@@ -36564,9 +36798,12 @@ def bt_plot(sid, got):
         if points:
             s["_bt_chart_ver"] = ver + 1
             app_rerun_here()
-        st.caption("Drag to zoom in, double-click to zoom out. Click a ▲ ▼ "
-                   "to remove that peak, a ✕ to put it back, or untick it "
-                   "in 🔺 Peaks below. ↶ Undo takes back the last change.")
+        st.caption("Click a ▲ ▼ to remove that peak, a ✕ to put it back, "
+                   "or untick it in 🔺 Peaks below. ↶ Undo takes back the "
+                   "last change. Drag to zoom in, double-click to zoom out; "
+                   "to keep the view while peaks are clicked out, use the "
+                   "🔎 window above. Too many small peaks: 🧹 Remove… → "
+                   "✨ Suggest.")
     # 📏 the measuring points: always while measuring, else once placed
     if measuring or s.get(f"bt_ma_{sid}") is not None \
             or s.get(f"bt_mb_{sid}") is not None:
@@ -38087,10 +38324,13 @@ def bt_db_package(sid, got, name, notes=""):
     meta = dict(got["meta"])
     if file and not meta.get("file"):
         meta["file"] = file
+    tag = str(sets.get("tag") or "").strip()
+    if tag:
+        results["Tag"] = tag
     record = {
         "beat_id": f"{stamp:%Y-%m-%d %H%M} {name}", "name": name,
         "saved_at": stamp.isoformat(timespec="seconds"), "notes": notes,
-        "source": sets["source"], "file": file,
+        "source": sets["source"], "file": file, "tag": tag,
         "signal": sets["name"], "what": "Beat analysis",
         "results": {k: bt_plain(v) if not (isinstance(v, float)
                                            and not np.isfinite(v)) else None
@@ -38159,6 +38399,10 @@ def bt_db_restore(record, fetch):
     together, each with its own)."""
     s = st.session_state
     if record.get("parts"):
+        came = dict(s.get("_cell_open_ctx") or {})
+        if came:
+            # saved as one: saving one of them again saves them all
+            s["_cell_open_ctx"] = dict(came, group=True)
         for part in record["parts"]:
             folder = part.get("folder") or ""
             bt_db_restore(dict(part, parts=None),
@@ -38171,6 +38415,13 @@ def bt_db_restore(record, fetch):
                            "saved analysis", frame,
                            source=f"the database ({record.get('name', '')})",
                            meta=record.get("meta") or {})
+    s["_bt_sets"][sid]["tag"] = str(record.get("tag") or "")
+    s.pop(f"bt_name_{sid}", None)
+    s.pop(f"bt_tag_{sid}", None)
+    # where it came from, so this signal alone can be saved back into it
+    came = dict(s.get("_cell_open_ctx") or {})
+    if came.get("item_id"):
+        s["_bt_sets"][sid]["origin"] = came
     for key, value in (record.get("settings") or {}).items():
         if key in BT_DB_SETTINGS:
             s[f"bt_{key}_{sid}"] = value
@@ -39944,10 +40195,10 @@ def beat_tab():
     with left:
         p1, p2 = st.columns([4, 1], vertical_alignment="bottom")
         p1.selectbox("Signal", ids, key="bt_pick",
-                     format_func=lambda k: sets[k]["name"])
+                     format_func=lambda k: bt_signal_label(sets[k]))
         p2.button("🗑", key="btb_del", on_click=bt_remove, args=(sid,),
                   help="Remove this signal from the tab.", **STRETCH)
-        st.caption(f"From {sets[sid]['source']}.")
+        bt_name_box(sid, sets[sid])
     got = bt_analyse(sid)
     # the analysis shown, for 🤝 Force and motion to use without redoing it
     s["_bt_got_last"] = (sid, got)
@@ -41486,11 +41737,13 @@ def cells_open(cell, kind, item_id):
         record = store.load_item(cell, kind, item_id)
         if record is None:
             raise RuntimeError("it is not in OneDrive any more")
+        s["_cell_open_ctx"] = {"cell": str(cell), "kind": kind,
+                               "item_id": item_id,
+                               "name": record.get("name", item_id)}
         CELL_OPENERS[kind](record, lambda rel: store.item_file(
             cell, kind, item_id, rel))
         # what is open there now, to add to it and save it in its place
-        s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
-                                "name": record.get("name", item_id)}
+        s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
         # its cell becomes the one saved in, to keep working on it
         s["db_cell"] = str(cell)
         s["_cells_note"] = (f"✅ “{record.get('name', item_id)}” is open on "
@@ -41531,10 +41784,12 @@ def cells_resume(cell):
             record = store.load_item(cell, kind, item_id)
             if record is None:
                 raise RuntimeError("not in OneDrive any more")
+            s["_cell_open_ctx"] = {"cell": str(cell), "kind": kind,
+                                   "item_id": item_id,
+                                   "name": record.get("name", item_id)}
             CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
                                store.item_file(cell, k, i, rel))
-            s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
-                                    "name": record.get("name", item_id)}
+            s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
             opened.append((kind, record.get("name", item_id)))
         except Exception as exc:
             failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
@@ -41654,6 +41909,7 @@ def cells_open_card(cell):
     s = st.session_state
     s["db_cell"] = str(cell)
     s["cells_mode"] = CELLS_MODES[1]
+    db_cell_everywhere()
 
 
 def cells_new_card():
@@ -42369,10 +42625,12 @@ def cells_load_items(cell, items):
             record = store.load_item(cell, kind, item_id)
             if record is None:
                 raise RuntimeError("not in OneDrive any more")
+            s["_cell_open_ctx"] = {"cell": str(cell), "kind": kind,
+                                   "item_id": item_id,
+                                   "name": record.get("name", item_id)}
             CELL_OPENERS[kind](record, lambda rel, k=kind, i=item_id:
                                store.item_file(cell, k, i, rel))
-            s[f"_opened_{kind}"] = {"cell": str(cell), "item_id": item_id,
-                                    "name": record.get("name", item_id)}
+            s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
             opened.append((kind, record.get("name", item_id)))
         except Exception as exc:
             failed.append(f"{CELL_KINDS.get(kind, kind)}: {exc}")
@@ -42708,16 +42966,18 @@ XC_VIEWS = ("📦 By group", "📅 Over time", "🔗 Cell by cell",
             "✳️ Against another")
 # what the dots can be grouped by: (its name, its column in xc_frame)
 XC_GROUPS = (("Nothing (all together)", ""), ("Condition", "_condition"),
+             ("🏷 Tag (before, after…)", "Tag"),
              ("Cell type", "_cell_type"), ("Sample", "_sample"),
              ("Cantilever", "_cantilever"), ("Spring constant k", "_k"),
              ("Date recorded", "_date"), ("Month recorded", "_month"),
              ("Cell", "cell"), ("Analysed by", "_by"))
 # what the cells can be chosen by
-XC_FILTERS = (("Condition", "_condition"), ("Cell type", "_cell_type"),
+XC_FILTERS = (("Condition", "_condition"), ("🏷 Tag", "Tag"),
+              ("Cell type", "_cell_type"),
               ("Sample", "_sample"), ("Cantilever", "_cantilever"),
               ("Analysed by", "_by"))
 XC_CARD = ("_date", "_month", "_cantilever", "_k", "_cell_type", "_sample",
-           "_condition", "_by")
+           "_condition", "_by", "Tag")
 XC_META = {"item_id", "cell", "kind", "name", "analysed_by", "saved_at",
            "notes", "source", "file", "onedrive_path", "folder_url",
            "video_url", "date", "cell_type", "cell_id"}
@@ -43448,7 +43708,9 @@ def xc_filter(frame):
     s = st.session_state
     fields = []
     for label, column in XC_FILTERS:
-        text = frame[column].astype(str).str.strip()
+        if column not in frame:
+            continue
+        text = xc_text(frame[column])
         values = sorted(set(text) - {""}, key=xc_key)
         if values:
             fields.append((label, column, values + (
@@ -43556,12 +43818,14 @@ def xc_tab():
     s["_xc_view_last"] = view = s["xc_view"]
     groups = [(label, col) for label, col in XC_GROUPS
               if not col or col == "cell"
-              or (frame[col].astype(str).str.strip() != "").any()]
+              or (col in frame
+                  and (xc_text(frame[col]) != "").any())]
     labels = [label for label, _ in groups]
     if s.get("xc_group") not in labels:
         s["xc_group"] = next(
             (label for label, col in groups
-             if col in ("_condition", "_cell_type", "_sample", "_cantilever")
+             if col in ("Tag", "_condition", "_cell_type", "_sample",
+                        "_cantilever")
              and frame[col].astype(str).str.strip().replace(
                  "", XC_NONE).nunique() >= 2), "Cell")
     d1, d2, d3 = st.columns(3, vertical_alignment="bottom")
@@ -44160,38 +44424,56 @@ def fdb_save_part(cell, who):
     notes = str(s.get("fdb_notes") or "").strip()
     sets = s.get("_bt_sets") or {}
     many = kind == "beats" and len(sets) > 1
-    opened = s.get(f"_opened_{kind}") or {}
     if kind == "beats" and sets:
-        together = st.button(
-            f"☁️ Save every signal ({len(sets)}) together, as “{name}”, in "
-            f"“{cell}”" if name else "☁️ Save every signal together",
-            key="fdb_save_together", type="primary", **STRETCH,
-            disabled=not name,
-            help="One analysis holding every signal on the tab (before, "
-                 "after, the cue…), each with its settings, peaks and "
-                 "marks, and the figures drawn here (the ⚖️ comparisons). "
-                 "It opens again with all of them.")
-        update = False
-        if opened.get("item_id"):
-            update = st.button(
-                f"🔄 Save into “{opened['name']}” ({opened['cell']}), with "
-                f"every signal now on the tab", key="fdb_update", **STRETCH,
-                help="The analysis you opened, saved again in its place "
-                     "with what you added to it (another recording, marks, "
-                     "figures).")
-        if together or update:
-            where = opened["cell"] if update else cell
-            title = opened["name"] if update else name
-            with st.spinner(f"Saving to {where}…"):
+        shown = s.get("bt_pick") if s.get("bt_pick") in sets else next(
+            iter(sets))
+        came = dict((sets.get(shown) or {}).get("origin") or {})
+        if came.get("item_id"):
+            group = bool(came.get("group"))
+            if st.button(
+                    f"🔄 Save “{bt_signal_label(sets[shown])}” back into "
+                    f"“{came['name']}” ({came['cell']})" if not group else
+                    f"🔄 Save every signal back into “{came['name']}” "
+                    f"({came['cell']})",
+                    key="fdb_update", type="primary", **STRETCH,
+                    help="The analysis this recording came from, written "
+                         "again in its place with what has changed since "
+                         "(peaks removed, marks, settings). The other "
+                         "recordings open here are left alone."
+                    if not group else
+                    "They were saved as one analysis, so they are written "
+                    "again together."):
+                with st.spinner(f"Saving to {came['cell']}…"):
+                    try:
+                        db_save_item(
+                            "beats",
+                            bt_db_package_all if group else
+                            (lambda n, nt: bt_db_package(
+                                shown, bt_analyse(shown), n, nt)),
+                            came["cell"], came["name"], notes, who,
+                            item_id=came["item_id"])
+                        st.success(f"✅ “{came['name']}” written again in "
+                                   f"{came['cell']}.")
+                    except Exception as exc:
+                        st.error(f"Could not save it: {exc}")
+        if st.button(
+                f"☁️ Save every signal ({len(sets)}) together, as “{name}”, "
+                f"in “{cell}”" if name else "☁️ Save every signal together",
+                key="fdb_save_together", **STRETCH, disabled=not name,
+                type="secondary" if came.get("item_id") else "primary",
+                help="A new analysis holding every signal on the tab "
+                     "(before, after, the cue…), each with its settings, "
+                     "peaks and marks, and the figures drawn here (the ⚖️ "
+                     "comparisons). It opens again with all of them."):
+            with st.spinner(f"Saving to {cell}…"):
                 try:
-                    db_save_item("beats", bt_db_package_all, where, title,
-                                 notes, who, item_id=opened.get("item_id")
-                                 if update else None)
-                    st.success(f"✅ Saved “{title}” in {where}: "
-                               f"{len(sets)} signals and their figures.")
+                    db_save_item("beats", bt_db_package_all, cell, name,
+                                 notes, who)
+                    st.success(f"✅ Saved “{name}” in {cell}: {len(sets)} "
+                               "signals and their figures.")
                 except Exception as exc:
                     st.error(f"Could not save it: {exc}")
-        st.caption("Or one signal on its own:")
+        st.caption("Or one signal on its own, as a new analysis:")
     b1, b2 = st.columns(2) if many else (st.container(), None)
     one = b1.button(f"☁️ Save “{name}” to “{cell}”" if name else "☁️ Save",
                     key="fdb_save", type="primary", **STRETCH,
