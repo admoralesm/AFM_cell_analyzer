@@ -409,6 +409,11 @@ def _find_companion_file(name, depth=2):
     return None
 
 
+# the companion files' versions this app.py needs (an older one still in
+# memory is loaded again from its file)
+COMPANION_VERSIONS = {"onedrive_store": 5}
+
+
 def import_companion(name):
     """
     Import one of this app's own modules, wherever in the repo it ended up.
@@ -428,8 +433,10 @@ def import_companion(name):
         where = getattr(module, "__file__", None)
         stamp = os.path.getmtime(where) if where and os.path.exists(where) \
             else None
-        if stamp and getattr(module, "_app_loaded_at", None) not in (
-                None, stamp):
+        older = getattr(module, "STORE_VERSION", 0) < COMPANION_VERSIONS.get(
+            name, 0)
+        if older or (stamp and getattr(module, "_app_loaded_at", None)
+                     not in (None, stamp)):
             module = importlib.reload(module)
         if stamp:
             module._app_loaded_at = stamp
@@ -40958,6 +40965,8 @@ def cells_open(cell, kind, item_id):
             raise RuntimeError("it is not in OneDrive any more")
         CELL_OPENERS[kind](record, lambda rel: store.item_file(
             cell, kind, item_id, rel))
+        # its cell becomes the one saved in, to keep working on it
+        s["db_cell"] = str(cell)
         s["_cells_note"] = (f"✅ “{record.get('name', item_id)}” is open on "
                             f"{CELL_KINDS[kind]}: go to that tab.")
     except Exception as exc:
@@ -42822,47 +42831,84 @@ def fdb_save_part(cell, who):
             st.error("Not saved: " + "; ".join(failed))
 
 
+FDB_TABS = ("This tab", "Every tab")
+
+
 def fdb_open_part(store, cell):
-    """📂 What is saved in the cell, any of it opened on its own tab."""
+    """📂 Browse what is saved: in this cell or every cell, from this tab
+    or every tab, a line each; a line clicked opens it on its own tab."""
     s = st.session_state
-    st.markdown(f"**📂 Saved in {cell}**")
+    st.markdown("**📂 Browse what is saved**")
     note = s.get("_cells_note")
     if note and note.startswith("⚠️"):
         st.warning(s.pop("_cells_note"))
-    items = db_items()
-    mine = pd.DataFrame()
-    if items is not None and not items.empty and "cell" in items:
-        mine = items[items["cell"].astype(str) == cell]
-    if mine.empty:
-        st.caption("Nothing saved in this cell yet.")
-        return
-    rows = {f"{r['kind']}|{r['item_id']}": r
-            for r in mine.sort_values("saved_at", ascending=False)
-            .to_dict("records")} if "saved_at" in mine else {
-        f"{r['kind']}|{r['item_id']}": r for r in mine.to_dict("records")}
-    if s.get("fdb_pick") not in rows:
-        s["fdb_pick"] = next(iter(rows))
-    o1, o2, o3 = st.columns([3.2, 1.3, 0.5], vertical_alignment="bottom")
-    o1.selectbox(
-        f"{len(rows)} saved, newest first", list(rows), key="fdb_pick",
-        format_func=lambda k: (
-            f"{CELL_KINDS.get(str(rows[k]['kind']), rows[k]['kind'])} · "
-            f"{rows[k].get('name')} · "
-            f"{str(rows[k].get('saved_at', ''))[:16].replace('T', ' ')}"
-            + db_by(rows[k])))
-    row = rows.get(s.get("fdb_pick")) or {}
-    o2.button("📂 Open on its tab", key="fdb_open_item", type="primary",
-              on_click=cells_open,
-              args=(cell, str(row.get("kind")), str(row.get("item_id"))),
-              **STRETCH, help="Puts it back on its own tab, with its data "
-                              "and every setting, and opens that tab.")
-    if o3.button("🔄", key="fdb_refresh", help="Read the database again."):
+    label = s.get("app_tab") or APP_TAB_LABELS[0]
+    here = {v: k for k, v in CELL_KINDS.items()}.get(label)
+    places = (f"In {cell}", "Every cell")
+    for key, options in (("fdb_where", places), ("fdb_tabs", FDB_TABS)):
+        if s.get(key) not in options:
+            s[key] = s.get(f"_{key}_last") if s.get(f"_{key}_last") in \
+                options else options[0]
+    b1, b2, b3 = st.columns([2, 2, 0.6], vertical_alignment="bottom")
+    b1.segmented_control("Cells", places, key="fdb_where")
+    b2.segmented_control("Tabs", FDB_TABS, key="fdb_tabs",
+                         disabled=here is None,
+                         help=None if here else "This tab saves nothing: "
+                                                "every tab is shown.")
+    for key in ("fdb_where", "fdb_tabs"):
+        s[f"_{key}_last"] = s[key]
+    if b3.button("🔄", key="fdb_refresh", help="Read the database again."):
         db_items(refresh=True)
-        app_rerun_here()
-    if str(row.get("notes") or "").strip() not in ("", "nan"):
-        st.caption(f"Notes: {row['notes']}")
+    items = db_items()
+    if items is None or items.empty or "cell" not in items:
+        st.caption("Nothing saved yet.")
+        return
+    shown = items
+    if s["fdb_where"] == places[0]:
+        shown = shown[shown["cell"].astype(str) == cell]
+    if here and s["fdb_tabs"] == FDB_TABS[0]:
+        shown = shown[shown["kind"].astype(str) == here]
+    if "saved_at" in shown:
+        shown = shown.sort_values("saved_at", ascending=False)
+    if shown.empty:
+        st.caption("Nothing saved here yet"
+                   + (f" from {label}." if here and s["fdb_tabs"]
+                      == FDB_TABS[0] else "."))
+        return
+    rows = shown.to_dict("records")
+    table = pd.DataFrame({
+        "Name": [str(r.get("name") or "") for r in rows],
+        "Cell": [str(r.get("cell") or "") for r in rows],
+        "Tab": [CELL_KINDS.get(str(r.get("kind")), str(r.get("kind")))
+                for r in rows],
+        "Saved": [str(r.get("saved_at") or "")[:16].replace("T", " ")
+                  for r in rows],
+        "By": [str(r.get("analysed_by") or "").replace("nan", "")
+               for r in rows],
+        "Notes": [str(r.get("notes") or "").replace("nan", "")
+                  for r in rows]})
+    event = st.dataframe(table, hide_index=True, **STRETCH, key="fdb_table",
+                         on_select="rerun", selection_mode="single-row",
+                         height=min(36 * (len(table) + 1) + 4, 300))
+    try:
+        picked = list(event.selection.rows or [])
+    except Exception:
+        picked = []
+    if not picked or picked[0] >= len(rows):
+        st.caption(f"{len(rows)} saved, newest first. Click a line to open "
+                   "it.")
+        return
+    row = rows[picked[0]]
+    o1, o2 = st.columns(2)
+    o1.button(f"📂 Open “{row.get('name')}” on its tab", key="fdb_open_item",
+              type="primary", on_click=cells_open,
+              args=(str(row.get("cell")), str(row.get("kind")),
+                    str(row.get("item_id"))), **STRETCH,
+              help="Puts it back on its own tab, with its data and every "
+                   "setting, and opens that tab.")
     if str(row.get("folder_url") or "").startswith("http"):
-        st.link_button("↗ Its folder in OneDrive", row["folder_url"])
+        o2.link_button("↗ Its folder in OneDrive", row["folder_url"],
+                       **STRETCH)
 
 
 def fdb_body():
