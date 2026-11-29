@@ -34076,6 +34076,35 @@ def sc_save_controls(traces, stem):
                        mime="text/csv", key=f"{SCP}csv", **STRETCH,
                        help="Each file's x along the series, its own x "
                             "and its y." if series else None)
+    sc_cell_save(traces, stem)
+
+
+def sc_cell_save(traces, stem):
+    """☁️ This plot saved in the cell at once (its files, its look and
+    every setting), to open again from 🗂 Cells or ☁️ Database."""
+    s = st.session_state
+    if cell_store() is None or not traces:
+        return
+    cell = str(s.get("db_cell") or "")
+    kind = "series" if sc_is_series() else "stack"
+    st.text_input("Name in the cell", key=f"{SCP}cellname",
+                  placeholder=stem)
+    if not cell:
+        st.caption("Choose the cell in ☁️ Database (bottom right) to save "
+                   "this plot in it.")
+        return
+    if st.button(f"☁️ Save this plot in {cell}", key=f"{SCP}cellsave",
+                 type="primary", **STRETCH,
+                 help="Its files, its look and every setting: open it "
+                      "again from 🗂 Cells or ☁️ Database."):
+        name = str(s.get(f"{SCP}cellname") or "").strip() or stem
+        try:
+            db_save_item(kind, lambda n, notes: sc_db_package(traces, n,
+                                                              notes),
+                         cell, name, "", str(s.get("db_analyst") or ""))
+            st.success(f"✅ Saved “{name}” in {cell}.")
+        except Exception as exc:
+            st.error(f"Could not save it: {exc}")
 
 
 def sc_click_target(point, traces):
@@ -41513,6 +41542,121 @@ def cells_add_pictures(cell):
         s["_cells_note"] = f"⚠️ Could not add them: {exc}"
 
 
+def cells_frame(path, at, zoom, cx, cy):
+    """One frame of a video file at ``at`` seconds, zoomed ``zoom`` times
+    around (cx, cy) (0 to 1 across and down). -> (RGB array, the video's
+    length in seconds) or (None, length)."""
+    import cv2
+
+    video = cv2.VideoCapture(path)
+    fps = video.get(cv2.CAP_PROP_FPS) or 25.0
+    count = video.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    length = count / fps if count else 0.0
+    video.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(at * fps)))
+    ok, frame = video.read()
+    video.release()
+    if not ok or frame is None:
+        return None, length
+    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    h, w = frame.shape[:2]
+    zoom = max(1.0, float(zoom))
+    bw, bh = int(w / zoom), int(h / zoom)
+    x0 = int(min(max(cx * w - bw / 2, 0), w - bw))
+    y0 = int(min(max(cy * h - bh / 2, 0), h - bh))
+    return frame[y0:y0 + bh, x0:x0 + bw], length
+
+
+def cells_use_frame(cell):
+    """⭐ The frame shown kept as the cell's picture (a PNG in its
+    Pictures folder) and put on its card."""
+    s = st.session_state
+    image = s.get("_cells_frame_png")
+    store = cell_store()
+    if not image or store is None:
+        s["_cells_note"] = "⚠️ Show a frame first."
+        return
+    name = f"{onedrive_store.safe_name(cell)} picture.png"
+    try:
+        (getattr(store, "add_cell_pictures", None) or store.add_cell_files)(
+            cell, {name: image})
+        (s.get("_db_pics") or {}).pop(cell, None)
+        cells_set_cover(cell, name)
+        s["_cells_note"] = f"✅ The cell's picture is that frame now ({name})."
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not keep it: {exc}"
+
+
+def cells_video_box(cell, pictures):
+    """🎞 The cell's picture taken from its video: the moment and the part
+    of the frame (zoomed in), seen before it is kept."""
+    s = st.session_state
+    videos = [p for p in pictures if p["kind"] == "video"]
+    if not videos:
+        return
+    with st.expander("🎞 Take the cell's picture from its video"):
+        names = [v["name"] for v in videos]
+        card_video = str(db_card(cell).get("video") or "")
+        if s.get("cells_vid") not in names:
+            s["cells_vid"] = card_video if card_video in names else names[0]
+        v1, v2 = st.columns([3, 1], vertical_alignment="bottom")
+        v1.selectbox("Video", names, key="cells_vid")
+        chosen = next(v for v in videos if v["name"] == s["cells_vid"])
+        loaded = s.get("_cells_vid_data") or {}
+        if loaded.get("key") != (cell, chosen["name"]):
+            if v2.button("⬇️ Load it", key="cellsb_vidload", type="primary",
+                         **STRETCH):
+                try:
+                    with st.spinner("Reading the video from OneDrive…"):
+                        data = cell_store().cell_file(
+                            cell, chosen["name"], chosen.get("folder", ""))
+                    import tempfile
+
+                    old = (s.get("_cells_vid_data") or {}).get("path")
+                    if old and os.path.exists(old):
+                        os.unlink(old)
+                    with tempfile.NamedTemporaryFile(
+                            suffix=os.path.splitext(chosen["name"])[1]
+                            or ".mp4", delete=False) as f:
+                        f.write(data)
+                    s["_cells_vid_data"] = {"key": (cell, chosen["name"]),
+                                            "path": f.name}
+                    loaded = s["_cells_vid_data"]
+                except Exception as exc:
+                    st.error(f"Could not read it: {exc}")
+                    return
+            else:
+                st.caption("Load the video to choose the moment and zoom in.")
+                return
+        path = loaded["path"]
+        if not os.path.exists(path):
+            s.pop("_cells_vid_data", None)
+            st.caption("Load the video again.")
+            return
+        _, length = cells_frame(path, 0, 1, 0.5, 0.5)
+        c1, c2, c3, c4 = st.columns(4)
+        at = c1.slider("Time (s)", 0.0, max(float(length) - 0.05, 0.1), 0.0,
+                       0.05, key="cells_vid_at")
+        zoom = c2.slider("Zoom", 1.0, 8.0, 2.0, 0.25, key="cells_vid_zoom")
+        cx = c3.slider("Across", 0.0, 1.0, 0.5, 0.01, key="cells_vid_x",
+                       help="Where the zoom is centred, left to right.")
+        cy = c4.slider("Down", 0.0, 1.0, 0.5, 0.01, key="cells_vid_y",
+                       help="Where the zoom is centred, top to bottom.")
+        frame, _ = cells_frame(path, at, zoom, cx, cy)
+        if frame is None:
+            st.warning("No frame could be read at that moment.")
+            return
+        import cv2
+
+        ok, png = cv2.imencode(".png", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        s["_cells_frame_png"] = png.tobytes() if ok else None
+        p1, p2 = st.columns([2, 1], vertical_alignment="center")
+        p1.image(frame, caption=f"{chosen['name']} at {at:.2f} s, ×{zoom:g}",
+                 **STRETCH)
+        p2.button("⭐ Use this as the cell's picture", key="cellsb_usevid",
+                  type="primary", on_click=cells_use_frame, args=(cell,),
+                  **STRETCH)
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -41527,6 +41671,7 @@ def cells_pictures_box(cell):
     if not pictures:
         st.caption("No photos or videos yet: add microscope photos or the "
                    "cell's video below.")
+    cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
     every = bool(s.get(f"_cells_allpics_{cell}"))
     shown = pictures if every else pictures[:CELLS_PICTURES_SHOWN]
@@ -41579,6 +41724,44 @@ def cells_pictures_box(cell):
                           "Its ID is its video's name.")
     u2.button("⬆️ Add them", key=f"cellsb_addpics_{cell}",
               on_click=cells_add_pictures, args=(cell,), **STRETCH)
+
+
+class CellsUpload:
+    """A file of a cell, read from OneDrive, handed to a tab as if
+    uploaded there."""
+
+    def __init__(self, name, data):
+        self.name, self._data = name, data
+
+    def getvalue(self):
+        return self._data
+
+
+def cells_files_to_beats(cell):
+    """💓 The chosen raw files of a cell read in Beat analysis, as if added
+    there, the tab opened and the cell the one saved in."""
+    s = st.session_state
+    store = cell_store()
+    names = list(s.get(f"cells_tobeats_{cell}") or [])
+    ups, failed = [], []
+    for name in names:
+        try:
+            ups.append(CellsUpload(name, store.cell_file(cell, name)))
+        except Exception as exc:
+            failed.append(f"{name}: {exc}")
+    if not ups:
+        s["_cells_note"] = "⚠️ Could not read them: " + "; ".join(failed)
+        return
+    s["_cells_tobeats"] = ups
+    bt_add_upload("_cells_tobeats")
+    s.pop("_cells_tobeats", None)
+    s["db_cell"] = str(cell)
+    s[f"cells_tobeats_{cell}"] = []
+    s["_app_toast"] = (f"💓 {len(ups)} file{'s' if len(ups) != 1 else ''} "
+                       f"of {cell} open here.")
+    if failed:
+        s["_bt_note"] = "⚠️ Not read: " + "; ".join(failed)
+    app_open_tab("💓 Beat analysis")
 
 
 def cells_add_files(cell):
@@ -41789,6 +41972,20 @@ def cells_one(store, items):
             f"- [{cells_md(f['name'])}]({cells_href(f['url'])}) · "
             f"{f['size'] / 1e6:.2f} MB" if f.get("url")
             else f"- {cells_md(f['name'])}" for f in files))
+        readable = [f["name"] for f in files if str(f["name"]).lower()
+                    .endswith((".ibw", ".csv", ".txt", ".tsv", ".xlsx",
+                               ".xls", ".dat"))]
+        if readable:
+            r1, r2 = st.columns([3, 1.4], vertical_alignment="bottom")
+            r1.multiselect("Open in 💓 Beat analysis", readable,
+                           key=f"cells_tobeats_{cell}",
+                           placeholder="choose files (AFM .ibw, CSV, TXT…)")
+            r2.button("💓 Open them there", key="cellsb_tobeats",
+                      type="primary", on_click=cells_files_to_beats,
+                      args=(cell,), **STRETCH,
+                      disabled=not s.get(f"cells_tobeats_{cell}"),
+                      help="Read in Beat analysis as if added there; this "
+                           "cell is the one saved in.")
     else:
         st.caption("None yet.")
     f1, f2 = st.columns([3, 1], vertical_alignment="bottom")
