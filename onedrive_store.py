@@ -235,6 +235,9 @@ def explain(error_text, account="personal", tenant=None):
 
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
+# what app.py checks to know this file is the one it was written for
+STORE_VERSION = 5
+
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
 # upload is refused
@@ -1058,12 +1061,14 @@ class OneDriveStore:
     def cell_folders(self):
         """Every cell's folder in OneDrive (its name), the lists apart."""
         root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
-        names, url = [], f"{self._by_path(root)}:/children?$top=999"
+        names, url = [], f"{self._by_path(root)}:/children?$top=200"
         while url:
             try:
                 page = _request("GET", url, token=self.token())
-            except OneDriveError:
-                break
+            except OneDriveError as exc:
+                if _missing(exc):
+                    break
+                raise
             names += [c["name"] for c in page.get("value", []) if "folder" in c]
             url = page.get("@odata.nextLink")
         return names
