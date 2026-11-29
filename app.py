@@ -11335,6 +11335,27 @@ def od_config():
         return {}
 
 
+def od_root():
+    """The one OneDrive folder the app works in: Secrets' root_folder, else
+    "AFM cells". Never the drive's top, and not something a visitor can
+    change (the app is public: it sees only the cells' folder)."""
+    root = str(od_config().get("root_folder") or "").strip().strip("/")
+    return root or "AFM cells"
+
+
+def od_locked():
+    """The owner's OneDrive is in Secrets: nobody signs in to another
+    account from the app (the cells would go there), unless they know
+    Secrets' owner_password."""
+    if not str(od_config().get("refresh_token") or "").strip():
+        return False
+    password = str(od_config().get("owner_password") or "")
+    typed = str(st.session_state.get("od_owner_pw") or "")
+    import hmac
+
+    return not (password and hmac.compare_digest(password, typed))
+
+
 def od_configured():
     config = od_config()
     return bool(config.get("client_id")) and bool(
@@ -11448,8 +11469,7 @@ def od_connect(fresh=False):
     if od_needs_signin():
         s["_od_problem"] = "the sign-in is not done yet: 🗂 Cells, step 2"
         return None
-    store = onedrive_store.store_from_secrets(st, s.get("onedrive_root")
-                                              or None)
+    store = onedrive_store.store_from_secrets(st, od_root())
     if store is None:
         s["_od_problem"] = "not set up yet: 🗂 Cells, 3 steps, done once"
         return None
@@ -11521,6 +11541,7 @@ def db_items(refresh=False):
         try:
             s["_db_items"] = store.load_items_index()
             s["_db_cells"] = store.cell_names()
+            s.pop("_db_read_error", None)
             if shared:
                 holder.update(items=s["_db_items"].copy(),
                               cells=list(s["_db_cells"]),
@@ -11529,6 +11550,7 @@ def db_items(refresh=False):
             s["_db_items"] = pd.DataFrame()
             s["_db_cells"] = []
             s["_od_problem"] = f"could not read the database: {exc}"
+            s["_db_read_error"] = f"the list of saved analyses: {exc}"
     return s["_db_items"]
 
 
@@ -22924,8 +22946,7 @@ def od_sign_tenant():
 def od_signin_block(account, refresh_token, tenant=None):
     """The [onedrive] block for Secrets, with this sign-in's token in it."""
     config = od_config()
-    root = (config.get("root_folder") or st.session_state.get("onedrive_root")
-            or "AFM cells")
+    root = od_root()
     return ("[onedrive]\n"
             f'account = "{account}"\n'
             f'client_id = "{config.get("client_id", "")}"\n'
@@ -23050,6 +23071,11 @@ def od_signin_finish(payload, account, tenant=None):
     config = od_config()
     token = str(payload.get("refresh_token") or "")
     s["_device_login"] = None
+    if od_locked():
+        s["_od_signin_error"] = ("This app keeps its cells in its owner's "
+                                 "OneDrive only: signing in to another "
+                                 "account is turned off.")
+        return False
     if not token:
         s["_od_signin_error"] = ("Microsoft signed you in but gave no "
                                  "refresh token: offline_access is missing "
@@ -23059,8 +23085,7 @@ def od_signin_finish(payload, account, tenant=None):
     store = onedrive_store.OneDriveStore(
         client_id=config.get("client_id"), tenant=tenant,
         refresh_token=token, account=account,
-        root_folder=s.get("onedrive_root") or config.get("root_folder")
-        or "AFM cells")
+        root_folder=od_root())
     status = store.check()
     if not status.get("ok"):
         s["_od_signin_error"] = ("Signed in, but OneDrive did not answer: "
@@ -23198,6 +23223,18 @@ def od_signin(where):
     """
     s = st.session_state
     config = od_config()
+    if od_locked():
+        st.caption("🔒 The cells are kept in the owner's OneDrive only, and "
+                   "the app reaches nothing else in it. Signing in to "
+                   "another account is turned off.")
+        if config.get("owner_password"):
+            st.text_input("Owner password, to sign in again", type="password",
+                          key="od_owner_pw")
+        else:
+            st.caption("Owner: to sign in again from the app (if OneDrive "
+                       "stops answering), add owner_password = \"…\" to "
+                       "[onedrive] in Secrets.")
+        return
     account = od_sign_account(where)
     if not config.get("account") and not s.get("_od_account_override"):
         st.selectbox("Account type", list(onedrive_store.ACCOUNTS.keys()),
@@ -23354,8 +23391,7 @@ def od_check_steps():
             "yes, until the app restarts (not in Secrets yet: 🔑 Stay "
             "signed in after the app restarts)")
     add(True, "Account type", str(config.get("account") or "personal"))
-    store = signed or onedrive_store.store_from_secrets(
-        st, s.get("onedrive_root") or None)
+    store = signed or onedrive_store.store_from_secrets(st, od_root())
     started = time.time()
     try:
         store.token()
@@ -23967,7 +24003,8 @@ with st.sidebar:
             if od_store() is None:
                 st.caption("Set it up in the 🗂 Cells tab: 3 steps, done "
                            "once.")
-            st.text_input("Folder for the cells", key="onedrive_root")
+            st.caption(f"Folder: {od_root()} (only this folder of the "
+                       "OneDrive is used)")
 
     with st.expander("🗄️ Google Sheets (optional mirror)"):
         if SHEETS_IMPORT_ERROR:
@@ -30350,7 +30387,7 @@ with tab_db:
                             image = None
                             if thumb_id and str(thumb_id) not in ("", "nan"):
                                 image = cached_thumbnail(
-                                    st.session_state["onedrive_root"], str(thumb_id)
+                                    od_root(), str(thumb_id)
                                 )
                             if image:
                                 st.image(image, **STRETCH)
@@ -40964,8 +41001,9 @@ def db_cards(refresh=False):
         else:
             try:
                 s["_db_cards"] = store.load_cells_index()
-            except Exception:
+            except Exception as exc:
                 s["_db_cards"] = pd.DataFrame()
+                s["_db_read_error"] = f"the list of cells: {exc}"
             if shared:
                 holder.update(cards=s["_db_cards"].copy(),
                               cards_at=time.time())
@@ -41750,6 +41788,12 @@ def cells_tab():
     note = s.pop("_cells_note", None)
     if note:
         (st.success if note.startswith("✅") else st.warning)(note)
+    db_items()
+    db_cards()
+    if s.get("_db_read_error"):
+        st.error(f"OneDrive could not be read, so saved cells may be "
+                 f"missing below. It could not read {s['_db_read_error']}. "
+                 "🔄 Read again tries once more.")
     if s.get("cells_mode") not in CELLS_MODES:
         s["cells_mode"] = s.get("_cells_mode_last") or CELLS_MODES[0]
     m1, m2 = st.columns([3, 1], vertical_alignment="center")
