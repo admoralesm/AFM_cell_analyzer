@@ -11527,6 +11527,21 @@ def db_cell_typed(where):
     if value:
         s["db_cell"] = value
         s[f"dbn_{where}"] = ""
+        db_cell_made(where, value)
+
+
+def db_cell_made(where, cell):
+    """A new cell named on 🗂 Cells: its card made now, so it is in the
+    list of cells straight away (elsewhere it is made by the first save)."""
+    if where != "cells" or not cell:
+        return
+    try:
+        cells_ensure_card(cell_store(), cell)
+        db_items(refresh=True)
+        st.session_state["_cells_note"] = f"✅ New cell {cell}."
+    except Exception as exc:
+        st.session_state["_cells_note"] = (f"⚠️ {cell} could not be made "
+                                           f"in OneDrive: {exc}")
 
 
 def db_today():
@@ -11558,7 +11573,9 @@ def db_next_id(day=None):
 
 def db_cell_new_id(where):
     """📅 The next ID taken as the new cell."""
-    st.session_state["db_cell"] = db_next_id()
+    cell = db_next_id()
+    st.session_state["db_cell"] = cell
+    db_cell_made(where, cell)
 
 
 def db_video_id():
@@ -11574,6 +11591,7 @@ def db_cell_video_id(where):
     """🎬 The open video's name taken as the new cell's ID."""
     if db_video_id():
         st.session_state["db_cell"] = db_video_id()
+        db_cell_made(where, db_video_id())
 
 
 def db_cell_picker(where):
@@ -40944,6 +40962,11 @@ def cells_cover(card, pictures):
     return None
 
 
+CELLS_COLUMNS = ["Cell", "Date", "Cantilever", "k (N/m)", "Cell type",
+                 "Sample", "Condition", "Notes", "Analyses", "Saved",
+                 "Last saved", "Analysed by", "_card"]
+
+
 def cells_catalog():
     """
     Every cell, one row each: its ID, date (its card's, else the date in
@@ -41001,7 +41024,7 @@ def cells_catalog():
                                 for kind, n in sorted(counts.items())),
             "Last saved": saved[-1][:16].replace("T", " ") if saved else "",
             "Analysed by": ", ".join(who), "_card": bool(card)})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=CELLS_COLUMNS)
 
 
 CELLS_MODES = ("🗂 All cells", "🧫 One cell")
