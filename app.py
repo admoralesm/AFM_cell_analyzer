@@ -23637,8 +23637,12 @@ def od_check_steps():
         lines.append(("✅" if ok else "❌", step, str(detail)))
         return ok
 
+    where = str(getattr(onedrive_store, "__file__", "") or "")
+    version = getattr(onedrive_store, "STORE_VERSION", 0)
     if not add(onedrive_store is not None, "onedrive_store.py",
-               "loaded" if onedrive_store is not None
+               (f"loaded, version {version} (app.py wants "
+                f"{COMPANION_VERSIONS.get('onedrive_store', 0)}) · {where}")
+               if onedrive_store is not None
                else (ONEDRIVE_IMPORT_ERROR or "did not load")):
         return lines, None
     missing = [n for n in ("save_item", "load_items_index", "cell_names")
@@ -42383,26 +42387,59 @@ def cells_load_items(cell, items):
     app_open_tab(CELL_TAB_OF.get(opened[0][0], CELL_KINDS.get(opened[0][0])))
 
 
+def cells_bin(store, path):
+    """One folder or file of the cells to OneDrive's recycle bin, from
+    here: the same request store.delete_item makes, so deleting works
+    with an onedrive_store.py that has no delete in it yet."""
+    onedrive_store._request("DELETE", store._by_path(path),
+                            token=store.token())
+
+
+def cells_delete_item(store, cell, kind, item_id):
+    """An analysis to the recycle bin and out of the list of analyses,
+    whichever onedrive_store.py is loaded."""
+    if hasattr(store, "delete_item"):
+        store.delete_item(cell, kind, item_id)
+        return
+    try:
+        cells_bin(store, store._item_folder(cell, kind, item_id))
+    except Exception as exc:
+        # already gone from OneDrive: its line still goes out of the list
+        if "404" not in str(exc) and "not found" not in str(exc).lower():
+            raise
+    frame = store.load_items_index()
+    if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+        gone = ((frame["item_id"].astype(str) == str(item_id))
+                & (frame["cell"].astype(str) == str(cell))
+                & (frame["kind"].astype(str) == str(kind)))
+        store._put_items_index(frame[~gone])
+
+
+def cells_delete_file(store, cell, name):
+    """A raw file of a cell to the recycle bin, whichever
+    onedrive_store.py is loaded."""
+    if hasattr(store, "delete_cell_file"):
+        store.delete_cell_file(cell, name)
+        return
+    cells_bin(store, f"{store.cells_folder()}/"
+                     f"{onedrive_store.safe_name(cell)}/Files/{name}")
+
+
 def cells_delete(cell, what):
     """🗑 Confirmed: an analysis (or a raw file) of the cell to OneDrive's
     recycle bin."""
     s = st.session_state
     store = cell_store()
     s.pop("_cells_del", None)
-    if not hasattr(store, "delete_item"):
-        s["_cells_note"] = ("⚠️ Could not delete it: onedrive_store.py on "
-                            "GitHub is older than app.py. Upload the new "
-                            "onedrive_store.py too, then 🔄.")
-        return
     try:
         if what["type"] == "item":
-            store.delete_item(cell, what["kind"], what["item_id"])
+            cells_delete_item(store, cell, what["kind"], what["item_id"])
             db_items_stale()
             for key in ("_opened_" + str(what["kind"]),):
                 if (s.get(key) or {}).get("item_id") == what["item_id"]:
                     s.pop(key, None)
         else:
-            store.delete_cell_file(cell, what["name"])
+            cells_delete_file(store, cell, what["name"])
             s.pop(f"_cells_files_{cell}", None)
         s["_cells_note"] = (f"✅ 🗑 “{what['label']}” is in OneDrive's "
                             "recycle bin (onedrive.live.com → Recycle bin, "
