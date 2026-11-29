@@ -976,6 +976,20 @@ class OneDriveStore:
                     & (frame["kind"].astype(str) == str(kind)))
             self._put_items_index(frame[~gone])
 
+    def item_files(self, cell, kind, item_id):
+        """The files of a saved analysis (one folder down too: each
+        signal's of a group), as paths inside its folder."""
+        folder = self._item_folder(cell, kind, item_id)
+        out = []
+        for entry in self._children(folder):
+            if "folder" in entry:
+                out += [f"{entry['name']}/{e['name']}"
+                        for e in self._children(f"{folder}/{entry['name']}")
+                        if "file" in e]
+            elif "file" in entry:
+                out.append(entry["name"])
+        return sorted(out)
+
     def delete_cell_file(self, cell, name, folder="Files"):
         """One of a cell's files to OneDrive's recycle bin."""
         root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
