@@ -422,7 +422,18 @@ def import_companion(name):
     import importlib.util
 
     try:
-        return importlib.import_module(name), None
+        module = importlib.import_module(name)
+        # a file replaced since it was loaded (a new one uploaded while the
+        # app kept running) loaded again, not the old one kept in memory
+        where = getattr(module, "__file__", None)
+        stamp = os.path.getmtime(where) if where and os.path.exists(where) \
+            else None
+        if stamp and getattr(module, "_app_loaded_at", None) not in (
+                None, stamp):
+            module = importlib.reload(module)
+        if stamp:
+            module._app_loaded_at = stamp
+        return module, None
     except Exception as exc:  # pragma: no cover - depends on the deployment
         first = f"{type(exc).__name__}: {exc}"
 
@@ -11461,8 +11472,18 @@ def od_store():
     connected from the secrets by itself the first time it is asked for in
     a session."""
     s = st.session_state
+    # a connection made by an older onedrive_store.py, still in memory
+    # after the new one was uploaded: given the new one's abilities, its
+    # sign-in kept
+    holder = od_holder()
+    for keep in (s, holder or {}):
+        old = keep.get("onedrive_store" if keep is s else "store")
+        if old is not None and OneDriveStore is not None \
+                and not isinstance(old, OneDriveStore):
+            fresh = OneDriveStore.__new__(OneDriveStore)
+            fresh.__dict__.update(old.__dict__)
+            keep["onedrive_store" if keep is s else "store"] = fresh
     if s.get("onedrive_store") is None:
-        holder = od_holder()
         if holder is not None and holder.get("store") is not None:
             s["onedrive_store"] = holder["store"]
             s.pop("_od_problem", None)
@@ -24099,14 +24120,18 @@ if st.session_state.get("ui_compact", True):
 SHOW_VIDEO_TAB = False
 SHOW_DATABASE_TAB = False
 
-# The order of the work: Beat analysis first (the tab the app opens on:
-# AFM files load straight into it), then the video, the AFM output and
+# The order of the work: the cells first (the tab the app opens on: a
+# cell chosen, or taken up where it was left), Beat analysis next (AFM
+# files load straight into it), then the video, the AFM output and
 # comparing traces, one force curve against time, making the force-strain
 # file, then the fitting (everything that belongs to it, as its own tabs
 # inside), then the rest. The two tabs that can be hidden go last; they are
-# hidden by CSS on the n-th button of the top tab bar only (the Fitting tab
-# stays the 10th).
+# hidden by CSS on the n-th button of the top tab bar only, each found by
+# its label.
 APP_TAB_LABELS = [
+    # the cells first: where work starts, and is taken up again
+    "🗂 Cells",
+    "📊 Across cells",
     "💓 Beat analysis",
     "🎬 Video: clip and analyze",
     "🔬 AFM output analysis",
@@ -24117,8 +24142,6 @@ APP_TAB_LABELS = [
     "📈 Single force curve",
     "🔧 Create force-ε file from ibw files",
     "🧮 Fitting",
-    "🗂 Cells",
-    "📊 Across cells",
     "🎥 Compression video",
     "📋 Database",
 ]
@@ -24158,12 +24181,18 @@ try:
 except TypeError:
     _APP_TABS = st.tabs(APP_TAB_LABELS)
     APP_TABS_TRACKED = False
+# each tab by its label, whatever its place in the bar
 (
     tab_beats, tab_motion, tab_afm, tab_stack, tab_series, tab_fm,
     tab_fourier, tab_force, tab_igor, tab_fitting, tab_celldb, tab_across,
     tab_video, tab_db,
-) = _APP_TABS
-FITTING_TAB_NUMBER = 10
+) = [dict(zip(APP_TAB_LABELS, _APP_TABS))[label] for label in (
+    "💓 Beat analysis", "🎬 Video: clip and analyze",
+    "🔬 AFM output analysis", "📚 Stack & compare", "🔗 Series",
+    "🤝 Force and motion", "〰 Fourier", "📈 Single force curve",
+    "🔧 Create force-ε file from ibw files", "🧮 Fitting", "🗂 Cells",
+    "📊 Across cells", "🎥 Compression video", "📋 Database")]
+FITTING_TAB_NUMBER = APP_TAB_LABELS.index("🧮 Fitting") + 1
 
 
 def app_fragment(func, key=None):
@@ -41454,11 +41483,8 @@ def cells_pictures_box(cell):
         st.button(f"Show all {len(pictures)}", key=f"cellsb_allpics_{cell}",
                   on_click=lambda: s.update(
                       {f"_cells_allpics_{cell}": True}))
-    types = sorted({e.lstrip(".") for e in
-                    getattr(onedrive_store, "PICTURE_TYPES", ())
-                    + getattr(onedrive_store, "VIDEO_TYPES", ())}) or None
     u1, u2 = st.columns([3, 1], vertical_alignment="bottom")
-    u1.file_uploader("Add photos or the cell's video", type=types,
+    u1.file_uploader("Add photos or the cell's video", type=None,
                      accept_multiple_files=True,
                      key=f"cellsp_{int(s.get('_cells_picver', 0) or 0)}",
                      help="Into the cell's Pictures folder in OneDrive. "
