@@ -35003,9 +35003,10 @@ with tab_series:
 # what the mouse does on the beat plot: zoom (and a click on a ▲ ▼
 # removes that peak, on a ✕ puts it back), box peaks away, or drag a line
 # short, so all six fit on one row; the ⓘ help says what each does
-BT_MOUSE = ("🔍 Zoom", "🗑 Remove peaks", "🔇 Quiet part", "📏 Measure",
-            "━ Baseline", "━ Upper", "━ Lower")
-BT_ZOOM, BT_BOX, BT_QUIET, BT_MEASURE, BT_BASE, BT_UP, BT_LOW = BT_MOUSE
+BT_MOUSE = ("🔍 Zoom", "🗑 Remove peaks", "🎯 Zero", "🔇 Quiet part",
+            "📏 Measure", "━ Baseline", "━ Upper", "━ Lower")
+(BT_ZOOM, BT_BOX, BT_ZEROC, BT_QUIET, BT_MEASURE, BT_BASE, BT_UP,
+ BT_LOW) = BT_MOUSE
 BT_MARKS = ("positive peaks", "negative peaks", "left out")
 # the plot's look by default, as for a publication: lines as thick as the
 # axes, black axes boxed with ticks outside, no grid, a large font
@@ -35692,8 +35693,93 @@ def bt_columns(frame):
     return out
 
 
+def bt_zero_shift(sid, zero):
+    """
+    The zero of x moved: everything held by its time moves with it (the
+    peaks taken out by hand and put back, the beats marked by hand, the
+    measuring points and the window), so nothing points at the wrong beat.
+    """
+    s = st.session_state
+    before = s.get(f"_bt_zero_{sid}")
+    if before is None:
+        s[f"_bt_zero_{sid}"] = float(zero)
+        return
+    delta = float(before) - float(zero)
+    if abs(delta) < 1e-12:
+        return
+    s[f"_bt_zero_{sid}"] = float(zero)
+    for key in (f"_bt_out_{sid}", f"_bt_in_{sid}"):
+        s[key] = [float(v) + delta for v in (s.get(key) or [])]
+    marks = s.get(f"bt_rhman_{sid}") or {}
+    if marks:
+        s[f"bt_rhman_{sid}"] = {bt_rh_key(float(k) + delta): v
+                                for k, v in marks.items()}
+    for key in (f"bt_ma_{sid}", f"bt_mb_{sid}"):
+        if s.get(key) is not None:
+            s[key] = float(s[key]) + delta
+    if s.get("bt_pick") == sid:
+        for key in ("bt_xmin", "bt_xmax"):
+            if s.get(key) is not None:
+                s[key] = float(s[key]) + delta
+    s["_bt_tab_ver"] = int(s.get("_bt_tab_ver", 0) or 0) + 1
+
+
+def bt_zero_of(sid, x, y):
+    """Where this signal's x = 0 goes (🎯 Zero of x at), on its own
+    axis."""
+    s = st.session_state
+    mode = s.get(f"bt_zmode_{sid}")
+    if mode not in sc.ZERO_MODES:
+        mode = sc.ZERO_MODES[0]
+    if mode == sc.ZERO_MODES[0]:
+        return 0.0
+    try:
+        return float(sc.zero_point(
+            x, y, mode, float(s.get(f"bt_zval_{sid}") or 0.0),
+            float(s.get(f"bt_zlevel_{sid}") or 0.0)))
+    except Exception:
+        return 0.0
+
+
+def bt_zero_box(sid, got):
+    """🎯 Where x = 0 is: as in the file, the start, a value typed, the
+    highest or lowest point, a level crossing, or a click on the plot."""
+    s = st.session_state
+    xu = got.get("x_unit") or ""
+    if s.get(f"bt_zmode_{sid}") not in sc.ZERO_MODES:
+        s[f"bt_zmode_{sid}"] = sc.ZERO_MODES[0]
+    z1, z2 = st.columns([1.6, 1], vertical_alignment="bottom")
+    z1.selectbox("🎯 Zero of x at", sc.ZERO_MODES[:-1], key=f"bt_zmode_{sid}",
+                 help="Where this recording's x = 0 is, as on 📚 Stack & "
+                      "compare: the first point, a value you type, its "
+                      "highest or lowest point, or where it first crosses "
+                      "a level. Everything marked by hand moves with it. "
+                      "🎯 Zero on the plot (the mouse row) sets it by "
+                      "clicking.")
+    mode = s[f"bt_zmode_{sid}"]
+    if mode == "A value I type":
+        z2.number_input(f"at x = ({xu})" if xu else "at x =",
+                        key=f"bt_zval_{sid}", format="%.6g",
+                        value=None if f"bt_zval_{sid}" in s else 0.0)
+    elif mode == "Where it first crosses a level":
+        z2.number_input("level y =", key=f"bt_zlevel_{sid}", format="%.6g",
+                        value=None if f"bt_zlevel_{sid}" in s else 0.0)
+    elif mode != sc.ZERO_MODES[0]:
+        z2.caption(f"x = 0 at {bta.pretty(s.get(f'_bt_zero_{sid}', 0.0), 4)}"
+                   f" {xu}".rstrip() + " of the file.")
+
+
+def bt_zero_here(sid, at):
+    """🎯 A click on the plot: that moment becomes x = 0. Kept for the
+    next run, as 🎯 Zero of x at is already on the page by now."""
+    s = st.session_state
+    s["_bt_zero_pending"] = (
+        sid, float(at) + float(s.get(f"_bt_zero_{sid}") or 0.0))
+
+
 def bt_signal(sid):
-    """(x, y, x column, y column) of a signal, as chosen."""
+    """(x, y, x column, y column) of a signal, as chosen, its x from its
+    zero (🎯 Zero of x at)."""
     s = st.session_state
     frame = s["_bt_sets"][sid]["frame"]
     cols = bt_columns(frame)
@@ -35710,7 +35796,10 @@ def bt_signal(sid):
     y = pd.to_numeric(frame[ycol], errors="coerce").to_numpy(float)
     ok = np.isfinite(x) & np.isfinite(y)
     order = np.argsort(x[ok], kind="stable")
-    return x[ok][order], y[ok][order], xcol, ycol
+    x, y = x[ok][order], y[ok][order]
+    zero = bt_zero_of(sid, x, y)
+    bt_zero_shift(sid, zero)
+    return x - zero, y, xcol, ycol
 
 
 # smoothing a new signal starts with (points), so the lines and the peaks
@@ -36173,6 +36262,10 @@ def bt_apply_pending(sid):
     """A line dragged on the plot (last run), into its setting, before the
     boxes are drawn."""
     s = st.session_state
+    zero = s.pop("_bt_zero_pending", None)
+    if zero and zero[0] == sid:
+        s[f"bt_zval_{sid}"] = float(zero[1])
+        s[f"bt_zmode_{sid}"] = "A value I type"
     clicked = s.pop("_bt_measure_pending", None)
     if clicked and clicked[0] == sid:
         a, b = s.get(f"bt_ma_{sid}"), s.get(f"bt_mb_{sid}")
@@ -36455,6 +36548,7 @@ def bt_settings(sid, got):
                  args=(sid,))
     c2.selectbox("y", cols, key=key("y"), on_change=bt_columns_changed,
                  args=(sid,))
+    bt_zero_box(sid, got)
     unit = bta.unit_of(s.get(key("y")))
     st.markdown("**〰 The lines**")
     st.radio("Baseline", bta.BASELINES, key=key("bmode"), horizontal=True,
@@ -36748,6 +36842,42 @@ def bt_small_box(sid, got):
                "✕ on the plot to put one back.")
 
 
+def bt_to_cell_box(sid, got):
+    """📌 This plot kept in the cell as a figure, ready for a paper: on
+    the cell's page in 🗂 Cells, and a panel in 🖼 Figure for
+    publication."""
+    s = st.session_state
+    cell = str(s.get("db_cell") or "")
+    st.markdown("**📌 This plot as a figure**")
+    st.caption("📄 Publication style (under 🎨 Plot) first, if you have "
+               "not already: thick lines, black axes, a large font.")
+    if cell_store() is None or not cell:
+        st.caption("Choose the cell in ☁️ Database (bottom right) to keep "
+                   "it there.")
+        return
+    name = s["_bt_sets"][sid]["name"]
+    st.text_input("Name", key=f"bt_figname_{sid}",
+                  placeholder=f"{name}, beats")
+    st.text_input("Note", key=f"bt_fignote_{sid}",
+                  placeholder="what it shows…")
+    if st.button(f"📌 Send it to {cell}", key=f"btb_tocell_{sid}",
+                 type="primary", **STRETCH):
+        title = (str(s.get(f"bt_figname_{sid}") or "").strip()
+                 or f"{name}, beats")
+        figure = bt_figure(got)
+        try:
+            db_save_item("figure", lambda n, nt: (
+                {"source": "💓 Beat analysis", "file": bt_file_used(sid) or ""},
+                {"figure.json": figure.to_json(),
+                 "plot.html": figure.to_html(include_plotlyjs="cdn")}),
+                cell, title, str(s.get(f"bt_fignote_{sid}") or ""),
+                str(s.get("db_analyst") or ""))
+            st.success(f"✅ “{title}” is on {cell}'s page (🗂 Cells), and "
+                       "can be a panel in 🖼 Figure for publication.")
+        except Exception as exc:
+            st.error(f"Could not send it: {exc}")
+
+
 def bt_quick_remove(sid, got):
     """🧹 Peaks removed by kind or size, in one click each."""
     s = st.session_state
@@ -36801,6 +36931,8 @@ def bt_plot(sid, got):
              "🗑 Remove peaks: drag a box over peaks to take them out of "
              "the beats all at once (a box over removed ones only puts "
              "them back). "
+             "🎯 Zero: a click on the signal makes that moment x = 0 "
+             "(everything marked moves with it). "
              "🔇 Quiet part: drag a box over a part with no beats to "
              "measure its noise. "
              "📏 Measure: click two points on the signal (A, then B) to "
@@ -36809,8 +36941,9 @@ def bt_plot(sid, got):
              "height the line should be.") or BT_ZOOM
     # the two things most wanted for a figure, in sight: a clean plot and
     # the y axis title; the rest under 🎨 Plot
-    mc, mt, m3, m4, m5, m2 = st.columns([1.15, 2.0, 0.75, 1.0, 1.05, 0.8],
-                                        vertical_alignment="center")
+    mc, mt, m3, m4, m5, m6, m2 = st.columns(
+        [1.1, 1.7, 0.7, 0.95, 1.0, 0.85, 0.75],
+        vertical_alignment="center")
     mc.toggle("🧼 Signal only", key="bt_clean", on_change=bt_clean_changed,
               help="On: every line, mark, shading and number hidden, the "
                    "signal alone, for a figure. Off: all shown again. Each "
@@ -36831,6 +36964,8 @@ def bt_plot(sid, got):
                               "beats. Those the filters leave out (cut "
                               "off, settling, small: 💓 Beats) stay out; "
                               "click one to put it back.")
+    with m6.popover("📌 Figure", **STRETCH):
+        bt_to_cell_box(sid, got)
     with m5.popover("🧹 Remove…", **STRETCH):
         bt_small_box(sid, got)
         st.divider()
@@ -36884,7 +37019,7 @@ def bt_plot(sid, got):
     bt_window_box(sid, got)
     drawing = mouse in (BT_BASE, BT_UP, BT_LOW)
     boxing = mouse in (BT_BOX, BT_QUIET)
-    measuring = mouse == BT_MEASURE
+    measuring = mouse in (BT_MEASURE, BT_ZEROC)
     fig = bt_figure(got, clickable=measuring,
                     peak_click=not (drawing or boxing or measuring))
     if drawing:
@@ -36973,7 +37108,11 @@ def bt_plot(sid, got):
                       == "signal"]
         except Exception:
             points = []
-        if points:
+        if points and mouse == BT_ZEROC:
+            bt_zero_here(sid, float(points[-1]["x"]))
+            s["_bt_chart_ver"] = ver + 1
+            app_rerun_here()
+        elif points:
             s["_bt_measure_pending"] = (sid, float(points[-1]["x"]))
             s["_bt_chart_ver"] = ver + 1
             app_rerun_here()
@@ -38487,7 +38626,7 @@ BT_DB_SETTINGS = ("x", "y", "sm", "bmode", "base", "hi", "lo", "minw",
                   "merge", "gap", "order", "fu", "k", "nz0", "nz1",
                   "nzmode", "nzval", "nzk", "ma", "mb", "tmode", "tk",
                   "tpct", "minh", "skip0", "cut", *BT_RH_DEFAULTS,
-                  "rhman")
+                  "rhman", "zmode", "zval", "zlevel")
 
 
 def bt_db_store():
@@ -44129,6 +44268,207 @@ PUB_MODES = ("Lines", "Dots", "Lines and dots")
 PUB_PALETTE = CELL_COLORS
 
 
+# ---------------------------------------------- 🖼 the Figures folder ----
+#
+# Figures made for a paper live in their own folder beside the cells
+# (AFM cells/figures/<name>/), each with the figure to open in a browser,
+# the panels it was built from (to put it back on the tab) and a picture
+# of it. A line each in figures_index.csv.
+
+FIGS_INDEX = "figures_index.csv"
+FIGS_FIELDS = ["figure", "saved_at", "by", "notes", "panels", "cells"]
+
+
+def figs_folder(store, make=False):
+    """The figures' folder beside the cells."""
+    root = str(store.root_folder or "").strip("/")
+    if make:
+        return store.ensure_folder("figures", store.ensure_folder(root)
+                                   if root else "")
+    return "/".join(p for p in (root, "figures") if p)
+
+
+def figs_index(refresh=False):
+    """Every figure saved in the folder, newest first."""
+    s = st.session_state
+    store = cell_store()
+    if store is None:
+        return pd.DataFrame(columns=FIGS_FIELDS)
+    if refresh or s.get("_figs_index") is None:
+        try:
+            text = store._download(
+                f"{figs_folder(store)}/{FIGS_INDEX}").decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text), dtype=str,
+                                keep_default_na=False)
+        except Exception:
+            frame = pd.DataFrame(columns=FIGS_FIELDS)
+        for column in FIGS_FIELDS:
+            if column not in frame:
+                frame[column] = ""
+        if "saved_at" in frame and not frame.empty:
+            frame = frame.sort_values("saved_at", ascending=False)
+        s["_figs_index"] = frame
+    return s["_figs_index"]
+
+
+def figs_put_index(frame):
+    store = cell_store()
+    store.upload(figs_folder(store, make=True), FIGS_INDEX,
+                 frame[FIGS_FIELDS].to_csv(index=False))
+    st.session_state["_figs_index"] = frame
+
+
+def figs_save(name, figure, panels, notes, who, cells=""):
+    """💾 One figure kept in the folder: itself, what it was built from,
+    and its line in the list."""
+    store = cell_store()
+    stamp = datetime.now()
+    folder = store.ensure_folder(onedrive_store.plain_name(name),
+                                 figs_folder(store, make=True))
+    store.upload(folder, "figure.html",
+                 figure.to_html(include_plotlyjs="cdn"))
+    store.upload(folder, "figure.json", figure.to_json())
+    store.upload(folder, "panels.json", json.dumps(panels, default=str))
+    row = {"figure": name, "saved_at": stamp.isoformat(timespec="seconds"),
+           "by": who, "notes": notes,
+           "panels": str(len(panels.get("_pub_panels") or [])),
+           "cells": cells}
+    frame = figs_index(refresh=True)
+    frame = frame[frame["figure"].astype(str) != str(name)]
+    figs_put_index(pd.concat([frame, pd.DataFrame([row])],
+                             ignore_index=True)[FIGS_FIELDS])
+    return folder
+
+
+def figs_load(name):
+    """A saved figure's panels back on the tab."""
+    s = st.session_state
+    store = cell_store()
+    folder = f"{figs_folder(store)}/{onedrive_store.plain_name(name)}"
+    panels = json.loads(store._download(f"{folder}/panels.json")
+                        .decode("utf-8"))
+    for key in [k for k in list(s) if str(k).startswith(("pub_", "_pub_"))]:
+        s.pop(key, None)
+    kept = 0
+    for key, value in panels.items():
+        if str(key).startswith(FIGS_NOT_KEPT):
+            continue
+        try:
+            s[key] = value
+            kept += 1
+        except Exception:
+            pass
+    s["_figs_note"] = f"✅ “{name}” is back on the tab."
+
+
+def figs_delete(name):
+    """🗑 A figure to OneDrive's recycle bin, its line out of the list."""
+    s = st.session_state
+    store = cell_store()
+    folder = f"{figs_folder(store)}/{onedrive_store.plain_name(name)}"
+    try:
+        cells_bin(store, folder)
+    except Exception as exc:
+        if "404" not in str(exc) and "not found" not in str(exc).lower():
+            s["_figs_note"] = f"⚠️ Could not delete it: {exc}"
+            return
+    frame = figs_index(refresh=True)
+    figs_put_index(frame[frame["figure"].astype(str) != str(name)])
+    s["_figs_note"] = (f"🗑 “{name}” is in OneDrive's recycle bin "
+                       "(onedrive.live.com → Recycle bin, to restore it).")
+
+
+# the panels' buttons: what they did is already in the panels, and
+# Streamlit does not let a button's state be set
+FIGS_NOT_KEPT = ("pub_up_", "pub_down_", "pub_rm_")
+
+
+def figs_panels_now():
+    """What the tab is showing, to save with the figure."""
+    s = st.session_state
+    keys = [k for k in s if str(k).startswith("pub_")
+            and not str(k).startswith(FIGS_NOT_KEPT)]
+    out = {k: s[k] for k in keys if not isinstance(s[k], (bytes, bytearray))}
+    out["_pub_panels"] = list(s.get("_pub_panels") or [])
+    out["_pub_n"] = int(s.get("_pub_n", 0) or 0)
+    return out
+
+
+def figs_box(figure, cells=""):
+    """💾 Keep this figure in the Figures folder, and open or delete the
+    ones kept there."""
+    s = st.session_state
+    store = cell_store()
+    if store is None:
+        return
+    note = s.pop("_figs_note", None)
+    if note:
+        (st.success if note.startswith("✅") else st.info)(note)
+    with st.expander("🗂 The Figures folder (beside the cells)",
+                     expanded=False):
+        n1, n2 = st.columns([3, 1.2], vertical_alignment="bottom")
+        n1.text_input("Name of the figure", key="figs_name",
+                      placeholder="Figure 1")
+        name = str(s.get("figs_name") or "").strip()
+        n2.button("💾 Keep it in Figures", key="figsb_save", **STRETCH,
+                  type="primary", disabled=not (name and figure is not None),
+                  help="Into AFM cells/figures/ in OneDrive, with what it "
+                       "was built from, so it opens again here. The same "
+                       "name takes its place.")
+        st.text_input("Note", key="figs_note",
+                      placeholder="what it shows, which paper…")
+        if s.get("figsb_save") and name and figure is not None:
+            try:
+                figs_save(name, figure, figs_panels_now(),
+                          str(s.get("figs_note") or ""),
+                          str(s.get("db_analyst") or ""), cells)
+                st.success(f"✅ “{name}” kept in the Figures folder.")
+            except Exception as exc:
+                st.error(f"Could not keep it: {exc}")
+        index = figs_index()
+        r1, r2 = st.columns([3, 1], vertical_alignment="bottom")
+        r1.markdown(f"**Kept there ({len(index)})**")
+        r2.button("🔄", key="figsb_refresh", **STRETCH,
+                  on_click=lambda: figs_index(refresh=True),
+                  help="Read the folder again.")
+        if index.empty:
+            st.caption("None yet.")
+            return
+        names = [str(v) for v in index["figure"]]
+        if s.get("figs_pick") not in names:
+            s["figs_pick"] = names[0]
+        p1, p2, p3 = st.columns([3, 1, 0.7], vertical_alignment="bottom")
+        p1.selectbox("Figure", names, key="figs_pick",
+                     format_func=lambda n: (
+                         f"{n} · {str(index.set_index('figure').loc[n, 'saved_at'])[:16].replace('T', ' ')}"
+                         if n in set(names) else n))
+        p2.button("📂 Open it here", key="figsb_open", **STRETCH,
+                  on_click=lambda: figs_load(s["figs_pick"]),
+                  help="Its panels back on this tab, as they were.")
+        p3.button("🗑", key="figsb_del", **STRETCH,
+                  on_click=lambda: s.update(
+                      _figs_del=s.get("figs_pick")),
+                  help="Delete it (to OneDrive's recycle bin, after you "
+                       "say yes).")
+        going = s.get("_figs_del")
+        if going:
+            st.warning(f"Delete “{going}” from the Figures folder? It goes "
+                       "to OneDrive's recycle bin.", icon="🗑")
+            y1, y2 = st.columns(2)
+            y1.button("🗑 Yes, delete it", key="figsb_delyes", **STRETCH,
+                      type="primary",
+                      on_click=lambda: (figs_delete(going),
+                                        s.pop("_figs_del", None)))
+            y2.button("Keep it", key="figsb_delno", **STRETCH,
+                      on_click=lambda: s.pop("_figs_del", None))
+        st.dataframe(index[["figure", "saved_at", "by", "panels", "notes"]]
+                     .rename(columns={"figure": "Figure",
+                                      "saved_at": "Saved", "by": "By",
+                                      "panels": "Panels",
+                                      "notes": "Notes"}),
+                     hide_index=True, **STRETCH)
+
+
 def pub_items(kinds=None):
     """Every saved analysis of every cell (of ``kinds``), newest first:
     {"cell|kind|item_id": row}."""
@@ -44426,7 +44766,9 @@ def pub_tab():
                    on_click=pub_add, args=(source,), **STRETCH)
     panels = list(s.get("_pub_panels") or [])
     if not panels:
-        st.caption("Add a panel to start.")
+        st.caption("Add a panel to start, or open a figure kept in the "
+                   "Figures folder.")
+        figs_box(None)
         return
     left, right = st.columns([1, 1.6], gap="medium")
     made, kept = [], []
@@ -44447,21 +44789,22 @@ def pub_tab():
                             value=None if "pub_font" in s else 14)
             l4.number_input("Width to export (px)", 400, 4000, step=50,
                             key="pub_w", value=None if "pub_w" in s else 1400)
+            for key, first in (("pub_scale", 3), ("pub_letters", True),
+                               ("pub_legend", True)):
+                s.setdefault(key, first)
             st.select_slider(
                 "Resolution of the PNG", (1, 2, 3, 4), key="pub_scale",
-                value=s.get("pub_scale", 3),
                 format_func=lambda v: f"×{v} (about {96 * v} dpi)",
                 help="Only for the PNG. The SVG is lines, not dots, so it "
                      "is sharp at any size: journals prefer it, and it can "
                      "be edited in Illustrator or Inkscape.")
             l5, l6 = st.columns(2)
-            l5.toggle("Letters A, B, C…", key="pub_letters",
-                      value=s.get("pub_letters", True))
-            l6.toggle("Legend", key="pub_legend",
-                      value=s.get("pub_legend", True))
+            l5.toggle("Letters A, B, C…", key="pub_letters")
+            l6.toggle("Legend", key="pub_legend")
     with right:
         if not made:
             st.caption("Choose what each panel shows, on the left.")
+            figs_box(None)
             return
         figure = pub_compose(kept, made)
         width = int(s.get("pub_w", 1400) or 1400)
@@ -44474,6 +44817,10 @@ def pub_tab():
         st.caption("📷 on the figure downloads it. The panels keep their "
                    "own colours, so a cell is the same colour in every "
                    "panel.")
+        figs_box(figure, ", ".join(sorted({
+            str(r.get("cell")) for p in kept
+            for r in [pub_items().get(
+                s.get(f"pub_fig_{p['id']}") or "", {})] if r.get("cell")})))
         d1, d2 = st.columns(2)
         d1.download_button("💾 The figure (HTML)", figure.to_html(
             include_plotlyjs="cdn").encode("utf-8"), file_name="figure.html",
