@@ -477,7 +477,8 @@ class OneDriveStore:
             return path
         except OneDriveError as exc:
             if "404" not in str(exc) and "not found" not in str(exc).lower():
-                raise
+                raise OneDriveError(f"{exc} (looking for the folder {path})"
+                                    ) from exc
         parent = self._by_path(parent_path)
         try:
             # a folder's children by its path: root:/a/b:/children (without
@@ -899,6 +900,10 @@ class OneDriveStore:
         for need in ("cell", "kind", "item_id"):
             if not str(record.get(need, "")).strip():
                 raise OneDriveError(f"The analysis needs a {need}.")
+        # its folder's name in letters, digits, spaces, - and _ only:
+        # OneDrive can refuse a path with brackets and the like (400,
+        # Invalid request); its name is kept as typed
+        record = dict(record, item_id=plain_name(record["item_id"]))
         folder = self._item_folder(record["cell"], record["kind"],
                                    record["item_id"], make=True)
         self._write_files(folder, files)
@@ -1344,6 +1349,12 @@ class OneDriveStore:
 # As with the cells, analysis.json is the source of truth and the index is
 # only a cache: it goes up last, so a save that fails half way leaves no
 # entry pointing at a folder with files missing.
+
+def plain_name(name):
+    """A folder name of letters, digits, spaces, '-', '.' and '_' only."""
+    text = re.sub(r"[^\w\- .]", "_", str(name), flags=re.UNICODE)
+    return re.sub(r"_+", "_", text).strip(" ._") or "untitled"
+
 
 def safe_name(name):
     """A name OneDrive accepts: the characters it refuses replaced."""
