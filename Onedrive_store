@@ -236,6 +236,9 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
+# what one plain PUT can carry (Graph's limit), tried when a chunked
+# upload is refused
+SIMPLE_UPLOAD_MAX = 250 * 1000 * 1000
 CHUNK = 5 * 1024 * 1024          # must be a multiple of 320 KiB
 
 
@@ -476,8 +479,19 @@ class OneDriveStore:
             if "404" not in str(exc) and "not found" not in str(exc).lower():
                 raise
         parent = self._by_path(parent_path)
+        try:
+            # a folder's children by its path: root:/a/b:/children (without
+            # the second colon Graph reads "children" as part of the path
+            # and answers 400, Invalid request)
+            self._make_folder(f"{parent}:/children" if parent_path
+                              else f"{parent}/children", name)
+        except OneDriveError as exc:
+            raise OneDriveError(f"{exc} (making the folder {path})") from exc
+        return path
+
+    def _make_folder(self, children, name):
         _request(
-            "POST", f"{parent}/children" if parent_path else f"{parent}/children",
+            "POST", children,
             token=self.token(),
             data=json.dumps(
                 {
@@ -488,7 +502,6 @@ class OneDriveStore:
             ).encode(),
             headers={"Content-Type": "application/json"},
         )
-        return path
 
     def cells_folder(self):
         return self.ensure_folder("cells", self.ensure_folder(self.root_folder))
@@ -502,12 +515,28 @@ class OneDriveStore:
         content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
         path = f"{folder_path.strip('/')}/{name}".strip("/")
 
-        if len(content) <= SIMPLE_UPLOAD_LIMIT:
+        size = f"{len(content) / 1e6:.1f} MB"
+
+        def plain():
             return _request(
                 "PUT", f"{self._by_path(path)}:/content", token=self.token(),
                 data=content, headers={"Content-Type": content_type},
+                timeout=300,
             )
-        return self._upload_large(path, content)
+        try:
+            if len(content) <= SIMPLE_UPLOAD_LIMIT:
+                return plain()
+            try:
+                return self._upload_large(path, content)
+            except OneDriveError as exc:
+                # a chunked upload refused: in one piece, as Graph takes
+                # files up to 250 MB that way too
+                if "said 4" not in str(exc) or len(content) > SIMPLE_UPLOAD_MAX:
+                    raise
+                return plain()
+        except OneDriveError as exc:
+            # which file, so a refusal can be traced
+            raise OneDriveError(f"{exc} (writing {path}, {size})") from exc
 
     def _upload_large(self, path, content):
         """
@@ -539,6 +568,8 @@ class OneDriveStore:
                 headers={
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {sent}-{end}/{total}",
+                    # not urllib's own form type for data
+                    "Content-Type": "application/octet-stream",
                 },
                 timeout=300,
             )
