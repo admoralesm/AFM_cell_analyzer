@@ -1234,6 +1234,13 @@ class OneDriveStore:
             self.upload(folder, safe_name(name), content)
         return folder
 
+    def cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files, its bytes: in its Files folder (or
+        Pictures, or the cell's own folder with folder="")."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        return self._download(path)
+
     def cell_files(self, cell):
         """The raw files in a cell's Files folder: [{name, size, url}]."""
         out = []
@@ -1244,10 +1251,6 @@ class OneDriveStore:
                             "size": item.get("size", 0),
                             "url": item.get("webUrl", "")})
         return out
-
-    def cell_file(self, cell, name):
-        return self._download(f"{self.cells_folder()}/{safe_name(cell)}/Files/"
-                              f"{safe_name(name)}")
 
     def cell_url(self, cell):
         return self.web_url(self.cell_folder(cell))
