@@ -235,6 +235,9 @@ def explain(error_text, account="personal", tenant=None):
 
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
+# what app.py checks to know this file is the one it was written for
+STORE_VERSION = 5
+
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
 # upload is refused
@@ -892,7 +895,7 @@ class OneDriveStore:
     ITEM_FOLDERS = {"afm": "AFM output", "stack": "Stack",
                     "series": "Series", "beats": "Beat analysis",
                     "fourier": "Fourier", "force": "Force curve",
-                    "across": "Across cells"}
+                    "across": "Across cells", "figure": "Figures"}
     ITEMS_FIRST = ["item_id", "cell", "kind", "name", "analysed_by",
                    "saved_at", "notes", "source", "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
@@ -1019,12 +1022,23 @@ class OneDriveStore:
         item.json."""
         import pandas as pd
 
-        rows = []
-        for cell in self._children(self.cells_folder()):
+        rows, cards = [], []
+        cells = self.cells_folder()
+        for cell in self._children(cells):
             if "folder" not in cell:
                 continue
+            here = f"{cells}/{cell['name']}"
+            inside = {c["name"] for c in self._children(here)}
+            if "cell.json" in inside:
+                try:
+                    cards.append(json.loads(self._download(
+                        f"{here}/cell.json").decode("utf-8")))
+                except Exception:
+                    pass
             for kind, where in self.ITEM_FOLDERS.items():
-                base = f"{self.cells_folder()}/{cell['name']}/{where}"
+                if where not in inside:
+                    continue
+                base = f"{here}/{where}"
                 for item in self._children(base):
                     if "folder" not in item:
                         continue
@@ -1034,7 +1048,30 @@ class OneDriveStore:
                     except Exception:
                         continue
                     rows.append(self.item_row(record))
+        if cards:
+            # the cards' list too, from each cell.json
+            frame = pd.DataFrame(cards)
+            for column in self.CELL_FIELDS:
+                if column not in frame:
+                    frame[column] = ""
+            self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                        frame[self.CELL_FIELDS].to_csv(index=False))
         return self._put_items_index(pd.DataFrame(rows))
+
+    def cell_folders(self):
+        """Every cell's folder in OneDrive (its name), the lists apart."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        names, url = [], f"{self._by_path(root)}:/children?$top=200"
+        while url:
+            try:
+                page = _request("GET", url, token=self.token())
+            except OneDriveError as exc:
+                if _missing(exc):
+                    break
+                raise
+            names += [c["name"] for c in page.get("value", []) if "folder" in c]
+            url = page.get("@odata.nextLink")
+        return names
 
     # ------------------------------------------------- a cell's card
     #
@@ -1179,6 +1216,8 @@ class OneDriveStore:
         frame = self.load_items_index()
         if "cell" in frame.columns:
             names |= {str(c) for c in frame["cell"].dropna() if str(c).strip()}
+        # every cell's folder too: a cell is there even when a list missed it
+        names |= {str(c) for c in self.cell_folders() if str(c).strip()}
         try:
             fitted = self.load_index()
             if "cell_id" in fitted.columns:
@@ -1195,6 +1234,13 @@ class OneDriveStore:
             self.upload(folder, safe_name(name), content)
         return folder
 
+    def cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files, its bytes: in its Files folder (or
+        Pictures, or the cell's own folder with folder="")."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        return self._download(path)
+
     def cell_files(self, cell):
         """The raw files in a cell's Files folder: [{name, size, url}]."""
         out = []
@@ -1205,10 +1251,6 @@ class OneDriveStore:
                             "size": item.get("size", 0),
                             "url": item.get("webUrl", "")})
         return out
-
-    def cell_file(self, cell, name):
-        return self._download(f"{self.cells_folder()}/{safe_name(cell)}/Files/"
-                              f"{safe_name(name)}")
 
     def cell_url(self, cell):
         return self.web_url(self.cell_folder(cell))
