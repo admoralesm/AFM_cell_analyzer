@@ -42927,7 +42927,9 @@ def xc_group_figure(points, column, colours, picks, xtitle):
                 colours.get(name, CELL_COLORS[0]), name,
                 [xc_pick_id(r) for r in rows],
                 [xc_hover(r, column) for r in rows], width=0.55)
-        ticks.append(f"{html.escape(name)}<br>n = {len(rows)}")
+        cells = len({r["cell"] for r in rows})
+        ticks.append(f"{html.escape(name)}<br>n = {len(rows)}"
+                     + (f" ({cells} cells)" if cells != len(rows) else ""))
     figure.update_xaxes(tickvals=list(range(len(names))), ticktext=ticks,
                         range=[-0.6, len(names) - 0.4])
     return xc_style(figure, column, xtitle, legend=False)
@@ -43081,39 +43083,161 @@ def xc_summary(points, column):
     return pd.DataFrame(rows)
 
 
+def xc_pairs(points, column, a_name, b_name):
+    """The cells that are in both groups, with a value in each: (cells,
+    the first group's values, the second's). Two recordings of one cell,
+    before and after, are a pair, and a paired test is the right one."""
+    kept = points[np.isfinite(points[column])]
+    first = kept[kept["_group"] == a_name].groupby("cell")[column].mean()
+    second = kept[kept["_group"] == b_name].groupby("cell")[column].mean()
+    both = [c for c in first.index if c in second.index]
+    return (both, first.loc[both].to_numpy(float),
+            second.loc[both].to_numpy(float))
+
+
+def xc_hedges(a, b):
+    """Hedges' g: how far apart two groups are in standard deviations,
+    with the correction for few values. Positive: the second is larger."""
+    na, nb = a.size, b.size
+    if na < 2 or nb < 2:
+        return np.nan
+    pooled = np.sqrt(((na - 1) * np.var(a, ddof=1)
+                      + (nb - 1) * np.var(b, ddof=1)) / (na + nb - 2))
+    if not np.isfinite(pooled) or pooled == 0:
+        return np.nan
+    g = (np.mean(b) - np.mean(a)) / pooled
+    return g * (1 - 3 / (4 * (na + nb) - 9))
+
+
+def xc_difference(a, b):
+    """The difference between two groups' means and its 95% interval
+    (Welch), in words."""
+    from scipy import stats
+
+    na, nb = a.size, b.size
+    if na < 2 or nb < 2:
+        return ""
+    diff = float(np.mean(b) - np.mean(a))
+    se = np.sqrt(np.var(a, ddof=1) / na + np.var(b, ddof=1) / nb)
+    if not np.isfinite(se) or se == 0:
+        return f"difference {bta.pretty(diff, 3)}"
+    df = (se ** 4) / ((np.var(a, ddof=1) / na) ** 2 / (na - 1)
+                      + (np.var(b, ddof=1) / nb) ** 2 / (nb - 1))
+    half = float(stats.t.ppf(0.975, max(df, 1)) * se)
+    return (f"difference {bta.pretty(diff, 3)} "
+            f"(95% CI {bta.pretty(diff - half, 3)} to "
+            f"{bta.pretty(diff + half, 3)})")
+
+
+def xc_holm(pvalues):
+    """p-values corrected for testing every pair (Holm), in the order
+    they came in."""
+    order = sorted(range(len(pvalues)), key=lambda i: (
+        np.inf if not np.isfinite(pvalues[i]) else pvalues[i]))
+    out, running = [np.nan] * len(pvalues), 0.0
+    for rank, i in enumerate(order):
+        if not np.isfinite(pvalues[i]):
+            continue
+        running = max(running, min(1.0, (len(pvalues) - rank) * pvalues[i]))
+        out[i] = running
+    return out
+
+
 def xc_test(points, column):
-    """Whether the groups differ, in words ('' with fewer than two groups
-    of two dots or more)."""
+    """
+    Whether the groups differ, in words, with what a paper reports: the
+    test, its p, how many values and cells, and how far apart the groups
+    are. Two groups of the same cells (before and after a treatment) are
+    tested as pairs. More than two: every pair as well, corrected for
+    testing them all (Holm). '' with fewer than two groups of two.
+    """
     groups = []
     for name in sorted(points["_group"].unique(), key=xc_key):
-        v = points.loc[points["_group"] == name, column].to_numpy(float)
-        v = v[np.isfinite(v)]
-        if v.size >= 2:
-            groups.append((name, v))
+        part = points[(points["_group"] == name)
+                      & np.isfinite(points[column])]
+        if len(part) >= 2:
+            groups.append((name, part[column].to_numpy(float),
+                           part["cell"].nunique()))
     if len(groups) < 2:
-        return ""
+        return "", ""
     import warnings
 
     from scipy import stats
     with warnings.catch_warnings(), np.errstate(all="ignore"):
         warnings.simplefilter("ignore")
         if len(groups) == 2:
-            (a_name, a), (b_name, b) = groups
+            (a_name, a, a_cells), (b_name, b, b_cells) = groups
+            both, pa, pb = xc_pairs(points, column, a_name, b_name)
+            if len(both) >= 3:
+                try:
+                    signed = stats.wilcoxon(pa, pb).pvalue
+                except ValueError:
+                    signed = np.nan
+                paired_t = stats.ttest_rel(pa, pb).pvalue
+                rise = int(np.sum(pb > pa))
+                words = (
+                    f"**{cells_md(a_name)}** against **{cells_md(b_name)}**, "
+                    f"the same {len(both)} cells in both (paired): "
+                    f"Wilcoxon signed-rank {xc_p(signed)} · paired t-test "
+                    f"{xc_p(paired_t)} · {rise} of {len(both)} cells higher "
+                    f"after · mean change "
+                    f"{bta.pretty(float(np.mean(pb - pa)), 3)}")
+                line = (f"{a_name} {bta.pretty(float(np.mean(pa)), 3)} ± "
+                        f"{bta.pretty(float(np.std(pa, ddof=1)), 2)} against "
+                        f"{b_name} {bta.pretty(float(np.mean(pb)), 3)} ± "
+                        f"{bta.pretty(float(np.std(pb, ddof=1)), 2)} "
+                        f"(mean ± SD, n = {len(both)} cells, paired "
+                        f"Wilcoxon signed-rank test, {xc_p(signed)})")
+                return words, line
             try:
                 mw = stats.mannwhitneyu(a, b, alternative="two-sided").pvalue
             except ValueError:
                 mw = np.nan
             welch = stats.ttest_ind(a, b, equal_var=False).pvalue
-            return (f"**{cells_md(a_name)}** against **{cells_md(b_name)}**:"
-                    f" Mann–Whitney U {xc_p(mw)} · Welch's t-test "
-                    f"{xc_p(welch)}")
+            g = xc_hedges(a, b)
+            words = (
+                f"**{cells_md(a_name)}** (n = {a.size}, {a_cells} cells) "
+                f"against **{cells_md(b_name)}** (n = {b.size}, {b_cells} "
+                f"cells): Mann–Whitney U {xc_p(mw)} · Welch's t-test "
+                f"{xc_p(welch)} · {xc_difference(a, b)}"
+                + (f" · Hedges' g = {g:.2f}" if np.isfinite(g) else ""))
+            line = (f"{a_name} {bta.pretty(float(np.mean(a)), 3)} ± "
+                    f"{bta.pretty(float(np.std(a, ddof=1)), 2)} (n = {a.size}"
+                    f", {a_cells} cells) against {b_name} "
+                    f"{bta.pretty(float(np.mean(b)), 3)} ± "
+                    f"{bta.pretty(float(np.std(b, ddof=1)), 2)} (n = {b.size}"
+                    f", {b_cells} cells), mean ± SD, Mann–Whitney U test, "
+                    f"{xc_p(mw)}")
+            return words, line
         try:
-            kw = stats.kruskal(*[v for _, v in groups]).pvalue
+            kw = stats.kruskal(*[v for _, v, _ in groups]).pvalue
         except ValueError:
             kw = np.nan
-        anova = stats.f_oneway(*[v for _, v in groups]).pvalue
-        return (f"{len(groups)} groups: Kruskal–Wallis {xc_p(kw)} · "
-                f"one-way ANOVA {xc_p(anova)}")
+        anova = stats.f_oneway(*[v for _, v, _ in groups]).pvalue
+        pairs, raw = [], []
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                try:
+                    p = stats.mannwhitneyu(groups[i][1], groups[j][1],
+                                           alternative="two-sided").pvalue
+                except ValueError:
+                    p = np.nan
+                pairs.append((groups[i][0], groups[j][0]))
+                raw.append(p)
+        held = xc_holm(raw)
+        words = (f"{len(groups)} groups: Kruskal–Wallis {xc_p(kw)} · "
+                 f"one-way ANOVA {xc_p(anova)}\n\n"
+                 + "\n".join(
+                     f"- {cells_md(x)} against {cells_md(y)}: "
+                     f"Mann–Whitney {xc_p(p)}, {xc_p(h)} after Holm"
+                     for (x, y), p, h in zip(pairs, raw, held)))
+        line = (f"{len(groups)} groups compared with a Kruskal–Wallis test "
+                f"({xc_p(kw)}), then every pair with Mann–Whitney U tests "
+                f"corrected by the Holm method; n = "
+                + ", ".join(f"{n} ({c} cells) for {name}"
+                            for name, v, c in groups
+                            for n in [v.size]) + ".")
+        return words, line
 
 
 def xc_neat(frame):
@@ -43531,12 +43655,17 @@ def xc_tab():
     st.markdown(f"**{cells_md(column)}, by group**" if group
                 else f"**{cells_md(column)}**")
     st.dataframe(xc_neat(summary), hide_index=True, **STRETCH)
-    test = xc_test(points, column) if group else ""
+    test, line = xc_test(points, column) if group else ("", "")
     if test:
         st.markdown("🧪 " + test)
         st.caption("Each dot counts as one independent value. When cells "
                    "were analysed more than once, compare each cell's mean "
                    "(Each dot is), or the test counts one cell many times.")
+        with st.expander("📝 For the paper: this result in a sentence"):
+            st.code(f"{column}: {line}", language=None, wrap_lines=True)
+            st.caption("Copy it with the icon at its top right, then say it "
+                       "in your own words. Check that the test fits your "
+                       "design before you report it.")
     t1, t2 = st.columns(2)
     t1.download_button("💾 This table (CSV)",
                        summary.to_csv(index=False).encode("utf-8"),
@@ -43895,6 +44024,13 @@ def pub_tab():
                             value=None if "pub_font" in s else 14)
             l4.number_input("Width to export (px)", 400, 4000, step=50,
                             key="pub_w", value=None if "pub_w" in s else 1400)
+            st.select_slider(
+                "Resolution of the PNG", (1, 2, 3, 4), key="pub_scale",
+                value=s.get("pub_scale", 3),
+                format_func=lambda v: f"×{v} (about {96 * v} dpi)",
+                help="Only for the PNG. The SVG is lines, not dots, so it "
+                     "is sharp at any size: journals prefer it, and it can "
+                     "be edited in Illustrator or Inkscape.")
             l5, l6 = st.columns(2)
             l5.toggle("Letters A, B, C…", key="pub_letters",
                       value=s.get("pub_letters", True))
@@ -43909,8 +44045,12 @@ def pub_tab():
         st.plotly_chart(figure, **STRETCH, key="pub_chart", config={
             "displaylogo": False,
             "toImageButtonOptions": {
-                "format": "svg", "filename": "figure",
-                "width": width, "height": figure.layout.height, "scale": 1}})
+                "format": "svg", "filename": "figure", "width": width,
+                "height": figure.layout.height,
+                "scale": int(s.get("pub_scale", 3) or 3)}})
+        st.caption("📷 on the figure downloads it. The panels keep their "
+                   "own colours, so a cell is the same colour in every "
+                   "panel.")
         d1, d2 = st.columns(2)
         d1.download_button("💾 The figure (HTML)", figure.to_html(
             include_plotlyjs="cdn").encode("utf-8"), file_name="figure.html",
