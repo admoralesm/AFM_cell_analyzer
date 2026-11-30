@@ -42431,6 +42431,43 @@ def cells_open_card(cell):
     db_cell_everywhere()
 
 
+def cells_make():
+    """➕ A cell made from the name typed in 🗂 All cells: its card alone,
+    nothing in it. Its files, pictures and the rest go in whenever."""
+    s = st.session_state
+    name = str(s.get("cells_newname") or "").strip()
+    if not name:
+        s["_cells_note"] = "⚠️ Type the new cell's name or ID first."
+        return
+    if name in set(db_cells()):
+        s.update(db_cell=name, cells_mode=CELLS_MODES[1], cells_newname="",
+                 _cells_note=f"👀 {name} is a cell already: here it is.")
+        db_cell_everywhere()
+        return
+    try:
+        store = cell_store()
+        if store is None or not hasattr(store, "save_cell_info"):
+            raise RuntimeError("connect OneDrive, or upload the new "
+                               "onedrive_store.py")
+        cells_ensure_card(store, name, name="")
+        db_items(refresh=True)
+        db_cards(refresh=True)
+        s.update(db_cell=name, cells_newname="",
+                 _cells_note=f"✅ {name} is a cell now, with nothing in it. "
+                             "Add its files, pictures and card whenever "
+                             "you like (🗂 See it below), and every tab "
+                             "saves into it from now on.")
+        db_cell_everywhere()
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ {name} could not be made: {exc}"
+
+
+def cells_make_next():
+    """📅 Today's date and the next free number, made as a cell."""
+    st.session_state["cells_newname"] = db_next_id()
+    cells_make()
+
+
 def cells_new_card():
     """➕ New cell: the one-cell view with none chosen, to name it."""
     s = st.session_state
@@ -42463,15 +42500,34 @@ def cells_gallery(catalog):
     what is saved), or a table, searched and sorted; Open shows the cell
     on its own and makes it the cell every tab saves in."""
     s = st.session_state
-    head1, head2 = st.columns([3, 1], vertical_alignment="center")
-    head1.markdown(f"#### 🗂 All cells ({len(catalog)})")
-    head2.button("➕ New cell", key="cellsb_new", on_click=cells_new_card,
-                 **STRETCH, help="Name a new cell (📅 gives today's next "
-                                 "ID) and save in it from any tab.")
+    st.markdown(f"#### 🗂 All cells ({len(catalog)})")
+    with st.container(border=True):
+        n1, n2, n3, n4 = st.columns([2.6, 1.2, 1, 1.3],
+                                    vertical_alignment="bottom")
+        n1.text_input("A new cell: its name or ID", key="cells_newname",
+                      on_change=cells_make,
+                      placeholder="2026-11-27_03, “well B3”… then Enter",
+                      help="A cell is made with nothing in it. Its files, "
+                           "pictures and card go in whenever you like, and "
+                           "every tab saves into it from then on.")
+        n2.button(f"📅 {db_next_id()}", key="cellsb_today", **STRETCH,
+                  on_click=cells_make_next,
+                  help="Today's date and the next number free among "
+                       "today's cells, as a cell's video is named.")
+        n3.button("➕ New cell", key="cellsb_new", type="primary",
+                  on_click=cells_make, **STRETCH,
+                  help="Make the cell typed on the left.")
+        n4.button("🔗 Merge two cells", key="cellsb_mergeopen", **STRETCH,
+                  on_click=lambda: s.update(_cells_merge_open=True),
+                  disabled=len(catalog) < 2,
+                  help="Two entries of one cell put together: everything "
+                       "moves into the ID you keep."
+                       if len(catalog) > 1 else "Two cells are needed.")
     if catalog.empty:
-        st.caption("No cell yet. ➕ New cell names one (📅 gives today's "
-                   "next ID); then save analyses in it from any tab with "
-                   "☁️ Database, bottom right.")
+        st.caption("No cell yet: name one above (📅 gives today's next "
+                   "ID). It starts empty — add its files and pictures on "
+                   "its page, or save an analysis into it from any tab "
+                   "with ☁️ Database, bottom right.")
         return
     groups = {}
     for name in catalog["Cell"].astype(str):
@@ -42485,12 +42541,15 @@ def cells_gallery(catalog):
                        + ("; and more" if len(doubled) > 4 else ""),
                        icon="👀")
             w1, w2 = st.columns([3, 1.2], vertical_alignment="center")
-            w1.caption("Open the one you want to keep: 🔗 Merge another "
-                       "cell into this one, at the foot of its page, moves "
-                       "everything out of the other and recycles it.")
-            w2.button(f"🗂 Open {doubled[0][0]}", key="cellsb_twins",
-                      on_click=cells_open_card, args=(doubled[0][0],),
-                      **STRETCH)
+            w1.caption("🔗 Merge two cells into one, below, puts them "
+                       "together: everything moves into the ID you keep "
+                       "and the other goes to OneDrive's recycle bin.")
+            w2.button(f"🔗 Merge {doubled[0][0]} and {doubled[0][1]}",
+                      key="cellsb_twins", **STRETCH,
+                      on_click=lambda: s.update(
+                          cellsm_a=doubled[0][0], cellsm_b=doubled[0][1],
+                          cellsm_keep=doubled[0][0], _cells_merge_open=True))
+    cells_merge_two(catalog)
     c1, c2, c3 = st.columns([2.2, 1.2, 1.4], vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
                   placeholder="ID, name, date, cantilever, type, notes…")
@@ -42565,7 +42624,7 @@ def cells_gallery(catalog):
                         else "",
                         f"k {row['k (N/m)']} N/m" if row["k (N/m)"] else ""]
                 st.caption(" · ".join(b for b in bits if b)
-                           or "no card yet")
+                           or "card not filled in yet")
                 about = [row["Cell type"], row["Sample"], row["Condition"]]
                 if any(about):
                     st.caption(" · ".join(a for a in about if a))
@@ -42579,13 +42638,20 @@ def cells_gallery(catalog):
                           else "secondary", **STRETCH,
                           help="Stays here: its card, pictures, analyses, "
                                "plots and raw files.")
-                g2.button("▶️ Load its work", key=f"cellsg_go_{cell}",
-                          on_click=cells_resume, args=(cell,), **STRETCH,
-                          disabled=not row["Analyses"],
-                          help="Goes to the tabs: the newest analysis and "
-                               "plot of each tab put back on it, to keep "
-                               "working." if row["Analyses"] else
-                          "Nothing saved in it yet.")
+                if row["Analyses"]:
+                    g2.button("▶️ Load its work", key=f"cellsg_go_{cell}",
+                              on_click=cells_resume, args=(cell,),
+                              **STRETCH,
+                              help="Goes to the tabs: the newest analysis "
+                                   "and plot of each tab put back on it, "
+                                   "to keep working.")
+                else:
+                    g2.button("⬆️ Add files", key=f"cellsg_add_{cell}",
+                              on_click=cells_open_card, args=(cell,),
+                              **STRETCH,
+                              help="Nothing in this cell yet: its page "
+                                   "takes its raw files, its pictures and "
+                                   "its card.")
     if len(shown) > many:
         st.button(f"Show more ({len(shown) - many} more)",
                   key="cellsb_more", on_click=lambda: s.update(
@@ -43221,8 +43287,98 @@ def cells_merge(cell, other):
         s["_cells_note"] = note + ". Its folder is in OneDrive's recycle bin."
         cells_read_again()
         s.pop("_cells_merge", None)
+        s.pop("_cells_merge_open", None)
     except Exception as exc:
         s["_cells_note"] = f"⚠️ Could not merge them: {exc}"
+
+
+def cells_merge_confirm(where, only=None):
+    """The question before a merge: yes, or leave them apart. ``only``
+    asks it on one cell's page alone."""
+    s = st.session_state
+    going = s.get("_cells_merge")
+    if not going or (only is not None and going[1] != only):
+        return
+    other, keep = going
+    with st.container(border=True):
+        st.warning(f"Merge {cells_md(other)} into {cells_md(keep)}? "
+                   f"Everything in it moves over and {cells_md(other)} "
+                   "itself goes to OneDrive's recycle bin, where it can be "
+                   "restored. Analyses keep their names and settings.",
+                   icon="🔗")
+        y1, y2 = st.columns(2)
+        y1.button("🔗 Yes, merge them", key=f"cellsmy_{where}",
+                  type="primary", on_click=cells_merge,
+                  args=(keep, other), **STRETCH)
+        y2.button("Leave them apart", key=f"cellsmn_{where}", **STRETCH,
+                  on_click=lambda: [s.pop("_cells_merge", None),
+                                    s.pop("_cells_merge_open", None)])
+
+
+def cells_merge_two(catalog):
+    """🔗 Two cells chosen in 🗂 All cells and made one: which two, which
+    ID to keep, what each holds, then yes."""
+    s = st.session_state
+    every = [str(c) for c in catalog["Cell"]]
+    if len(every) < 2:
+        return
+    groups = {}
+    for name in every:
+        groups.setdefault(cells_same_cell(name), []).append(name)
+    doubled = [sorted(g) for g in groups.values() if len(g) > 1]
+    pair = doubled[0][:2] if doubled else every[:2]
+    for key, first in (("cellsm_a", pair[0]), ("cellsm_b", pair[1])):
+        if s.get(key) not in every:
+            s[key] = first
+    look = {c for g in doubled for c in g}
+    with st.expander("🔗 Merge two cells into one"
+                     + (f" · {len(doubled)} pair"
+                        f"{'s' if len(doubled) != 1 else ''} look"
+                        f"{'s' if len(doubled) == 1 else ''} like one cell"
+                        if doubled else ""),
+                     expanded=bool(s.get("_cells_merge_open"))
+                     or bool(s.get("_cells_merge"))):
+        st.caption("For a cell saved twice (its ID typed two ways, say): "
+                   "everything in the one moves into the other — analyses, "
+                   "plots, figures, raw files and pictures — and whatever "
+                   "its card holds that the other has not. The emptied "
+                   "cell's folder goes to OneDrive's recycle bin. Nothing "
+                   "is downloaded: OneDrive moves the files where they "
+                   "stand.")
+        shown = (lambda c: f"{c} 👀" if c in look else c)
+        m1, m2 = st.columns(2)
+        m1.selectbox("This cell", every, key="cellsm_a", format_func=shown)
+        m2.selectbox("and this one", every, key="cellsm_b",
+                     format_func=shown)
+        a, b = str(s["cellsm_a"]), str(s["cellsm_b"])
+        if a == b:
+            st.caption("Choose two different cells.")
+        else:
+            if s.get("cellsm_keep") not in (a, b):
+                s["cellsm_keep"] = a
+            k1, k2 = st.columns([2, 1.4], vertical_alignment="bottom")
+            k1.radio("Keep which ID?", (a, b), key="cellsm_keep",
+                     horizontal=True,
+                     help="The other cell is emptied into this one and "
+                          "then recycled. Its card fills in whatever this "
+                          "one has not got, and both notes are kept.")
+            keep = str(s["cellsm_keep"])
+            other = b if keep == a else a
+            k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
+                      type="primary", **STRETCH,
+                      on_click=lambda: s.update(_cells_merge=(other, keep)))
+            for cell in (a, b):
+                row = catalog[catalog["Cell"].astype(str) == cell]
+                if row.empty:
+                    continue
+                row = row.iloc[0].to_dict()
+                st.caption(f"**{cells_md(cell)}**"
+                           + (f" {row['Name']}" if row["Name"] else "")
+                           + f" · {row['Analyses']} saved"
+                           + (f" · {row['Saved']}" if row["Saved"] else "")
+                           + (f" · {row['Date']}" if row["Date"] else ""))
+    # the question itself stands under the box, in plain sight
+    cells_merge_confirm("all")
 
 
 def cells_merge_box(cell, every):
@@ -43265,21 +43421,7 @@ def cells_merge_box(cell, every):
             st.caption(f"{other}: {row['Analyses']} saved · "
                        f"{row['Saved'] or 'nothing yet'}"
                        + (f" · {row['Date']}" if row["Date"] else ""))
-        going = s.get("_cells_merge")
-        if going and going[1] == cell:
-            with st.container(border=True):
-                st.warning(f"Merge {cells_md(going[0])} into "
-                           f"{cells_md(cell)}? Everything in it moves over "
-                           f"and {cells_md(going[0])} itself goes to "
-                           "OneDrive's recycle bin. Analyses keep their "
-                           "names and settings.", icon="🔗")
-                y1, y2 = st.columns(2)
-                y1.button("🔗 Yes, merge them", key=f"cellsmy_{cell}",
-                          type="primary", on_click=cells_merge,
-                          args=(cell, going[0]), **STRETCH)
-                y2.button("Leave them apart", key=f"cellsmn_{cell}",
-                          on_click=lambda: s.pop("_cells_merge", None),
-                          **STRETCH)
+        cells_merge_confirm(cell, only=cell)
 
 
 def cells_delete_box(cell):
