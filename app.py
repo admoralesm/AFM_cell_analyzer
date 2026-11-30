@@ -412,7 +412,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 6}
+COMPANION_VERSIONS = {"onedrive_store": 7}
 
 
 def import_companion(name):
@@ -11755,6 +11755,49 @@ def cells_href(url):
             .replace(")", "%29"))
 
 
+# every kind of file in its own colour, so a folder's files are told
+# apart at a glance; the tag says the format in words as well, as colour
+# alone cannot be read by everyone
+FILE_TAGS = (
+    (("ibw",), "#4C8BF5", "AFM"),
+    (("csv", "tsv"), "#2E9E4F", "CSV"),
+    (("txt", "dat", "log", "asc"), "#8E7CC3", "text"),
+    (("png", "jpg", "jpeg", "tif", "tiff", "webp", "gif", "bmp"),
+     "#E08A2E", "image"),
+    (("mp4", "mov", "avi", "mkv", "m4v", "wmv"), "#D1457A", "video"),
+    (("json", "html", "htm"), "#13A3A3", "data"),
+    (("xlsx", "xls", "xlsm"), "#1E8E5A", "sheet"),
+    (("pdf",), "#C0392B", "PDF"),
+    (("zip", "7z", "gz", "tar", "rar"), "#7F8C8D", "archive"),
+    (("spm", "jpk", "nid", "ardf", "hdf5", "h5", "mat"), "#5B7C99", "AFM"),
+)
+
+
+def file_tag(name):
+    """A file's format and its colour: (extension, colour, what it is)."""
+    ext = str(name).rsplit(".", 1)[-1].lower() if "." in str(name) else ""
+    for exts, colour, what in FILE_TAGS:
+        if ext in exts:
+            return ext.upper(), colour, what
+    return (ext.upper() or "file"), "#8A8F98", "file"
+
+
+def file_label(name, url="", size=None):
+    """One file in a list: its format as a coloured tag, its name (a link
+    to OneDrive when there is one) and its size."""
+    ext, colour, _ = file_tag(name)
+    shown = cells_md(name)
+    if url:
+        shown = f"[{shown}]({cells_href(url)})"
+    tag = (f"<span style='background:{colour}26;color:{colour};"
+           "border-radius:4px;padding:0 .35rem;font-size:0.68rem;"
+           f"font-weight:700;letter-spacing:.02em'>{html.escape(ext)}</span>")
+    if size is None:
+        return f"{tag} {shown}"
+    return (f"{tag} {shown}  \n<span style='font-size:0.8rem;opacity:0.7'>"
+            f"{float(size or 0) / 1e6:.2f} MB</span>")
+
+
 def cells_ensure_card(store, cell, **fields):
     """A card for a cell that has none, so it is listed in 🗂 All cells
     from now on (with the date its ID holds); ``fields`` set on it."""
@@ -11768,6 +11811,38 @@ def cells_ensure_card(store, cell, **fields):
     db_cards(refresh=True)
     for name, value in fields.items():
         st.session_state[f"cellcard_{name}_{cell}"] = value
+
+
+def cells_save_name(cell, key):
+    """💾 A cell's name, kept on its card at once (named while its video
+    is being looked through, say)."""
+    s = st.session_state
+    name = str(s.get(key) or "").strip()
+    try:
+        store = cell_store()
+        if store is None or not hasattr(store, "save_cell_info"):
+            raise RuntimeError("upload the new onedrive_store.py")
+        cells_ensure_card(store, cell, name=name)
+        db_cards(refresh=True)
+        s["_cells_note"] = (f"✅ {cell} is “{name}” now." if name
+                            else f"✅ {cell} has no name of its own now.")
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not keep the name: {exc}"
+
+
+def cells_name_row(cell, where, label="Name this cell"):
+    """A cell's name, typed and kept here: while its video is being looked
+    through, a cell can be named as soon as it is recognised."""
+    s = st.session_state
+    key = f"cellsname_{where}_{cell}"
+    if key not in s:
+        s[key] = str(db_card(cell).get("name") or "")
+    n1, n2 = st.columns([3, 1], vertical_alignment="bottom")
+    n1.text_input(label, key=key, placeholder="what you call this cell",
+                  help="Kept on the cell's card beside its ID, and "
+                       "searched with it in 🗂 All cells.")
+    n2.button("💾 Keep the name", key=f"cellsnb_{where}_{cell}", **STRETCH,
+              on_click=cells_save_name, args=(cell, key))
 
 
 class CellsUpload:
@@ -11916,14 +11991,14 @@ def tab_files_box(cell, kind):
                           on_click=tab_files_delete, args=(cell, kind, going))
                 y2.button("Keep them", key=f"tlf_no_{kind}", **STRETCH,
                           on_click=lambda: s.pop(f"_tab_del_{kind}", None))
-        st.caption(" · ".join(f"[{cells_md(f['name'])}]"
-                              f"({cells_href(f['url'])})" if f.get("url")
-                              else cells_md(f["name"]) for f in files[:12])
-                   + ("…" if len(files) > 12 else ""))
+        st.markdown("<span style='font-size:0.88rem'>" + " · ".join(
+            file_label(f["name"], f.get("url")) for f in files[:12])
+            + ("…" if len(files) > 12 else "") + "</span>",
+            unsafe_allow_html=True)
     else:
         st.caption("None yet.")
     u1, u2 = st.columns([3, 1.4], vertical_alignment="bottom")
-    u1.file_uploader("Add files to this cell, or change one (same name)",
+    u1.file_uploader("Add a file to this cell, or change one (same name)",
                      accept_multiple_files=True,
                      key=f"tlf_up_{kind}_"
                          f"{int(s.get('_cells_upver', 0) or 0)}")
@@ -12068,6 +12143,7 @@ def video_cell_loader():
         c3.button("🎬 Open it", key="tlb_video", type="primary", **STRETCH,
                   on_click=video_from_cell,
                   args=(cell, chosen["name"], chosen.get("folder", "")))
+        cells_name_row(cell, "vidtab", "Name this cell")
         note = s.pop("_tab_open_note", None)
         if note:
             st.warning(note)
@@ -35764,17 +35840,28 @@ def bt_zero_box(sid, got):
     elif mode == "Where it first crosses a level":
         z2.number_input("level y =", key=f"bt_zlevel_{sid}", format="%.6g",
                         value=None if f"bt_zlevel_{sid}" in s else 0.0)
+        st.caption("x = 0 where the signal first reaches that height. "
+                   "🎯 Zero on the mouse row takes the height from where "
+                   "you click.")
     elif mode != sc.ZERO_MODES[0]:
         z2.caption(f"x = 0 at {bta.pretty(s.get(f'_bt_zero_{sid}', 0.0), 4)}"
                    f" {xu}".rstrip() + " of the file.")
 
 
-def bt_zero_here(sid, at):
-    """🎯 A click on the plot: that moment becomes x = 0. Kept for the
-    next run, as 🎯 Zero of x at is already on the page by now."""
+def bt_zero_here(sid, at, level=None):
+    """
+    🎯 A click on the plot: that moment becomes x = 0 — or, while the zero
+    is set where the signal reaches a value, the height clicked becomes
+    that value. Kept for the next run, as 🎯 Zero of x at is already on
+    the page by now.
+    """
     s = st.session_state
+    if (s.get(f"bt_zmode_{sid}") == "Where it first crosses a level"
+            and level is not None):
+        s["_bt_zero_pending"] = (sid, float(level), "level")
+        return
     s["_bt_zero_pending"] = (
-        sid, float(at) + float(s.get(f"_bt_zero_{sid}") or 0.0))
+        sid, float(at) + float(s.get(f"_bt_zero_{sid}") or 0.0), "x")
 
 
 def bt_signal(sid):
@@ -36264,8 +36351,12 @@ def bt_apply_pending(sid):
     s = st.session_state
     zero = s.pop("_bt_zero_pending", None)
     if zero and zero[0] == sid:
-        s[f"bt_zval_{sid}"] = float(zero[1])
-        s[f"bt_zmode_{sid}"] = "A value I type"
+        if len(zero) > 2 and zero[2] == "level":
+            s[f"bt_zlevel_{sid}"] = float(zero[1])
+            s[f"bt_zmode_{sid}"] = "Where it first crosses a level"
+        else:
+            s[f"bt_zval_{sid}"] = float(zero[1])
+            s[f"bt_zmode_{sid}"] = "A value I type"
     clicked = s.pop("_bt_measure_pending", None)
     if clicked and clicked[0] == sid:
         a, b = s.get(f"bt_ma_{sid}"), s.get(f"bt_mb_{sid}")
@@ -36842,38 +36933,122 @@ def bt_small_box(sid, got):
                "✕ on the plot to put one back.")
 
 
+# what a figure sent to a cell shows, to find it again in 🖼 Figure for
+# publication
+BT_FIG_TAGS = ("🔎 Zoomed in", "🫀 One beat", "📈 The whole recording",
+               "🏷 Before", "🏷 After", "⚡ An example", "✍️ My own tag…")
+
+
+def bt_shown_part(got):
+    """
+    The part of the signal the plot is showing (🔎 Window, or all of it):
+    (its points as a table, the beats inside it, the window in words).
+    """
+    s = st.session_state
+    x = np.asarray(got["x"], float)
+    y = np.asarray(got["y"], float)
+    a, b = s.get("bt_xmin"), s.get("bt_xmax")
+    inside = np.ones(x.size, bool)
+    window = ""
+    if a is not None and b is not None and float(b) > float(a):
+        a, b = float(a), float(b)
+        inside = (x >= a) & (x <= b)
+        window = (f"{bta.pretty(a, 4)} to {bta.pretty(b, 4)} "
+                  f"{got.get('x_unit') or ''}").strip()
+    frame = pd.DataFrame({str(got["xcol"]): x[inside],
+                          str(got["ycol"]): y[inside]})
+    beats = got.get("table")
+    if beats is not None and not beats.empty and window:
+        when = next((c for c in beats.columns
+                     if re.search(r"time|\(s\)", str(c), re.I)), None)
+        if when is not None:
+            at = pd.to_numeric(beats[when], errors="coerce")
+            beats = beats[(at >= a) & (at <= b)]
+    return frame, beats, window
+
+
 def bt_to_cell_box(sid, got):
-    """📌 This plot kept in the cell as a figure, ready for a paper: on
-    the cell's page in 🗂 Cells, and a panel in 🖼 Figure for
+    """📌 This plot kept in a cell as a figure, ready for a paper: in any
+    cell, with a tag for what it shows and the data of the part on the
+    screen; on the cell's page in 🗂 Cells and a panel in 🖼 Figure for
     publication."""
     s = st.session_state
-    cell = str(s.get("db_cell") or "")
     st.markdown("**📌 This plot as a figure**")
-    st.caption("📄 Publication style (under 🎨 Plot) first, if you have "
-               "not already: thick lines, black axes, a large font.")
-    if cell_store() is None or not cell:
-        st.caption("Choose the cell in ☁️ Database (bottom right) to keep "
-                   "it there.")
+    st.caption("As it is drawn now, zoom and all (🔎 Window). 📄 "
+               "Publication style (under 🎨 Plot) first, if you have not "
+               "already: thick lines, black axes, a large font.")
+    if cell_store() is None:
+        st.caption("Connect OneDrive (☁️ Database, bottom right) to keep "
+                   "it in a cell.")
         return
+    here = str(s.get("db_cell") or "")
+    cells = ([here] if here else []) + [c for c in db_cells() if c != here]
+    if not cells:
+        st.caption("Name a cell first (🗂 Cells, or ☁️ Database at the "
+                   "bottom right).")
+        return
+    pick = f"bt_figcell_{sid}"
+    if s.get(pick) not in cells:
+        s[pick] = cells[0]
+    st.selectbox("Into which cell", cells, key=pick,
+                 help="Any cell, not only the one this tab is saving in.")
+    cell = str(s[pick])
     name = s["_bt_sets"][sid]["name"]
+    frame, beats, window = bt_shown_part(got)
     st.text_input("Name", key=f"bt_figname_{sid}",
                   placeholder=f"{name}, beats")
+    # the tag follows the plot (zoomed in, or all of it) until it is
+    # chosen by hand, and then stays as chosen
+    if (f"bt_figtag_{sid}" not in s or not s.get(f"_bt_figtag_mine_{sid}")
+            or s.get(f"bt_figtag_{sid}") not in BT_FIG_TAGS):
+        s[f"bt_figtag_{sid}"] = (BT_FIG_TAGS[0] if window
+                                 else BT_FIG_TAGS[2])
+    t1, t2 = st.columns(2)
+    t1.selectbox("Tag", BT_FIG_TAGS, key=f"bt_figtag_{sid}",
+                 on_change=lambda: s.update({f"_bt_figtag_mine_{sid}": True}),
+                 help="What this picture shows, 🔎 Zoomed in while the plot "
+                      "is zoomed. 🖼 Figure for publication lists the "
+                      "figures by tag, so a zoomed-in peak is one click "
+                      "away there.")
+    tag = str(s[f"bt_figtag_{sid}"])
+    if tag == BT_FIG_TAGS[-1]:
+        t2.text_input("Your tag", key=f"bt_figtagown_{sid}",
+                      placeholder="e.g. peak 3, zoomed in")
+        tag = str(s.get(f"bt_figtagown_{sid}") or "").strip()
     st.text_input("Note", key=f"bt_fignote_{sid}",
                   placeholder="what it shows…")
+    s.setdefault(f"bt_figdata_{sid}", True)
+    st.checkbox(f"Keep the data behind it too ({len(frame):,} points"
+                + (f", {len(beats)} beat{'s' if len(beats) != 1 else ''}"
+                   if beats is not None and not beats.empty else "") + ")",
+                key=f"bt_figdata_{sid}",
+                help="data.csv and beats.csv of the part shown, in the "
+                     "figure's own folder, so the picture and its numbers "
+                     "stay together.")
+    st.caption(f"🔎 Showing x from {window}." if window
+               else "Showing the whole recording.")
     if st.button(f"📌 Send it to {cell}", key=f"btb_tocell_{sid}",
                  type="primary", **STRETCH):
         title = (str(s.get(f"bt_figname_{sid}") or "").strip()
                  or f"{name}, beats")
         figure = bt_figure(got)
+        files = {"figure.json": figure.to_json(),
+                 "plot.html": figure.to_html(include_plotlyjs="cdn")}
+        if s.get(f"bt_figdata_{sid}"):
+            files["data.csv"] = frame.to_csv(index=False)
+            if beats is not None and not beats.empty:
+                files["beats.csv"] = beats.to_csv(index=False)
         try:
             db_save_item("figure", lambda n, nt: (
-                {"source": "💓 Beat analysis", "file": bt_file_used(sid) or ""},
-                {"figure.json": figure.to_json(),
-                 "plot.html": figure.to_html(include_plotlyjs="cdn")}),
+                {"source": "💓 Beat analysis",
+                 "file": bt_file_used(sid) or "", "tag": tag,
+                 "window": window}, files),
                 cell, title, str(s.get(f"bt_fignote_{sid}") or ""),
                 str(s.get("db_analyst") or ""))
-            st.success(f"✅ “{title}” is on {cell}'s page (🗂 Cells), and "
-                       "can be a panel in 🖼 Figure for publication.")
+            st.success(f"✅ “{title}”"
+                       + (f" ({tag})" if tag else "")
+                       + f" is on {cell}'s page (🗂 Cells), and can be a "
+                       "panel in 🖼 Figure for publication.")
         except Exception as exc:
             st.error(f"Could not send it: {exc}")
 
@@ -36932,7 +37107,10 @@ def bt_plot(sid, got):
              "the beats all at once (a box over removed ones only puts "
              "them back). "
              "🎯 Zero: a click on the signal makes that moment x = 0 "
-             "(everything marked moves with it). "
+             "(everything marked moves with it); with “Where it first "
+             "crosses a level” chosen in 🎯 Zero of x at, the click takes "
+             "the height instead, and x = 0 goes where the signal first "
+             "reaches it. "
              "🔇 Quiet part: drag a box over a part with no beats to "
              "measure its noise. "
              "📏 Measure: click two points on the signal (A, then B) to "
@@ -37109,7 +37287,8 @@ def bt_plot(sid, got):
         except Exception:
             points = []
         if points and mouse == BT_ZEROC:
-            bt_zero_here(sid, float(points[-1]["x"]))
+            bt_zero_here(sid, float(points[-1]["x"]),
+                         points[-1].get("y"))
             s["_bt_chart_ver"] = ver + 1
             app_rerun_here()
         elif points:
@@ -42168,9 +42347,9 @@ def cells_cover(card, pictures):
     return None
 
 
-CELLS_COLUMNS = ["Cell", "Date", "Cantilever", "k (N/m)", "Cell type",
-                 "Sample", "Condition", "Notes", "Analyses", "Saved",
-                 "Last saved", "Analysed by", "_card"]
+CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
+                 "Cell type", "Sample", "Condition", "Notes", "Analyses",
+                 "Saved", "Last saved", "Analysed by", "_card"]
 
 
 def cells_catalog():
@@ -42219,7 +42398,7 @@ def cells_catalog():
         who = sorted({str(v).strip() for v in mine.get("analysed_by", [])
                       if str(v).strip() not in ("", "nan", "None")})
         rows.append({
-            "Cell": cell, "Date": date,
+            "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
             "Sample": str(card.get("sample") or ""),
@@ -42294,9 +42473,27 @@ def cells_gallery(catalog):
                    "next ID); then save analyses in it from any tab with "
                    "☁️ Database, bottom right.")
         return
+    groups = {}
+    for name in catalog["Cell"].astype(str):
+        groups.setdefault(cells_same_cell(name), []).append(name)
+    doubled = [sorted(g) for g in groups.values() if len(g) > 1]
+    if doubled:
+        with st.container(border=True):
+            st.warning("The same cell written two ways, by the look of it: "
+                       + "; ".join(" and ".join(cells_md(c) for c in g)
+                                   for g in doubled[:4])
+                       + ("; and more" if len(doubled) > 4 else ""),
+                       icon="👀")
+            w1, w2 = st.columns([3, 1.2], vertical_alignment="center")
+            w1.caption("Open the one you want to keep: 🔗 Merge another "
+                       "cell into this one, at the foot of its page, moves "
+                       "everything out of the other and recycles it.")
+            w2.button(f"🗂 Open {doubled[0][0]}", key="cellsb_twins",
+                      on_click=cells_open_card, args=(doubled[0][0],),
+                      **STRETCH)
     c1, c2, c3 = st.columns([2.2, 1.2, 1.4], vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
-                  placeholder="ID, date, cantilever, type, notes…")
+                  placeholder="ID, name, date, cantilever, type, notes…")
     if s.get("cells_sort") not in CELLS_SORT:
         s["cells_sort"] = CELLS_SORT[0]
     c2.selectbox("Sort", CELLS_SORT, key="cells_sort")
@@ -42359,7 +42556,10 @@ def cells_gallery(catalog):
                               video=cover["kind"] == "video")
                     if cover else CELLS_NO_PICTURE.format(h=150),
                     unsafe_allow_html=True)
-                st.markdown(f"**{cells_md(cell)}**")
+                st.markdown(f"**{cells_md(cell)}**" + (
+                    "  \n<span style='font-size:0.85rem;opacity:0.75'>"
+                    f"{html.escape(str(row['Name']))}</span>"
+                    if row["Name"] else ""), unsafe_allow_html=True)
                 bits = [f"📅 {row['Date']}" if row["Date"] else "",
                         f"🔧 {row['Cantilever']}" if row["Cantilever"]
                         else "",
@@ -42392,10 +42592,11 @@ def cells_gallery(catalog):
                       _cells_many=many + CELLS_PER_PAGE), **STRETCH)
 
 
-def cells_card_box(store, cell):
-    """📝 A cell's card: its date, cantilever, spring constant, type,
-    sample, condition, notes, the picture shown for it and its video;
-    saved in its folder and in the list of every cell."""
+def cells_card_box(store, cell, open_it=None):
+    """📝 A cell's card: its name, date, cantilever, spring constant,
+    type, sample, condition, notes, the picture shown for it and its
+    video; saved in its folder and in the list of every cell. Open while
+    nothing has been filled in yet (the date its ID holds apart)."""
     s = st.session_state
     card = db_card(cell)
     row = cells_catalog()
@@ -42403,7 +42604,8 @@ def cells_card_box(store, cell):
     row = row.iloc[0].to_dict() if not row.empty else {}
     pictures = db_pictures([cell]).get(cell, [])
     key = lambda name: f"cellcard_{name}_{cell}"  # noqa: E731
-    defaults = {"date": row.get("Date") or "",
+    defaults = {"name": card.get("name") or "",
+                "date": row.get("Date") or "",
                 "cantilever": card.get("cantilever") or "",
                 "k": card.get("k") or row.get("k (N/m)") or "",
                 "cell_type": card.get("cell_type") or "",
@@ -42414,11 +42616,19 @@ def cells_card_box(store, cell):
                 "video": card.get("video") or ""}
     for name, value in defaults.items():
         s.setdefault(key(name), str(value))
-    with st.expander("📝 The cell's card: date, cantilever, type…",
-                     expanded=not card):
+    filled = any(str(card.get(f) or "").strip() for f in defaults
+                 if f != "date")
+    with st.expander("📝 The cell's card: name, date, cantilever, type…",
+                     expanded=not filled if open_it is None else open_it):
         if not hasattr(store, "save_cell_info"):
             st.caption("⚠️ Upload the new onedrive_store.py to keep cards.")
             return
+        st.text_input("Name", key=key("name"),
+                      placeholder="what you call this cell",
+                      help="Yours to write: “the one that beat fastest”, "
+                           "“well B3, after the drug”. The cell's ID stays "
+                           "as it is; the name is shown beside it and "
+                           "searched with it.")
         a1, a2, a3 = st.columns(3)
         a1.text_input("Date", key=key("date"), placeholder="YYYY-MM-DD",
                       help="When the cell was recorded. Taken from its ID "
@@ -42585,6 +42795,8 @@ def cells_video_box(cell, pictures):
     if not videos:
         return
     with st.expander("🎞 Take the cell's picture from its video"):
+        cells_name_row(cell, "vid",
+                       "Name this cell (while you look for it in the video)")
         names = [v["name"] for v in videos]
         card_video = str(db_card(cell).get("video") or "")
         if s.get("cells_vid") not in names:
@@ -42972,6 +43184,104 @@ def cells_delete_ask(cell, what):
     st.session_state["_cells_del"] = dict(what, cell=cell)
 
 
+def cells_same_cell(cell):
+    """A cell's ID with the little differences taken out (upper case,
+    spaces, -, _ and a leading zero on a number), so that 2026-11-27_3
+    and 2026-11-27_03 look like the one cell they are."""
+    parts = re.split(r"[\s_\-.]+", str(cell).strip().lower())
+    return "".join(p.lstrip("0") or "0" if p.isdigit() else p
+                   for p in parts if p)
+
+
+def cells_twins(cell, every):
+    """The other cells whose IDs look like this one's."""
+    mine = cells_same_cell(cell)
+    return [c for c in every
+            if str(c) != str(cell) and cells_same_cell(c) == mine]
+
+
+def cells_merge(cell, other):
+    """🔗 Another cell emptied into this one: everything it holds moved
+    over, its card's fields filled in and its folder recycled."""
+    s = st.session_state
+    try:
+        store = cell_store()
+        if not hasattr(store, "merge_cells"):
+            raise RuntimeError("upload the new onedrive_store.py to merge "
+                               "cells")
+        got = store.merge_cells(other, cell)
+        moved = int(got.get("moved", 0) or 0)
+        note = (f"✅ {other} is part of {cell} now: {moved} "
+                f"folder{'s' if moved != 1 else ''} and "
+                f"file{'s' if moved != 1 else ''} moved over")
+        if got.get("renamed"):
+            note += (", " + ", ".join(got["renamed"][:3])
+                     + (" and more" if len(got["renamed"]) > 3 else "")
+                     + " renamed where a name was taken")
+        s["_cells_note"] = note + ". Its folder is in OneDrive's recycle bin."
+        cells_read_again()
+        s.pop("_cells_merge", None)
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not merge them: {exc}"
+
+
+def cells_merge_box(cell, every):
+    """🔗 Two entries of the same cell made into one: the other cell
+    chosen, what will move shown, then yes."""
+    s = st.session_state
+    others = [c for c in every if str(c) != str(cell)]
+    if not others:
+        return
+    twins = cells_twins(cell, others)
+    key = f"cellsm_pick_{cell}"
+    options = twins + [c for c in others if c not in twins]
+    if s.get(key) not in options:
+        s[key] = options[0]
+    with st.expander("🔗 Merge another cell into this one"
+                     + (f" · {len(twins)} look{'s' if len(twins) == 1 else ''}"
+                        " like the same cell" if twins else "")):
+        st.caption(f"When the same cell was saved twice (a typo in its ID, "
+                   f"say), everything in the other cell moves into {cell}: "
+                   "its analyses, plots, figures, raw files and pictures, "
+                   "and whatever its card has that this one has not. The "
+                   "other cell's folder then goes to OneDrive's recycle "
+                   "bin. Nothing is downloaded: OneDrive moves the files "
+                   "where they are.")
+        if twins:
+            st.info("Same cell, written differently: "
+                    + ", ".join(cells_md(c) for c in twins), icon="👀")
+        m1, m2 = st.columns([3, 1.4], vertical_alignment="bottom")
+        m1.selectbox("The cell to merge into this one", options, key=key,
+                     format_func=lambda c: f"{c} (looks like the same cell)"
+                     if c in twins else c)
+        other = str(s.get(key) or "")
+        m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
+                  on_click=lambda: s.update(_cells_merge=(other, cell)),
+                  disabled=not other)
+        catalog = cells_catalog()
+        his = catalog[catalog["Cell"] == other]
+        if not his.empty:
+            row = his.iloc[0].to_dict()
+            st.caption(f"{other}: {row['Analyses']} saved · "
+                       f"{row['Saved'] or 'nothing yet'}"
+                       + (f" · {row['Date']}" if row["Date"] else ""))
+        going = s.get("_cells_merge")
+        if going and going[1] == cell:
+            with st.container(border=True):
+                st.warning(f"Merge {cells_md(going[0])} into "
+                           f"{cells_md(cell)}? Everything in it moves over "
+                           f"and {cells_md(going[0])} itself goes to "
+                           "OneDrive's recycle bin. Analyses keep their "
+                           "names and settings.", icon="🔗")
+                y1, y2 = st.columns(2)
+                y1.button("🔗 Yes, merge them", key=f"cellsmy_{cell}",
+                          type="primary", on_click=cells_merge,
+                          args=(cell, going[0]), **STRETCH)
+                y2.button("Leave them apart", key=f"cellsmn_{cell}",
+                          on_click=lambda: s.pop("_cells_merge", None),
+                          **STRETCH)
+
+
 def cells_delete_box(cell):
     """The question before deleting: yes, or keep it."""
     s = st.session_state
@@ -43041,11 +43351,7 @@ def cells_files_panel(cell, files):
                    "added below.")
     for n, f in enumerate(files[:40]):
         i1, i2, i3 = st.columns([4, 1, 1], vertical_alignment="center")
-        name = cells_md(f["name"])
-        label = (f"[{name}]({cells_href(f['url'])})" if f.get("url")
-                 else name)
-        i1.markdown(f"📄 {label}  \n<span style='font-size:0.8rem;"
-                    f"opacity:0.7'>{f.get('size', 0) / 1e6:.2f} MB</span>",
+        i1.markdown(file_label(f["name"], f.get("url"), f.get("size")),
                     unsafe_allow_html=True)
         if f["name"] in readable:
             i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
@@ -43056,8 +43362,12 @@ def cells_files_panel(cell, files):
                                "label": f["name"]}),
                   help="Delete it (to OneDrive's recycle bin, after you "
                        "say yes).")
-    st.file_uploader("Add files", accept_multiple_files=True,
-                     key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}")
+    st.file_uploader("Add a file to this cell (or several)",
+                     accept_multiple_files=True,
+                     key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}",
+                     help="The recordings themselves: AFM .ibw, CSV, TXT, "
+                          "anything else you keep with the cell. A file of "
+                          "the same name takes the old one's place.")
     st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
               args=(cell,), **STRETCH)
 
@@ -43071,8 +43381,10 @@ def cells_one(store, items):
     with p1:
         cell = db_cell_picker("cells")
     if not cell:
-        st.caption("Name the new cell: its ID is its video's name, a date "
-                   "and a number (📅 gives today's next one).")
+        st.caption("Name the new cell: anything you like, usually its "
+                   "video's name or a date and a number (📅 gives today's "
+                   "next one). A cell needs no video: name it, then fill "
+                   "in its card and add its files.")
         return ""
     try:
         if s.get("_cells_url", (None,))[0] != cell:
@@ -43085,8 +43397,12 @@ def cells_one(store, items):
     mine = pd.DataFrame()
     if items is not None and not items.empty and "cell" in items:
         mine = items[items["cell"].astype(str) == cell]
-    st.markdown(f"#### {cells_md(cell)}")
     card = db_card(cell)
+    named = str(card.get("name") or "").strip()
+    st.markdown(f"#### {cells_md(cell)}" + (
+        " <span style='font-size:0.72em;opacity:0.75'>"
+        f"{html.escape(named)}</span>" if named else ""),
+        unsafe_allow_html=True)
     about = [f"📅 {card.get('date')}" if card.get("date") else "",
              f"🔧 {card.get('cantilever')}" if card.get("cantilever")
              else "", f"k {card.get('k')} N/m" if card.get("k") else "",
@@ -43111,6 +43427,16 @@ def cells_one(store, items):
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
     cells_figures(store, cell, rows)
+    fresh = not rows and not files
+    if fresh:
+        # nothing in it yet: what the cell is comes first, then its
+        # pictures, so a cell made without a video is filled in here
+        st.caption("Nothing saved in this cell yet. Fill in its card and "
+                   "add its pictures or files below; every tab's ☁️ "
+                   "Database box saves into it from now on.")
+        cells_card_box(store, cell, open_it=True)
+        with st.container(border=True):
+            cells_pictures_box(cell)
     st.markdown("#### What is in it")
     k1, k2, k3 = st.columns(3, gap="medium")
     with k1.container(border=True):
@@ -43131,9 +43457,12 @@ def cells_one(store, items):
         if names:
             st.caption("Analysed by: " + ", ".join(names))
     # then what the cell is: its card and its pictures
-    cells_card_box(store, cell)
-    with st.container(border=True):
-        cells_pictures_box(cell)
+    if not fresh:
+        cells_card_box(store, cell)
+        with st.container(border=True):
+            cells_pictures_box(cell)
+    cells_merge_box(cell, sorted(set(db_cells()) | set(
+        cells_catalog()["Cell"].astype(str))))
     # its fitted moduli, when the 🧮 Fitting tab saved it
     fitted = db_fitted()
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
@@ -44484,10 +44813,18 @@ def pub_items(kinds=None):
             for r in rows.to_dict("records")}
 
 
+def pub_tag_of(row):
+    """A figure's tag (what it shows), '' when it has none."""
+    tag = str(row.get("tag") or "").strip()
+    return "" if tag in ("", "nan", "None") else tag
+
+
 def pub_label(row):
+    tag = pub_tag_of(row)
     return (f"{row.get('cell')} · {CELL_KIND_ICONS.get(str(row.get('kind')), '')}"
             f" {row.get('name')} · "
-            f"{str(row.get('saved_at') or '')[:10]}")
+            + (f"{tag} · " if tag else "")
+            + f"{str(row.get('saved_at') or '')[:10]}")
 
 
 def pub_files(key):
@@ -44576,13 +44913,54 @@ def pub_panel_box(panel, letter):
         if source == PUB_SOURCES[0]:
             figs = pub_items(["figure"])
             if not figs:
-                st.caption("No figure sent to a cell yet (☁️ Database → 📌 "
-                           "Send a figure, on any tab).")
+                st.caption("No figure sent to a cell yet (📌 Figure on the "
+                           "plot's buttons in 💓 Beat analysis, or ☁️ "
+                           "Database → 📌 Send a figure, on any tab).")
                 return None
+            tags = sorted({pub_tag_of(r) for r in figs.values()
+                           if pub_tag_of(r)})
+            cells_of = sorted({str(r.get("cell") or "")
+                               for r in figs.values()})
+            if tags or len(cells_of) > 1:
+                w1, w2 = st.columns(2)
+                if tags:
+                    if s.get(key("figtag")) not in ["Any"] + tags:
+                        s[key("figtag")] = "Any"
+                    w1.selectbox("Tag", ["Any"] + tags, key=key("figtag"),
+                                 help="Figures sent with this tag: zoomed "
+                                      "in, one beat, before, after…")
+                if len(cells_of) > 1:
+                    if s.get(key("figcell")) not in ["Any"] + cells_of:
+                        s[key("figcell")] = "Any"
+                    w2.selectbox("Cell", ["Any"] + cells_of,
+                                 key=key("figcell"),
+                                 help="Figures sent to this cell.")
+                want_tag = str(s.get(key("figtag")) or "Any")
+                want_cell = str(s.get(key("figcell")) or "Any")
+                narrow = {k: r for k, r in figs.items()
+                          if (want_tag == "Any"
+                              or pub_tag_of(r) == want_tag)
+                          and (want_cell == "Any"
+                               or str(r.get("cell") or "") == want_cell)}
+                if narrow:
+                    figs = narrow
+                else:
+                    st.caption("No figure with that tag in that cell: "
+                               "every figure is listed.")
             if s.get(key("fig")) not in figs:
                 s[key("fig")] = next(iter(figs))
             st.selectbox("Figure", list(figs), key=key("fig"),
                          format_func=lambda k: pub_label(figs[k]))
+            chosen = figs[s[key("fig")]]
+            note = str(chosen.get("notes") or "").strip()
+            about = " · ".join(a for a in (
+                pub_tag_of(chosen),
+                f"🔎 x from {chosen.get('window')}"
+                if str(chosen.get("window") or "").strip() not in
+                ("", "nan") else "",
+                note if note not in ("nan", "None") else "") if a)
+            if about:
+                st.caption(about)
             figure = pub_figure_json(s[key("fig")])
             if isinstance(figure, str):
                 st.caption(f"Could not read it: {figure[:120]}")
@@ -45080,6 +45458,7 @@ def fdb_open_part(store, cell):
         "Cell": [str(r.get("cell") or "") for r in rows],
         "Tab": [CELL_KINDS.get(str(r.get("kind")), str(r.get("kind")))
                 for r in rows],
+        "Tag": [pub_tag_of(r) for r in rows],
         "Saved": [str(r.get("saved_at") or "")[:16].replace("T", " ")
                   for r in rows],
         "By": [str(r.get("analysed_by") or "").replace("nan", "")
