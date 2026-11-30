@@ -236,7 +236,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 6
+STORE_VERSION = 7
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -903,8 +903,9 @@ class OneDriveStore:
                     "series": "Series", "beats": "Beat analysis",
                     "fourier": "Fourier", "force": "Force curve",
                     "across": "Across cells", "figure": "Figures"}
-    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "analysed_by",
-                   "saved_at", "notes", "source", "file"]
+    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "tag",
+                   "analysed_by", "saved_at", "notes", "window", "source",
+                   "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
 
     def cell_folder(self, cell):
@@ -995,6 +996,137 @@ class OneDriveStore:
         root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
         path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
         _request("DELETE", self._by_path(path), token=self.token())
+
+    # ------------------------------------------------ two cells in one
+
+    def move_item(self, path, into, name=None):
+        """
+        One file or folder moved into the folder ``into`` (both paths from
+        the drive's root), under ``name`` when it needs another one:
+        OneDrive moves it where it stands, so nothing is read and written
+        again, however large it is.
+        """
+        target = _request("GET", self._by_path(into), token=self.token())
+        body = {"parentReference": {"id": target.get("id")}}
+        if name:
+            body["name"] = name
+        answer = _request("PATCH", self._by_path(path), token=self.token(),
+                          data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        seen = self.__dict__.setdefault("_folders_seen", set())
+        for known in [f for f in seen
+                      if f == path or f.startswith(f"{path}/")]:
+            seen.discard(known)
+        return answer
+
+    def _merge_into(self, source, target, cell, counts, items=False):
+        """
+        Everything inside the folder ``source`` moved into ``target``: a
+        name free there is moved as it stands (one request, a whole
+        analysis's folder included), a folder in both is merged folder by
+        folder, and anything whose name is taken lands as
+        "name (from <cell>)". ``items`` marks a folder of analyses, whose
+        folders are each one analysis and so are never merged into each
+        other.
+        """
+        kinds = set(self.ITEM_FOLDERS.values())
+        taken = {e["name"] for e in self._children(target)}
+        for entry in self._children(source):
+            name = entry["name"]
+            if name == "cell.json":
+                continue                     # the cards are merged below
+            if name not in taken:
+                self.move_item(f"{source}/{name}", target)
+                taken.add(name)
+                counts["moved"] += 1
+            elif "folder" in entry and not items:
+                self._merge_into(f"{source}/{name}",
+                                 self.ensure_folder(name, target), cell,
+                                 counts, items=name in kinds)
+            else:
+                stem, dot, ext = name.rpartition(".")
+                new = (f"{stem} (from {plain_name(cell)}){dot}{ext}" if dot
+                       else f"{name} (from {plain_name(cell)})")
+                self.move_item(f"{source}/{name}", target, name=new)
+                taken.add(new)
+                counts["moved"] += 1
+                counts["renamed"].append(new)
+
+    def merge_cells(self, cell, into):
+        """
+        One cell emptied into another: every analysis, plot and figure,
+        every raw file and picture moved over (OneDrive moves them where
+        they stand), the other's card filled in from this one wherever it
+        was blank and their notes joined, this cell's folder sent to
+        OneDrive's recycle bin, and the lists of analyses, cells and
+        fitted moduli written again. -> what moved and the card kept.
+        """
+        cell, into = str(cell or "").strip(), str(into or "").strip()
+        if not cell or not into:
+            raise OneDriveError("Name both cells.")
+        if safe_name(cell) == safe_name(into):
+            raise OneDriveError("That is the same cell.")
+        source = f"{self.cells_folder()}/{safe_name(cell)}"
+        try:
+            _request("GET", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if _missing(exc):
+                raise OneDriveError(f"{cell} has no folder in OneDrive "
+                                    "to merge.") from exc
+            raise
+        target = self.cell_folder(into)
+        counts = {"moved": 0, "renamed": [], "items": 0}
+        self._merge_into(source, target, cell, counts)
+        # every analysis moved over belongs to the other cell now
+        for where in sorted(set(self.ITEM_FOLDERS.values())):
+            base = f"{target}/{where}"
+            for item in self._children(base):
+                if "folder" not in item:
+                    continue
+                folder = f"{base}/{item['name']}"
+                try:
+                    record = json.loads(
+                        self._download(f"{folder}/item.json").decode("utf-8"))
+                except Exception:
+                    continue
+                if str(record.get("cell") or "") == into:
+                    continue
+                record["cell"] = into
+                self.upload(folder, "item.json", json.dumps(record, indent=2))
+                counts["items"] += 1
+        # the cards: whatever the other cell has not got, and both notes
+        old = self.load_cell_info(cell) or {}
+        card = dict(self.load_cell_info(into) or {}, cell=into)
+        for field in self.CELL_FIELDS:
+            if field in ("cell", "updated_at", "notes"):
+                continue
+            if not str(card.get(field) or "").strip():
+                card[field] = old.get(field, "")
+        notes = [str(c.get("notes") or "").strip() for c in (card, old)]
+        if notes[1] and notes[1] not in notes[0]:
+            card["notes"] = "\n".join(n for n in notes if n)
+        self.save_cell_info(card)
+        # the emptied folder to the recycle bin, from where it can come back
+        try:
+            _request("DELETE", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        self.__dict__.setdefault("_folders_seen", set()).discard(source)
+        # the fitted moduli follow the cell
+        try:
+            frame = self.load_index()
+            if not frame.empty and "cell_id" in frame.columns:
+                hit = frame["cell_id"].astype(str) == cell
+                if hit.any():
+                    frame.loc[hit, "cell_id"] = into
+                    self.upload(self.ensure_folder(self.root_folder),
+                                self.INDEX_NAME, frame.to_csv(index=False))
+        except OneDriveError:
+            pass
+        self.rebuild_items_index()
+        counts["card"] = card
+        return counts
 
     def load_item(self, cell, kind, item_id):
         """An analysis's record (item.json), or None."""
@@ -1127,7 +1259,7 @@ class OneDriveStore:
     # line in cells_index.csv so every cell is listed in one read.
 
     CELLS_INDEX = "cells_index.csv"
-    CELL_FIELDS = ["cell", "date", "cantilever", "k", "cell_type",
+    CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
                    "sample", "condition", "notes", "cover", "video",
                    "updated_at"]
 
