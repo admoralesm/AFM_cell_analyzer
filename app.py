@@ -11518,6 +11518,18 @@ def od_store():
                                     OneDriveStore)
         except Exception:
             pass
+    # an older onedrive_store.py does not know every folder this app.py
+    # saves into (📌 Figures, 📊 Across cells). Taught here, so that a
+    # figure is written where it is looked for, and so that the store's
+    # own rebuild of the list of analyses does not drop them.
+    if OneDriveStore is not None:
+        known = getattr(OneDriveStore, "ITEM_FOLDERS", None)
+        wanted = {"figure": "Figures", "across": "Across cells"}
+        if isinstance(known, dict) and any(k not in known for k in wanted):
+            OneDriveStore.ITEM_FOLDERS = dict(wanted, **known)
+            # what it saved before now sits in a folder of the kind's
+            # plain name; 🧩 below puts those back in the list
+            s["_od_old_folders"] = True
     # a connection made by an older onedrive_store.py, still in memory
     # after the new one was uploaded: given the new one's abilities, its
     # sign-in kept
@@ -11546,6 +11558,11 @@ def od_store_version():
             int(COMPANION_VERSIONS.get("onedrive_store", 0) or 0))
 
 
+def od_store_file():
+    """Where the onedrive_store.py the app is running came from."""
+    return str(getattr(onedrive_store, "__file__", "") or "(not loaded)")
+
+
 def od_old_store_note(where="", icon="⬆️"):
     """A line where it matters when the onedrive_store.py deployed is
     older than this app.py needs. -> True when it is."""
@@ -11555,9 +11572,13 @@ def od_old_store_note(where="", icon="⬆️"):
     st.warning(
         f"The onedrive_store.py running is version {have}; this app.py "
         f"needs version {want}{f' for {where}' if where else ''}. Upload "
-        "the new onedrive_store.py beside app.py in GitHub, then reboot "
-        "the app (⋮ at the top right → Reboot). Everything else keeps "
-        "working meanwhile.", icon=icon)
+        "the new onedrive_store.py in GitHub, in the same folder and on "
+        "the same branch as the app.py that is deployed, then reboot the "
+        "app (⋮ at the top right → Reboot). Everything else keeps working "
+        "meanwhile.", icon=icon)
+    st.caption(f"The file it is running now: `{od_store_file()}`. If that "
+               "is not where you uploaded it, that copy is the one to "
+               "replace.")
     return True
 
 
@@ -11602,6 +11623,61 @@ def db_items(refresh=False):
     return s["_db_items"]
 
 
+def db_old_folder_items(store):
+    """
+    Analyses an older onedrive_store.py wrote under the kind's plain name
+    (figure/, across/) put back into the list of analyses: its own
+    rebuild walks only the folders it knows, so those rows went missing
+    from it. -> how many were found.
+    """
+    folders = getattr(store, "ITEM_FOLDERS", {}) or {}
+    plain = {kind: onedrive_store.safe_name(kind) for kind, where
+             in folders.items()
+             if onedrive_store.safe_name(kind) != where}
+    if not plain or not hasattr(store, "cell_folders"):
+        return 0
+    try:
+        root, cells = store.cells_folder(), store.cell_folders()
+    except Exception:
+        return 0
+    found = 0
+    for cell in cells:
+        for kind, where in plain.items():
+            base = f"{root}/{cell}/{where}"
+            try:
+                inside = store._children(base)
+            except Exception:
+                continue
+            for entry in inside:
+                if "folder" not in entry:
+                    continue
+                try:
+                    record = json.loads(store._download(
+                        f"{base}/{entry['name']}/item.json").decode("utf-8"))
+                    record.setdefault("kind", kind)
+                    store.append_to_items_index(record)
+                    found += 1
+                except Exception:
+                    continue
+    return found
+
+
+def db_find_old_items():
+    """🧩 The button: what an older onedrive_store.py saved elsewhere,
+    listed again."""
+    s = st.session_state
+    try:
+        found = db_old_folder_items(cell_store())
+        db_items(refresh=True)
+        s["_cells_note"] = (
+            f"✅ {found} analysis{'es' if found != 1 else ''} saved in an "
+            "older folder put back in the list." if found else
+            "👀 Nothing was saved in an older folder: the list is as it "
+            "should be.")
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not look: {exc}"
+
+
 def db_lists_mended(store, holder):
     """
     A cell's folder in OneDrive that the lists do not know (a list lost
@@ -11630,6 +11706,7 @@ def db_lists_mended(store, holder):
         holder["mended"] = True
     try:
         store.rebuild_items_index()
+        db_old_folder_items(store)
         s["_db_items"] = store.load_items_index()
         s["_db_cells"] = store.cell_names()
         s["_db_cards"] = None
@@ -11747,7 +11824,8 @@ def tab_open(cell, kind, item_ids):
                     "item_id": row["item_id"],
                     "name": record.get("name", row["item_id"])}
                 CELL_OPENERS[kind](record, lambda rel, i=row["item_id"]:
-                                   store.item_file(cell, kind, i, rel))
+                                   cells_item_file(store, cell, kind, i,
+                                                   rel))
                 s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
                 done.append(record.get("name", row["item_id"]))
             except Exception as exc:
@@ -11817,6 +11895,54 @@ def file_label(name, url="", size=None):
         return f"{tag} {shown}"
     return (f"{tag} {shown}  \n<span style='font-size:0.8rem;opacity:0.7'>"
             f"{float(size or 0) / 1e6:.2f} MB</span>")
+
+
+def cells_item_file(store, cell, kind, item, rel):
+    """
+    One file of a saved analysis. An older onedrive_store.py had no folder
+    of its own for some kinds and wrote them under the kind's plain name,
+    so what is not in the folder used now is looked for there.
+    """
+    try:
+        return store.item_file(cell, kind, item, rel)
+    except Exception:
+        plain = onedrive_store.safe_name(kind)
+        where = (getattr(store, "ITEM_FOLDERS", {}) or {}).get(kind)
+        if not where or where == plain:
+            raise
+        return store._download(
+            f"{store.cells_folder()}/{onedrive_store.safe_name(cell)}/"
+            f"{plain}/{onedrive_store.safe_name(item)}/{rel}")
+
+
+def cells_item_files(store, cell, kind, item):
+    """The files a saved analysis holds, the folder an older
+    onedrive_store.py may have used included."""
+    try:
+        files = list(store.item_files(cell, kind, item))
+    except Exception:
+        files = []
+    if files:
+        return files
+    safe = onedrive_store.safe_name
+    where = {(getattr(store, "ITEM_FOLDERS", {}) or {}).get(kind),
+             safe(kind)} - {None, ""}
+    out = []
+    for folder in where:
+        base = (f"{store.cells_folder()}/{safe(cell)}/{folder}/"
+                f"{safe(item)}")
+        try:
+            inside = store._children(base)
+        except Exception:
+            continue
+        for entry in inside:
+            if "folder" in entry:
+                out += [f"{entry['name']}/{e['name']}"
+                        for e in store._children(f"{base}/{entry['name']}")
+                        if "file" in e]
+            elif "file" in entry:
+                out.append(entry["name"])
+    return sorted(set(out))
 
 
 def cells_ensure_card(store, cell, **fields):
@@ -12386,7 +12512,8 @@ def db_open_item(kind, restore):
         record = store.load_item(cell, kind, item_id)
         if record is None:
             raise RuntimeError("it is not in OneDrive any more")
-        restore(record, lambda rel: store.item_file(cell, kind, item_id, rel))
+        restore(record,
+                lambda rel: cells_item_file(store, cell, kind, item_id, rel))
         when = str(record.get("saved_at", ""))[:16].replace("T", " ")
         s[f"_db_note_{kind}"] = (f"✅ Opened “{record.get('name', item_id)}” "
                                  f"of {cell} (saved {when}).")
@@ -24068,6 +24195,11 @@ def od_check_box(where):
             od_share(store)
             db_items_stale()
             st.rerun()
+    have, want = od_store_version()
+    st.caption(f"onedrive_store.py version {have} "
+               + ("(what this app.py needs)" if have >= want
+                  else f"— this app.py needs {want}")
+               + f" · {od_store_file()}")
     lines = s.get("_od_check")
     if lines:
         for mark, step, detail in lines:
@@ -42280,7 +42412,7 @@ def cells_open(cell, kind, item_id):
         s["_cell_open_ctx"] = {"cell": str(cell), "kind": kind,
                                "item_id": item_id,
                                "name": record.get("name", item_id)}
-        CELL_OPENERS[kind](record, lambda rel: store.item_file(
+        CELL_OPENERS[kind](record, lambda rel: cells_item_file(store,
             cell, kind, item_id, rel))
         # what is open there now, to add to it and save it in its place
         s[f"_opened_{kind}"] = dict(s.pop("_cell_open_ctx"))
@@ -43145,8 +43277,9 @@ def cells_figures(store, cell, rows):
             item = str(row.get("item_id"))
             if item not in kept:
                 try:
-                    kept[item] = pio.from_json(store.item_file(
-                        cell, "figure", item, "figure.json").decode("utf-8"))
+                    kept[item] = pio.from_json(cells_item_file(
+                        store, cell, "figure", item,
+                        "figure.json").decode("utf-8"))
                 except Exception as exc:
                     kept[item] = str(exc)
             with col.container(border=True):
@@ -43692,13 +43825,22 @@ def cells_tab():
                  "🔄 Read again tries once more.")
     if s.get("cells_mode") not in CELLS_MODES:
         s["cells_mode"] = s.get("_cells_mode_last") or CELLS_MODES[0]
-    m1, m2 = st.columns([3, 1], vertical_alignment="center")
+    old_folders = bool(s.get("_od_old_folders"))
+    m1, m2, m3 = st.columns([3, 1, 1.2] if old_folders else [3, 1, 0.001],
+                            vertical_alignment="center")
     m1.segmented_control("Show", CELLS_MODES, key="cells_mode",
                          label_visibility="collapsed")
     s["_cells_mode_last"] = s["cells_mode"]
     m2.button("🔄 Read again", key="cellsb_refresh", on_click=cells_read_again,
               **STRETCH, help="Read the database again (after saving from "
                               "another window, say).")
+    if old_folders:
+        m3.button("🧩 Find older saves", key="cellsb_oldfolders",
+                  on_click=db_find_old_items, **STRETCH,
+                  help="The onedrive_store.py running is an older one, "
+                       "which saved figures in a folder of its own. This "
+                       "walks the cells' folders and puts whatever it "
+                       "finds back in the list.")
     items = db_items()
     if s["cells_mode"] == CELLS_MODES[0]:
         with st.container(border=True):
@@ -45005,7 +45147,7 @@ def pub_files(key):
     if key not in kept:
         cell, kind, item = key.split("|", 2)
         try:
-            kept[key] = cell_store().item_files(cell, kind, item)
+            kept[key] = cells_item_files(cell_store(), cell, kind, item)
         except Exception:
             kept[key] = []
     return kept[key]
@@ -45019,7 +45161,7 @@ def pub_table(key, rel):
         cell, kind, item = key.split("|", 2)
         try:
             kept[(key, rel)] = pd.read_csv(io.BytesIO(
-                cell_store().item_file(cell, kind, item, rel)))
+                cells_item_file(cell_store(), cell, kind, item, rel)))
         except Exception as exc:
             kept[(key, rel)] = str(exc)
     return kept[(key, rel)]
@@ -45032,7 +45174,7 @@ def pub_figure_json(key):
     cell, kind, item = key.split("|", 2)
     if item not in kept:
         try:
-            kept[item] = pio.from_json(cell_store().item_file(
+            kept[item] = pio.from_json(cells_item_file(cell_store(),
                 cell, kind, item, "figure.json").decode("utf-8"))
         except Exception as exc:
             kept[item] = str(exc)
