@@ -11540,6 +11540,27 @@ def od_store():
     return s.get("onedrive_store")
 
 
+def od_store_version():
+    """(the onedrive_store.py running, what this app.py needs)."""
+    return (int(getattr(onedrive_store, "STORE_VERSION", 0) or 0),
+            int(COMPANION_VERSIONS.get("onedrive_store", 0) or 0))
+
+
+def od_old_store_note(where="", icon="⬆️"):
+    """A line where it matters when the onedrive_store.py deployed is
+    older than this app.py needs. -> True when it is."""
+    have, want = od_store_version()
+    if onedrive_store is None or have >= want:
+        return False
+    st.warning(
+        f"The onedrive_store.py running is version {have}; this app.py "
+        f"needs version {want}{f' for {where}' if where else ''}. Upload "
+        "the new onedrive_store.py beside app.py in GitHub, then reboot "
+        "the app (⋮ at the top right → Reboot). Everything else keeps "
+        "working meanwhile.", icon=icon)
+    return True
+
+
 def cell_store():
     """The OneDrive, when its onedrive_store.py can keep cells' items."""
     store = od_store()
@@ -43273,8 +43294,12 @@ def cells_merge(cell, other):
     try:
         store = cell_store()
         if not hasattr(store, "merge_cells"):
-            raise RuntimeError("upload the new onedrive_store.py to merge "
-                               "cells")
+            have, want = od_store_version()
+            raise RuntimeError(
+                f"the onedrive_store.py running is version {have}, and "
+                f"merging cells needs version {want}. Upload the new "
+                "onedrive_store.py in GitHub beside app.py and reboot the "
+                "app (⋮ → Reboot)")
         got = store.merge_cells(other, cell)
         moved = int(got.get("moved", 0) or 0)
         note = (f"✅ {other} is part of {cell} now: {moved} "
@@ -43345,6 +43370,7 @@ def cells_merge_two(catalog):
                    "cell's folder goes to OneDrive's recycle bin. Nothing "
                    "is downloaded: OneDrive moves the files where they "
                    "stand.")
+        od_old_store_note("merging two cells")
         shown = (lambda c: f"{c} 👀" if c in look else c)
         m1, m2 = st.columns(2)
         m1.selectbox("This cell", every, key="cellsm_a", format_func=shown)
@@ -43403,6 +43429,7 @@ def cells_merge_box(cell, every):
                    "other cell's folder then goes to OneDrive's recycle "
                    "bin. Nothing is downloaded: OneDrive moves the files "
                    "where they are.")
+        od_old_store_note("merging two cells")
         if twins:
             st.info("Same cell, written differently: "
                     + ", ".join(cells_md(c) for c in twins), icon="👀")
@@ -43655,6 +43682,8 @@ def cells_tab():
     note = s.pop("_cells_note", None)
     if note:
         (st.success if note.startswith("✅") else st.warning)(note)
+    od_old_store_note("a cell's own name, merging two cells and the "
+                      "figures' tags")
     db_items()
     db_cards()
     if s.get("_db_read_error"):
