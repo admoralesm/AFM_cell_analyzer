@@ -12019,6 +12019,105 @@ def cells_name_row(cell, where, label="Name this cell"):
               on_click=cells_save_name, args=(cell, key))
 
 
+def cells_rename_cached(cell, kind, item, title):
+    """The new title shown at once, without reading the list of analyses
+    again: the line kept in this window is changed where it stands."""
+    s = st.session_state
+    frame = s.get("_db_items")
+    if frame is not None and not getattr(frame, "empty", True) \
+            and {"item_id", "cell", "kind", "name"} <= set(frame.columns):
+        same = ((frame["item_id"].astype(str) == str(item))
+                & (frame["cell"].astype(str) == str(cell))
+                & (frame["kind"].astype(str) == str(kind)))
+        if bool(same.any()):
+            frame.loc[same, "name"] = title
+    db_touch()
+
+
+def cells_figure_title(store, cell, item, folder, title):
+    """The title written on a saved figure itself (and on the plot.html
+    beside it), so the plot carries it wherever it goes: into 🖼 Figure
+    for publication, a paper, or an email."""
+    s = st.session_state
+    figure = pio.from_json(cells_item_file(
+        store, cell, "figure", item, "figure.json").decode("utf-8"))
+    figure.update_layout(title=({"text": title, "x": 0.5,
+                                 "xanchor": "center"} if title else None))
+    top = getattr(getattr(figure.layout, "margin", None), "t", None)
+    if title and (top is None or float(top) < 60):
+        figure.update_layout(margin=dict(t=60))
+    store.upload(folder, "figure.json", figure.to_json())
+    with contextlib.suppress(Exception):
+        store.upload(folder, "plot.html",
+                     figure.to_html(include_plotlyjs="cdn"))
+    s.setdefault("_cells_figs", {})[str(item)] = figure
+
+
+def cells_rename_item(cell, kind, item, key, on_figure=None):
+    """
+    ✏️ A saved figure's or analysis's title changed: in its own item.json
+    and in its line of the list of analyses, so it reads that way
+    everywhere from now on (its page, ☁️ Database, 🖼 Figure for
+    publication). ``on_figure``, for a figure, is the key of the tick
+    that also writes the title on the plot itself.
+    """
+    s = st.session_state
+    title = str(s.get(key) or "").strip()
+    if not title:
+        s["_cells_note"] = "⚠️ Give it a title first."
+        return
+    try:
+        store = cell_store()
+        if store is None:
+            raise RuntimeError("OneDrive is not connected")
+        record = json.loads(cells_item_file(
+            store, cell, kind, item, "item.json").decode("utf-8"))
+        folder = str(record.get("onedrive_path") or "")
+        if not folder:
+            raise RuntimeError("the save does not say which folder it is in")
+        was = str(record.get("name") or "")
+        record["name"] = title
+        record["renamed_at"] = datetime.now().isoformat(timespec="seconds")
+        if was and was != title:
+            record["named_before"] = was
+        store.upload(folder, "item.json",
+                     json.dumps(record, indent=2, default=str))
+        store.append_to_items_index(record)
+        cells_rename_cached(cell, kind, item, title)
+        if on_figure is not None and kind == "figure":
+            cells_figure_title(store, cell, item, folder,
+                               title if s.get(on_figure) else "")
+        s["_cells_note"] = f"✅ It is “{title}” now."
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not change the title: {exc}"
+
+
+def cells_rename_box(cell, kind, item, row, where, drawn=None):
+    """✏️ Beside a saved figure or analysis: its title typed here. For a
+    figure, the title can be written on the plot itself as well (``drawn``
+    says whether it is there now)."""
+    s = st.session_state
+    key = f"cellsrn_{where}_{item}"
+    if key not in s:
+        s[key] = str(row.get("name") or "")
+    tick = f"cellsrt_{where}_{item}"
+    if drawn is not None:
+        s.setdefault(tick, bool(drawn))
+    with st.popover("✏️", help="Change its title.", **STRETCH):
+        st.markdown("**✏️ Its title**")
+        st.text_input("Title", key=key, placeholder="what to call it",
+                      help="How it is listed on the cell's page, in ☁️ "
+                           "Database and in 🖼 Figure for publication.")
+        if drawn is not None:
+            st.checkbox("Write it on the plot too", key=tick,
+                        help="The title above the figure itself, kept with "
+                             "it: in a panel, in a paper, in an email.")
+        st.button("💾 Keep the title", key=f"cellsrb_{where}_{item}",
+                  type="primary", **STRETCH, on_click=cells_rename_item,
+                  args=(cell, kind, item, key),
+                  kwargs={"on_figure": tick if drawn is not None else None})
+
+
 class CellsUpload:
     """A file of a cell, read from OneDrive, handed to a tab as if
     uploaded there."""
@@ -24968,6 +25067,7 @@ APP_TAB_LABELS = [
     # the cells first: where work starts, and is taken up again
     "🗂 Cells",
     "📊 Across cells",
+    "⚖️ Two cells",
     "🖼 Figure for publication",
     "💓 Beat analysis",
     "🎬 Video: clip and analyze",
@@ -24989,7 +25089,7 @@ APP_TAB_FRAGMENTS = {
     "📚 Stack & compare": "sc_stack", "🔗 Series": "sc_series",
     "🤝 Force and motion": "fm_tab", "〰 Fourier": "ft_tab",
     "🗂 Cells": "cells_tab", "📊 Across cells": "xc_tab",
-    "🖼 Figure for publication": "pub_tab"}
+    "⚖️ Two cells": "tc_tab", "🖼 Figure for publication": "pub_tab"}
 
 
 def app_tab_opened():
@@ -25016,7 +25116,7 @@ def app_tab_opened():
 # (the tabs that are built only when opened; the others are built every
 # run and keep themselves)
 APP_KEPT_KEYS = ("bt_", "sc_", "ft_", "fm_", "ai_", "pub_", "xc_", "cells_",
-                 "figs_")
+                 "figs_", "tc_")
 # except these: the state of a button, a download or an uploader cannot
 # be set, and these few are named as settings are (buttons are otherwise
 # named “…b_” here, and so are left alone by the names above)
@@ -25069,14 +25169,14 @@ except TypeError:
 (
     tab_beats, tab_motion, tab_afm, tab_stack, tab_series, tab_fm,
     tab_fourier, tab_force, tab_igor, tab_fitting, tab_celldb, tab_across,
-    tab_video, tab_db, tab_pub,
+    tab_two, tab_video, tab_db, tab_pub,
 ) = [dict(zip(APP_TAB_LABELS, _APP_TABS))[label] for label in (
     "💓 Beat analysis", "🎬 Video: clip and analyze",
     "🔬 AFM output analysis", "📚 Stack & compare", "🔗 Series",
     "🤝 Force and motion", "〰 Fourier", "📈 Single force curve",
     "🔧 Create force-ε file from ibw files", "🧮 Fitting", "🗂 Cells",
-    "📊 Across cells", "🎥 Compression video", "📋 Database",
-    "🖼 Figure for publication")]
+    "📊 Across cells", "⚖️ Two cells", "🎥 Compression video",
+    "📋 Database", "🖼 Figure for publication")]
 FITTING_TAB_NUMBER = APP_TAB_LABELS.index("🧮 Fitting") + 1
 
 
@@ -33035,16 +33135,45 @@ def ai_send_to_fourier(tables):
     st.session_state["ft_pick"] = keys
 
 
+def ai_beats_name(name, meta, many=1):
+    """A signal's name on 💓 Beat analysis: the file it was read from,
+    without its folder or its extension, and which plot only when both
+    plots are sent (so one plot keeps the file's own name)."""
+    file = str((meta or {}).get("file") or "").strip()
+    base = os.path.splitext(os.path.basename(file))[0].strip()
+    if not base:
+        return str(name)
+    plot = str(name).rsplit("·", 1)[-1].strip() if "·" in str(name) else ""
+    return f"{base} · {plot}" if plot and many > 1 else base
+
+
 def ai_send_to_analysis(tables):
-    """Each plot as its own signal on the Beat analysis tab, with its
-    file's own cantilever."""
+    """Each plot as its own signal on 💓 Beat analysis, named after the
+    file it was read from, with that file's own cantilever — and the tab
+    opened on it at once, ready to be saved into the cell being worked
+    on."""
+    s = st.session_state
+    sent = []
     for name, frame, _stats, meta in tables:
-        send_to_analysis(name, frame, source="AFM output analysis",
+        title = ai_beats_name(name, meta, len(tables))
+        send_to_analysis(title, frame, source="AFM output analysis",
                          meta=meta)
-    if tables:
-        st.session_state["_ai_sent_note"] = (
-            f"Sent {len(tables)} plot{'s' if len(tables) != 1 else ''} to "
-            "Beat analysis. Open that tab to see them.")
+        sent.append(title)
+    if not sent:
+        return
+    told = " and ".join(f"“{t}”" for t in sent)
+    cell = str(s.get("db_cell") or "")
+    if APP_TABS_TRACKED:
+        # the tab comes up on it, so the note would only be read later,
+        # on a tab that has moved on: the toast says it instead
+        s.pop("_ai_sent_note", None)
+        s["_app_toast"] = (f"💓 {told} in Beat analysis"
+                           + (f", saving into {cell}" if cell else ""))
+    else:
+        s["_ai_sent_note"] = (f"Sent to 💓 Beat analysis as {told}."
+                              + (f" It saves into {cell}." if cell else "")
+                              + " Open that tab to see it.")
+    app_open_tab("💓 Beat analysis")
 
 
 def ai_send_to_stack(tables, series=False):
@@ -39415,6 +39544,7 @@ def bt_results(sid, got):
                    "beat.")
     app_fragment(bt_rhythm_box)(sid, got)
     bt_integration(sid, got)
+    app_fragment(bt_one_beat_box)(sid, got)
     st.markdown("#### 💓 Each beat")  # (📋 Results above)
     # blank where a beat has no such peak (the CSV keeps them empty too);
     # untick Keep to remove a beat's peaks
@@ -40379,18 +40509,23 @@ def xc_test(points, column, unit="cells"):
                 mw = np.nan
             welch = stats.ttest_ind(a, b, equal_var=False).pvalue
             g = xc_hedges(a, b)
+            # "n = 40, 7 cells", or "n = 9 beats" when one value each
+            how_a = (f"n = {a.size}, {a_cells} {unit}"
+                     if a_cells != a.size else f"n = {a.size} {unit}")
+            how_b = (f"n = {b.size}, {b_cells} {unit}"
+                     if b_cells != b.size else f"n = {b.size} {unit}")
             words = (
-                f"**{cells_md(a_name)}** (n = {a.size}, {a_cells} {unit}) "
-                f"against **{cells_md(b_name)}** (n = {b.size}, {b_cells} "
-                f"{unit}): Mann–Whitney U {xc_p(mw)} · Welch's t-test "
+                f"**{cells_md(a_name)}** ({how_a}) "
+                f"against **{cells_md(b_name)}** ({how_b}"
+                f"): Mann–Whitney U {xc_p(mw)} · Welch's t-test "
                 f"{xc_p(welch)} · {xc_difference(a, b)}"
                 + (f" · Hedges' g = {g:.2f}" if np.isfinite(g) else ""))
             line = (f"{a_name} {bta.pretty(float(np.mean(a)), 3)} ± "
-                    f"{bta.pretty(float(np.std(a, ddof=1)), 2)} (n = {a.size}"
-                    f", {a_cells} {unit}) against {b_name} "
+                    f"{bta.pretty(float(np.std(a, ddof=1)), 2)} ({how_a}"
+                    f") against {b_name} "
                     f"{bta.pretty(float(np.mean(b)), 3)} ± "
-                    f"{bta.pretty(float(np.std(b, ddof=1)), 2)} (n = {b.size}"
-                    f", {b_cells} {unit}), mean ± SD, Mann–Whitney U test, "
+                    f"{bta.pretty(float(np.std(b, ddof=1)), 2)} ({how_b}"
+                    f"), mean ± SD, Mann–Whitney U test, "
                     f"{xc_p(mw)}")
             return words, line
         try:
@@ -40438,6 +40573,8 @@ BT_PEAK_MEASURES = (
     ("Half-turn symmetry", "Half-turn symmetry", False),
     ("Mirror symmetry (positive peak)", "Positive peak mirror symmetry",
      False),
+    ("Mirror symmetry (negative peak)", "Negative peak mirror symmetry",
+     False),
     ("Beat duration", "Duration,", False),
     ("Since the previous beat", "Since previous beat", False),
     ("When it happened", "Positive peak at", False),
@@ -40457,6 +40594,7 @@ BT_PEAK_SAY = {
                           "than chance.",
     "Mirror symmetry (positive peak)": "how far the peak's second half "
                                        "mirrors its first.",
+    "Mirror symmetry (negative peak)": "the same for the trough.",
     "Beat duration": "by the rule under 💓 Beats.",
     "Since the previous beat": "from this peak to the one before it.",
     "When it happened": "the time of the peak in the recording, zero as "
@@ -40502,6 +40640,369 @@ def bt_peak_frame(got, plot):
         if unit:
             units[label] = unit.group(1)
     return out, units
+
+
+# 🪞 Symmetry: the three shares a beat can have (bta.add_symmetry), and
+# what a number means in words. 1 exactly symmetric, 0.5 no more than
+# chance.
+BT_SYMMETRIES = ("Half-turn symmetry", "Mirror symmetry (positive peak)",
+                 "Mirror symmetry (negative peak)")
+BT_SYM_WORDS = ((0.95, "almost exactly symmetric"),
+                (0.85, "clearly symmetric"),
+                (0.70, "fairly symmetric"),
+                (0.57, "barely symmetric"),
+                (0.00, "no more symmetric than chance"))
+
+
+def bt_sym_word(value):
+    """A symmetry share in words, so a number need not be read against
+    the scale every time."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not np.isfinite(value):
+        return ""
+    for edge, word in BT_SYM_WORDS:
+        if value >= edge:
+            return word
+    return ""
+
+
+def bt_sym_lines(figure, row=None, col=None, label=True):
+    """The two marks every symmetry chart is read against: 1 exactly
+    symmetric, 0.5 no more than chance. Named on the first panel only,
+    so the words are not written twice."""
+    where = {} if row is None else {"row": row, "col": col}
+    for level, word, dash in ((1.0, "exactly symmetric", "dot"),
+                              (0.5, "chance", "dash")):
+        said = ({"annotation_text": word, "annotation_position": "top left",
+                 "annotation_font": dict(size=10, color="#888888")}
+                if label else {})
+        figure.add_hline(y=level, line_width=1, line_dash=dash,
+                         line_color="#888888", **said, **where)
+
+
+def bt_symmetry_pair(every, groups, units, where):
+    """
+    🪞 Symmetry compared two ways at once, in one figure: beat by beat
+    (every beat's own share, the groups side by side) and over the
+    recording (each beat where it happened, with the run of them as a
+    rolling mean). Both are drawn between 0.5 (chance) and 1 (exact), so
+    a glance says how symmetric the beats are and whether that holds
+    through the recording. -> (the figure, which symmetry), or None.
+    """
+    s = st.session_state
+    have = [m for m in BT_SYMMETRIES if m in every.columns
+            and pd.to_numeric(every[m], errors="coerce").notna().any()]
+    if not have or not groups:
+        return None
+    from plotly.subplots import make_subplots
+    key = f"{where}_sym"
+    if s.get(key) not in have:
+        s[key] = have[0]
+    with st.container(border=True):
+        st.markdown("#### 🪞 Symmetry, beat by beat and over the recording")
+        c1, c2 = st.columns([2, 1.3], vertical_alignment="bottom")
+        c1.selectbox("Which symmetry", have, key=key,
+                     help="Half-turn: how far the trough is the peak "
+                          "turned half around. Mirror: how far a peak's "
+                          "second half mirrors its first.")
+        s.setdefault(f"{key}_mean", True)
+        c2.toggle("The run of it (rolling mean)", key=f"{key}_mean",
+                  help="A line through each group's beats, three at a "
+                       "time, to see a drift through the recording.")
+        what = str(s[key])
+        xu = units.get("When it happened", "")
+        figure = make_subplots(
+            rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.06,
+            subplot_titles=("Beat by beat", "Over the recording"))
+        for n, group in enumerate(groups):
+            part = every[every["Group"] == group]
+            values = pd.to_numeric(part[what], errors="coerce")
+            colour = CELL_COLORS[n % len(CELL_COLORS)]
+            figure.add_trace(go.Scatter(
+                x=part["Beat"], y=values, mode="lines+markers", name=group,
+                legendgroup=group,
+                marker=dict(size=9, line=dict(width=1, color="white"),
+                            color=colour),
+                line=dict(width=2, color=colour),
+                hovertemplate=(f"{group}<br>beat %{{x}}<br>{what}: "
+                               "%{y:.3f}<extra></extra>")),
+                row=1, col=1)
+            when = pd.to_numeric(part["When it happened"], errors="coerce")
+            figure.add_trace(go.Scatter(
+                x=when, y=values, mode="markers", name=group,
+                legendgroup=group, showlegend=False,
+                marker=dict(size=8, color=colour, opacity=0.65,
+                            line=dict(width=1, color="white")),
+                hovertemplate=(f"{group}<br>%{{x:.4g}} {xu}<br>{what}: "
+                               "%{y:.3f}<extra></extra>")),
+                row=1, col=2)
+            if s.get(f"{key}_mean") and values.notna().sum() >= 3:
+                order = np.argsort(when.to_numpy(float))
+                run = (values.iloc[order].rolling(3, min_periods=2,
+                                                  center=True).mean())
+                figure.add_trace(go.Scatter(
+                    x=when.iloc[order], y=run, mode="lines",
+                    name=f"{group}, the run of it", legendgroup=group,
+                    showlegend=False,
+                    line=dict(width=3, color=colour, dash="dot"),
+                    hoverinfo="skip"), row=1, col=2)
+        bt_sym_lines(figure, row=1, col=1)
+        bt_sym_lines(figure, row=1, col=2, label=False)
+        low = pd.to_numeric(every[what], errors="coerce").min()
+        figure.update_yaxes(
+            title_text=what, row=1, col=1,
+            range=[min(0.45, float(low) - 0.05) if np.isfinite(low)
+                   else 0.45, 1.03])
+        figure.update_xaxes(title_text="Beat", row=1, col=1)
+        figure.update_xaxes(title_text=f"Time ({xu})" if xu else "Time",
+                            row=1, col=2)
+        figure.update_layout(
+            template="plotly_white", height=int(s.get("tc_height", 420)),
+            margin=dict(l=10, r=16, t=72, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.14))
+        bt_bold_axes(figure)
+        st.plotly_chart(figure, **STRETCH, key=f"{where}f_sym_{what}",
+                        config={"displaylogo": False})
+        said = []
+        for group in groups:
+            values = pd.to_numeric(every[every["Group"] == group][what],
+                                   errors="coerce").dropna()
+            if values.empty:
+                continue
+            said.append(f"**{cells_md(group)}**: {values.mean():.3f} ± "
+                        f"{values.std(ddof=1):.3f} — "
+                        f"{bt_sym_word(values.mean())} "
+                        f"({len(values)} beats)")
+        if said:
+            st.markdown(" · ".join(said))
+        st.caption("1 is exactly symmetric, 0.5 no more than chance "
+                   "(Klein four-group shares: see the report). Left: each "
+                   "beat on its own. Right: the same beats where they "
+                   "happened, so a drift through the recording shows.")
+    return figure, what
+
+
+BT_ONE_MIRRORS = ("Nothing", "🪞 Mirror (T)", "↻ Half-turn (TS)")
+
+
+def bt_one_beat_box(sid, got):
+    """
+    🫀 One beat at a time, simply: the beat picked with ◀ ▶, drawn on its
+    own with its peak, its trough and the baseline, the few numbers that
+    matter, and what they say in words. 🪞 lays the beat's mirror (or its
+    half-turn) over it, so its symmetry is seen and not only read. Every
+    column of every beat stays in the table below.
+    """
+    s = st.session_state
+    beats, table = got.get("beats") or [], got.get("table")
+    if not beats or table is None or getattr(table, "empty", True):
+        return
+    rows, units = bt_peak_frame(got, "one")
+    numbers = [int(b["n"]) for b in beats]
+    key = f"bt_one_{sid}"
+    if int(s.get(key) or 0) not in numbers:
+        s[key] = numbers[0]
+    with st.container(border=True):
+        st.markdown("#### 🫀 One beat")
+        p1, p2, p3, p4 = st.columns([0.8, 2.2, 0.8, 3],
+                                    vertical_alignment="bottom")
+        p1.button("◀", key=f"btb_one_prev_{sid}", **STRETCH,
+                  on_click=bt_one_beat_step, args=(sid, numbers, -1),
+                  disabled=s[key] == numbers[0], help="The beat before.")
+        p2.selectbox("Which beat", numbers, key=key,
+                     format_func=lambda n: f"Beat {n}",
+                     label_visibility="collapsed")
+        p3.button("▶", key=f"btb_one_next_{sid}", **STRETCH,
+                  on_click=bt_one_beat_step, args=(sid, numbers, 1),
+                  disabled=s[key] == numbers[-1], help="The next beat.")
+        s.setdefault(f"bt_onemir_{sid}", BT_ONE_MIRRORS[0])
+        p4.segmented_control("🪞", BT_ONE_MIRRORS, key=f"bt_onemir_{sid}",
+                             label_visibility="collapsed",
+                             help="🪞 Mirror lays the peak back to front "
+                                  "over itself (T); ↻ Half-turn lays the "
+                                  "beat turned half around over itself "
+                                  "(TS). Where the two lines sit on each "
+                                  "other, the beat is symmetric.")
+        n = int(s[key])
+        beat = next((b for b in beats if int(b["n"]) == n), beats[0])
+        st.plotly_chart(bt_one_beat_figure(got, beat,
+                                           str(s[f"bt_onemir_{sid}"])),
+                        **STRETCH, key=f"btf_one_{sid}_{n}",
+                        config={"displaylogo": False})
+        mine = rows[pd.to_numeric(rows["Beat"], errors="coerce") == n]
+        row = mine.iloc[0].to_dict() if not mine.empty else {}
+        shown = ("Height (positive peak)", "Depth (negative peak)",
+                 "Beat duration", "Half-turn symmetry",
+                 "Mirror symmetry (positive peak)")
+        cols = st.columns(len(shown))
+        for col, name in zip(cols, shown):
+            value = row.get(name)
+            unit = units.get(name, "")
+            col.metric(name.replace(" (positive peak)", " ↑")
+                       .replace(" (negative peak)", " ↓")
+                       .replace("Beat duration", "Duration"),
+                       "–" if value is None or not np.isfinite(
+                           float(value or np.nan))
+                       else f"{bt_neat(float(value))}{' ' + unit if unit else ''}")
+        st.markdown(bt_one_beat_words(beat, row, units))
+        st.caption("Every measure of every beat, with its units, is in "
+                   "💓 Each beat below; this is one beat at a time.")
+        z1, z2 = st.columns(2)
+        z1.button("🔎 Show only this beat on the plot above",
+                  key=f"btb_one_zoom_{sid}", **STRETCH,
+                  on_click=bt_one_beat_zoom, args=(got, beat),
+                  help="The window set round this beat, so it can be sent "
+                       "to a cell as a figure (📌 above, tagged 🫀 One "
+                       "beat).")
+        z2.button("↔ The whole recording again", key=f"btb_one_all_{sid}",
+                  **STRETCH, on_click=bt_one_beat_zoom, args=(got, None),
+                  help="The window taken off.")
+
+
+def bt_one_beat_step(sid, numbers, step):
+    """◀ ▶ The beat before or the next one."""
+    s = st.session_state
+    try:
+        at = numbers.index(int(s.get(f"bt_one_{sid}")))
+    except (ValueError, TypeError):
+        at = 0
+    s[f"bt_one_{sid}"] = numbers[min(max(at + step, 0), len(numbers) - 1)]
+
+
+def bt_one_beat_zoom(got, beat):
+    """🔎 The plot's window set round one beat (or taken off), so what is
+    sent to a cell is that beat alone."""
+    s = st.session_state
+    if beat is None:
+        s["bt_xmin"] = s["bt_xmax"] = None
+        return
+    pad = 0.25 * max(float(beat["end"]) - float(beat["start"]), 1e-9)
+    x = np.asarray(got["x"], float)
+    x = x[np.isfinite(x)]
+    if not x.size:
+        return
+    s["bt_xmin"] = max(float(beat["start"]) - pad, float(x.min()))
+    s["bt_xmax"] = min(float(beat["end"]) + pad, float(x.max()))
+
+
+def bt_one_beat_figure(got, beat, mirror):
+    """One beat drawn on its own: the signal through it, the baseline, its
+    peak and its trough marked, and — asked for — the beat mirrored about
+    its peak (T) or turned half around about where it crosses the
+    baseline (TS) over it."""
+    x = np.asarray(got["x"], float)
+    y = np.asarray(got["y"], float)
+    # a flat baseline is one number, a fitted one a line of them
+    base = np.broadcast_to(np.asarray(got["base"], float), x.shape)
+    pad = 0.3 * max(float(beat["end"]) - float(beat["start"]), 1e-9)
+    inside = (x >= float(beat["start"]) - pad) & (x <= float(beat["end"])
+                                                  + pad)
+    figure = go.Figure()
+    figure.add_trace(go.Scatter(
+        x=x[inside], y=base[inside], mode="lines", name="baseline",
+        line=dict(width=1.5, color="#888888", dash="dash"),
+        hoverinfo="skip"))
+    figure.add_trace(go.Scatter(
+        x=x[inside], y=y[inside], mode="lines", name=f"beat {beat['n']}",
+        line=dict(width=2.4, color=st.session_state.get("bt_col")
+                  or CELL_COLORS[0]),
+        hovertemplate="%{x:.4g}<br>%{y:.4g}<extra></extra>"))
+    r = y - base
+    centre, flip, said, span = None, 1.0, "", None
+    event = beat.get("pos") or beat.get("neg")
+    if mirror == BT_ONE_MIRRORS[1] and event:
+        centre, said = float(event["peak_x"]), "mirrored (T)"
+        span = (float(event["start"]), float(event["end"]))
+    elif mirror == BT_ONE_MIRRORS[2] and beat.get("pos") and beat.get("neg"):
+        parts = sorted((beat["pos"], beat["neg"]),
+                       key=lambda e: float(e["start"]))
+        centre = (float(parts[0]["end"]) + float(parts[1]["start"])) / 2.0
+        flip, said = -1.0, "turned half around (TS)"
+        span = (float(beat["start"]), float(beat["end"]))
+    if centre is not None:
+        # only over what is being laid back on itself, and its
+        # reflection: the copy is as long as the peak, not as the window
+        low = min(span[0], 2.0 * centre - span[1])
+        high = max(span[1], 2.0 * centre - span[0])
+        over = inside & (x >= low) & (x <= high)
+        back = np.interp(2.0 * centre - x[over], x, r,
+                         left=np.nan, right=np.nan)
+        figure.add_trace(go.Scatter(
+            x=x[over], y=base[over] + flip * back, mode="lines",
+            name=said, line=dict(width=2.4, color="#d62728", dash="dot"),
+            hoverinfo="skip"))
+        figure.add_vline(x=centre, line_width=1, line_dash="dot",
+                         line_color="#d62728")
+    for event, name, colour in ((beat.get("pos"), "peak", "#2ca02c"),
+                                (beat.get("neg"), "trough", "#9467bd")):
+        if not event:
+            continue
+        at = float(event["peak_x"])
+        figure.add_trace(go.Scatter(
+            x=[at], y=[float(np.interp(at, x, y))], mode="markers",
+            name=name, marker=dict(size=13, color=colour, symbol="diamond",
+                                   line=dict(width=1.5, color="white")),
+            hovertemplate=f"{name} %{{x:.4g}}<br>%{{y:.4g}}<extra></extra>"))
+    figure.update_layout(
+        template="plotly_white", height=300,
+        margin=dict(l=10, r=10, t=10, b=10),
+        xaxis_title=got.get("xcol") or "Time", yaxis_title=bt_y_title(got),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02))
+    bt_bold_axes(figure)
+    return figure
+
+
+def bt_one_beat_words(beat, row, units):
+    """One beat in a sentence: what it is, how far it rises and falls, how
+    long it lasts and how symmetric it is."""
+    def say(name, digits=3):
+        value = row.get(name)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return ""
+        if not np.isfinite(value):
+            return ""
+        unit = units.get(name, "")
+        return f"{bta.pretty(value, digits)}{' ' + unit if unit else ''}"
+
+    kind = str(beat.get("kind") or "beat").lower()
+    parts = [f"**Beat {beat['n']}**, {kind}"]
+    rise, fall = say("Height (positive peak)"), say("Depth (negative peak)")
+    if rise and fall:
+        parts.append(f"rises {rise} above the baseline and falls {fall} "
+                     "below it")
+    elif rise:
+        parts.append(f"rises {rise} above the baseline")
+    elif fall:
+        parts.append(f"falls {fall} below the baseline")
+    ratio = row.get("Positive ÷ negative peak")
+    try:
+        ratio = float(ratio)
+    except (TypeError, ValueError):
+        ratio = np.nan
+    if np.isfinite(ratio) and ratio > 0:
+        parts.append(f"{bta.pretty(ratio, 3)}× as far up as down")
+    lasts = say("Beat duration")
+    if lasts:
+        parts.append(f"lasts {lasts}")
+    since = say("Since the previous beat")
+    if since:
+        parts.append(f"{since} after the beat before")
+    for name, how in (("Half-turn symmetry", "half-turn symmetric"),
+                      ("Mirror symmetry (positive peak)",
+                       "mirror symmetric about its peak")):
+        value = row.get(name)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value):
+            parts.append(f"{value:.2f} {how} ({bt_sym_word(value)})")
+    return ", ".join(parts) + "."
 
 
 def bt_peaks_across(ids):
@@ -40622,6 +41123,9 @@ def bt_peaks_across(ids):
             every.to_csv(index=False).encode("utf-8"), mime="text/csv",
             file_name="peaks_every_measure.csv", key="btb_pk_all",
             **STRETCH)
+    sym = every.rename(columns={"Plot": "Group"})
+    sym["Signal"] = sym["Group"]
+    bt_symmetry_pair(sym, [sets[k]["name"] for k in which], units, "bt")
     bt_peaks_to_cell(figure, what, which, wide, every, words, line, said)
 
 
@@ -43926,8 +44430,15 @@ def cells_figures(store, cell, rows):
                 except Exception as exc:
                     kept[item] = str(exc)
             with col.container(border=True):
-                st.markdown(f"**{cells_md(row.get('name'))}**")
                 figure = kept[item]
+                drawn = None if isinstance(figure, str) else bool(
+                    str(getattr(getattr(figure.layout, "title", None),
+                                "text", "") or "").strip())
+                t1, t2 = st.columns([5, 1], vertical_alignment="center")
+                t1.markdown(f"**{cells_md(row.get('name'))}**")
+                with t2:
+                    cells_rename_box(cell, "figure", item, row, "fig",
+                                     drawn=drawn)
                 if isinstance(figure, str):
                     st.caption(f"Could not read it: {figure[:120]}")
                 else:
@@ -44267,7 +44778,8 @@ def cells_items_panel(cell, rows, title, key, empty):
         return
     for n, row in enumerate(rows[:30]):
         kind = str(row.get("kind"))
-        i1, i2, i3 = st.columns([4, 1, 1], vertical_alignment="center")
+        i1, i2, i3, i4 = st.columns([4, 1, 1, 1],
+                                    vertical_alignment="center")
         when = str(row.get("saved_at") or "")[:16].replace("T", " ")
         i1.markdown(f"{CELL_KIND_ICONS.get(kind, '•')} **{cells_md(row.get('name'))}**  \n"
                     f"<span style='font-size:0.8rem;opacity:0.7'>"
@@ -44277,7 +44789,9 @@ def cells_items_panel(cell, rows, title, key, empty):
                   args=(cell, kind, str(row.get("item_id"))),
                   help=f"Open it on {CELL_KINDS.get(kind, kind)}, with its "
                        "data and every setting.")
-        i3.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
+        with i3:
+            cells_rename_box(cell, kind, str(row.get("item_id")), row, key)
+        i4.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
                   args=(cell, {"type": "item", "kind": kind,
                                "item_id": str(row.get("item_id")),
                                "label": str(row.get("name"))}),
@@ -45357,6 +45871,505 @@ def xc_tab():
 with tab_across:
     section("Across cells: the whole database compared")
     app_fragment(xc_tab, key="xc_tab")()
+
+
+# ============================================== ⚖️ Two cells ==
+#
+# Two beat analyses, each read out of the database, side by side: one cell
+# against another (or the same cell before and after). Nothing is opened
+# on 💓 Beat analysis again — analyse a recording, save it in its cell, and
+# fill the two sides here. Every measure of every peak comes from the
+# beats.csv each save holds, so the comparison is the saved numbers, not a
+# picture of them. Keys tc_* (what is chosen) and tcb_* (buttons).
+
+TC_CHARTS = ("Peak by peak", "Every peak as a dot", "Mean ± SD")
+TC_DASHES = ("solid", "dash", "dot", "dashdot")
+
+
+def tc_cell_label(cell):
+    """A cell in a list: its ID and, when it has one, its own name."""
+    name = str(db_card(cell).get("name") or "").strip()
+    return f"{cell} — {name}" if name else str(cell)
+
+
+def tc_saved(kind="beats"):
+    """{cell: [its saved analyses of that tab, newest first]}."""
+    frame = db_items()
+    if frame is None or getattr(frame, "empty", True) \
+            or "kind" not in frame.columns:
+        return {}
+    out = {}
+    for _, row in frame[frame["kind"].astype(str) == kind].iterrows():
+        out.setdefault(str(row.get("cell")), []).append(
+            (str(row.get("item_id")), str(row.get("name") or ""),
+             str(row.get("saved_at") or "")[:16].replace("T", " ")))
+    return out
+
+
+def tc_read(cell, item, label):
+    """
+    The beats tables one saved 💓 Beat analysis holds, read from OneDrive
+    once: one, or one for each signal when several were saved together.
+    -> [(its name, the table)], or the error in words.
+    """
+    s = st.session_state
+    kept = s.setdefault("_tc_read", {})
+    key = (str(cell), str(item))
+    if key in kept:
+        return kept[key]
+    store = cell_store()
+    try:
+        files = [f for f in cells_item_files(store, cell, "beats", item)
+                 if str(f).endswith("beats.csv")] or ["beats.csv"]
+        out = []
+        for path in sorted(files):
+            table = pd.read_csv(io.BytesIO(cells_item_file(
+                store, cell, "beats", item, path)))
+            inside = str(path).rsplit("/", 1)[0] if "/" in str(path) else ""
+            out.append((f"{label} · {inside}" if inside else label, table))
+        kept[key] = out
+    except Exception as exc:
+        kept[key] = f"{exc}"
+    return kept[key]
+
+
+def tc_side(which, saved, cells, labels):
+    """One side of the comparison: which cell, then which of its saved
+    beat analyses (the newest by itself; more than one pools their
+    peaks). -> (the cell, [(item_id, its name)])."""
+    s = st.session_state
+    ckey, ikey = f"tc_cell_{which}", f"tc_items_{which}"
+    if str(s.get(ckey) or "") not in cells:
+        s[ckey] = cells[min(which, len(cells) - 1)]
+    st.selectbox(f"{'AB'[which]} · which cell", cells, key=ckey,
+                 format_func=lambda c: labels.get(c, str(c)),
+                 help="Only the cells that hold a saved beat analysis are "
+                      "listed. The same cell on both sides compares it "
+                      "before and after.")
+    cell = str(s[ckey])
+    rows = saved.get(cell) or []
+    names = {item: f"{name} · {when}" for item, name, when in rows}
+    ids = [item for item, _, _ in rows]
+    if not ids:
+        st.caption("Nothing saved from 💓 Beat analysis in this cell yet.")
+        return cell, []
+    picked = [k for k in (s.get(ikey) or []) if k in ids]
+    s[ikey] = picked or ids[:1]
+    st.multiselect("Its beat analyses", ids, key=ikey,
+                   format_func=lambda k: names.get(k, k),
+                   help="The newest by itself. Several of them are pooled, "
+                        "as one group on this side.")
+    return cell, [(k, str(names.get(k, k)).rsplit(" · ", 1)[0])
+                  for k in s[ikey] if k in ids]
+
+
+def tc_frames(cell, picked, label):
+    """Every peak of one side, each saved analysis a frame of its own
+    (the measures under the names used here, whatever the units).
+    -> ([(name, rows)], {measure: unit}, [what could not be read])."""
+    frames, units, failed = [], {}, []
+    for item, name in picked:
+        got = tc_read(cell, item, name)
+        if isinstance(got, str):
+            failed.append(f"{name}: {got[:90]}")
+            continue
+        for signal, table in got:
+            rows, found = bt_peak_frame({"table": table}, signal)
+            if rows.empty:
+                continue
+            rows["Group"] = label
+            rows["Signal"] = signal
+            frames.append((signal, rows))
+            units.update({m: u for m, u in found.items() if m not in units})
+    return frames, units, failed
+
+
+def tc_pair(every, groups, label):
+    """The same beat in both sides, for a paired test (the same cell
+    before and after). -> (before, after) or (None, None)."""
+    try:
+        wide = every.pivot_table(index="Beat", columns="Group",
+                                 values=label, aggfunc="mean")
+    except Exception:
+        return None, None
+    if not set(groups) <= set(wide.columns):
+        return None, None
+    both = wide[list(groups)].dropna()
+    if len(both) < 3:
+        return None, None
+    return (both[groups[0]].to_numpy(float),
+            both[groups[1]].to_numpy(float))
+
+
+def tc_p(every, groups, label, paired):
+    """p for one measure: Wilcoxon signed-rank where the beats pair up,
+    else Mann–Whitney U; nan when there is too little to test."""
+    import warnings
+
+    from scipy import stats
+    a = pd.to_numeric(every[every["Group"] == groups[0]][label],
+                      errors="coerce").dropna().to_numpy(float)
+    b = pd.to_numeric(every[every["Group"] == groups[1]][label],
+                      errors="coerce").dropna().to_numpy(float)
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore")
+        if paired:
+            pa, pb = tc_pair(every, groups, label)
+            if pa is None:
+                return np.nan
+            try:
+                return float(stats.wilcoxon(pa, pb).pvalue)
+            except ValueError:
+                return np.nan
+        if a.size < 2 or b.size < 2:
+            return np.nan
+        try:
+            return float(stats.mannwhitneyu(
+                a, b, alternative="two-sided").pvalue)
+        except ValueError:
+            return np.nan
+
+
+def tc_wide(every, groups, what):
+    """One line per beat: a column for each side, then how they differ."""
+    wide = every.pivot_table(index="Beat", columns="Group", values=what,
+                             aggfunc="mean")
+    wide = wide[[g for g in groups if g in wide.columns]]
+    if len(wide.columns) == 2:
+        wide["Difference"] = wide[groups[1]] - wide[groups[0]]
+        with np.errstate(all="ignore"):
+            wide["Ratio"] = wide[groups[1]] / wide[groups[0]]
+    return wide
+
+
+def tc_points(every, groups, what, paired):
+    """The two sides as xc_test takes them: paired by beat number when
+    the same cell is on both sides (before and after), else each peak
+    standing for itself, since beats of two cells pair with nothing."""
+    return pd.DataFrame({
+        "_group": every["Group"],
+        "cell": every["Beat"] if paired else (
+            every["Signal"].astype(str) + " · "
+            + every["Beat"].astype(str)),
+        what: every[what]})
+
+
+def tc_measures(every, groups, units, paired):
+    """Every measure, one row each: both sides' mean ± SD, how many peaks,
+    the difference and p — the table a paper reports."""
+    rows = []
+    for label, _, _ in BT_PEAK_MEASURES:
+        if label not in every.columns:
+            continue
+        got = {}
+        for group in groups:
+            values = pd.to_numeric(
+                every[every["Group"] == group][label],
+                errors="coerce").dropna()
+            got[group] = values
+        if all(v.empty for v in got.values()):
+            continue
+        row = {"Measure": label, "Unit": units.get(label, "")}
+        for group in groups:
+            values = got[group]
+            row[f"{group} mean"] = (float(values.mean()) if len(values)
+                                    else np.nan)
+            row[f"{group} SD"] = (float(values.std(ddof=1))
+                                  if len(values) > 1 else np.nan)
+            row[f"{group} peaks"] = int(len(values))
+        with np.errstate(all="ignore"):
+            row["Difference"] = row[f"{groups[1]} mean"] - \
+                row[f"{groups[0]} mean"]
+            row["Ratio"] = (row[f"{groups[1]} mean"]
+                            / row[f"{groups[0]} mean"])
+        row["p"] = tc_p(every, groups, label, paired)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def tc_figure(sides, groups, every, what, unit, units, how, across):
+    """The comparison drawn: peak by peak along the recording, every peak
+    as a dot, or the two means with their SD."""
+    s = st.session_state
+    figure = go.Figure()
+    if how == "Peak by peak":
+        for which, (_, frames) in enumerate(sides):
+            for n, (name, rows) in enumerate(frames):
+                x = (rows["Beat"] if across == "Beat number" else
+                     pd.to_numeric(rows["When it happened"],
+                                   errors="coerce"))
+                figure.add_trace(go.Scatter(
+                    x=x, y=pd.to_numeric(rows[what], errors="coerce"),
+                    mode="lines+markers",
+                    name=name if len(frames) > 1 else groups[which],
+                    legendgroup=groups[which],
+                    marker=dict(size=9, line=dict(width=1, color="white")),
+                    line=dict(width=2, color=CELL_COLORS[which],
+                              dash=TC_DASHES[n % len(TC_DASHES)]),
+                    hovertemplate=(f"{name}<br>beat %{{x}}<br>{what}: "
+                                   f"%{{y:.4g}} {unit}<extra></extra>")))
+        figure.update_layout(
+            xaxis_title="Beat" if across == "Beat number"
+            else f"Time ({units.get('When it happened', 'x')})")
+    elif how == "Every peak as a dot":
+        for which, group in enumerate(groups):
+            values = pd.to_numeric(every[every["Group"] == group][what],
+                                   errors="coerce").dropna()
+            figure.add_trace(go.Box(
+                y=values, name=group, boxpoints="all", jitter=0.45,
+                pointpos=0, marker=dict(size=7, color=CELL_COLORS[which],
+                                        opacity=0.75),
+                line=dict(width=2, color=CELL_COLORS[which]),
+                fillcolor="rgba(0,0,0,0)", boxmean="sd",
+                hovertemplate=(f"{group}<br>{what}: %{{y:.4g}} {unit}"
+                               "<extra></extra>")))
+        figure.update_layout(showlegend=False)
+    else:
+        means, errors, shown = [], [], []
+        for group in groups:
+            values = pd.to_numeric(every[every["Group"] == group][what],
+                                   errors="coerce").dropna()
+            means.append(float(values.mean()) if len(values) else np.nan)
+            errors.append(float(values.std(ddof=1)) if len(values) > 1
+                          else 0.0)
+            shown.append(f"{group} (n = {len(values)})")
+        figure.add_trace(go.Bar(
+            x=shown, y=means,
+            error_y=dict(type="data", array=errors, thickness=2, width=8),
+            marker=dict(color=[CELL_COLORS[0], CELL_COLORS[1]],
+                        line=dict(width=1, color="#333333")),
+            hovertemplate=f"%{{x}}<br>{what}: %{{y:.4g}} {unit}"
+                          "<extra></extra>"))
+        figure.update_layout(showlegend=False, bargap=0.55)
+    figure.update_layout(
+        template="plotly_white", height=int(s.get("tc_height", 420)),
+        margin=dict(l=10, r=10, t=10, b=10),
+        yaxis_title=f"{what}" + (f" ({unit})" if unit else ""),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02))
+    bt_bold_axes(figure)
+    return figure
+
+
+def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
+                words, line, where="main"):
+    """📌 The comparison of the two cells into a cell: the picture and all
+    the numbers behind it, ready as a panel in 🖼 Figure for
+    publication."""
+    s = st.session_state
+    holds = [c for c in dict.fromkeys(list(cells)
+                                      + [str(s.get("db_cell") or "")]) if c]
+    if not holds:
+        return
+    into = f"tc_into_{where}"
+    if str(s.get(into) or "") not in holds:
+        s[into] = holds[0]
+    with st.popover("📌 Save this comparison", **STRETCH):
+        st.markdown("**📌 This comparison, into a cell**")
+        st.caption("The picture, every measure of both sides as a table, "
+                   "every peak of each, and the test in words: all in one, "
+                   "on the cell's page.")
+        st.selectbox("Into which cell", holds, key=into,
+                     format_func=lambda c: labels.get(c, str(c)))
+        st.text_input("Name", key=f"tc_name_{where}",
+                      placeholder=f"{groups[0]} against {groups[1]}, {what}")
+        st.text_input("Note", key=f"tc_note_{where}",
+                      placeholder="what it shows…")
+        cell = str(s[into])
+        if st.button(f"📌 Save it in {cell}", key=f"tcb_save_{where}",
+                     type="primary", **STRETCH):
+            title = (str(s.get(f"tc_name_{where}") or "").strip()
+                     or f"{groups[0]} against {groups[1]}, {what}")
+            text = "\n".join(
+                [f"{what}: {groups[0]} against {groups[1]}", "",
+                 re.sub(r"\*\*", "", words or ""), "", line or ""])
+            results = {}
+            for group in groups:
+                values = pd.to_numeric(
+                    every[every["Group"] == group][what],
+                    errors="coerce").dropna()
+                if not values.empty:
+                    results[f"{what} — {group}, mean"] = float(values.mean())
+                    results[f"{what} — {group}, SD"] = (
+                        float(values.std(ddof=1)) if len(values) > 1
+                        else None)
+                    results[f"{what} — {group}, peaks"] = int(len(values))
+            try:
+                db_save_item("figure", lambda n, nt: (
+                    {"source": "⚖️ Two cells", "tag": "⚖️ Two cells",
+                     "window": "", "file": "", "what": "A comparison",
+                     "signal": " against ".join(groups), "measure": what,
+                     "plots": list(groups), "cells": list(cells),
+                     "results": results, "statistics": line or ""},
+                    {"figure.json": figure.to_json(),
+                     "plot.html": figure.to_html(include_plotlyjs="cdn"),
+                     "every_measure.csv": table.to_csv(index=False),
+                     "peak_by_peak.csv": wide.to_csv(),
+                     "every_peak.csv": every.to_csv(index=False),
+                     "comparison.txt": text}),
+                    cell, title, str(s.get(f"tc_note_{where}") or ""),
+                    str(s.get("db_analyst") or ""))
+                st.success(f"✅ “{title}” is in {cell} (🗂 Cells): the "
+                           "picture, every_measure.csv, peak_by_peak.csv "
+                           "and the test in words.")
+            except Exception as exc:
+                st.error(f"Could not save it: {exc}")
+
+
+def tc_tab():
+    """
+    ⚖️ Two cells: a beat analysis saved in one cell against one saved in
+    another (or the same cell before and after), read straight out of the
+    database. Pick the two sides, then the measure: the peaks drawn, both
+    sides' numbers, the test, and every measure as one table.
+    """
+    s = st.session_state
+    if cell_store() is None:
+        st.info("Connect OneDrive (☁️ Database, bottom right, or 🗂 Cells) "
+                "to compare two saved beat analyses.", icon="⚖️")
+        od_check_box("tc")
+        return
+    db_items()
+    note = s.pop("_tc_note", None)
+    if note:
+        (st.success if note.startswith("✅") else st.warning)(note)
+    saved = tc_saved()
+    cells = [c for c in db_cells() if c in saved]
+    cells += [c for c in saved if c not in cells]
+    if not cells:
+        st.info("Nothing to compare yet. Analyse a recording on 💓 Beat "
+                "analysis, then save it in its cell (🗄 Cell database at "
+                "the foot of that tab) — once two are saved, they are "
+                "listed here.", icon="⚖️")
+        return
+    st.caption("One beat analysis at a time: analyse it on 💓 Beat "
+               "analysis, save it in its cell, and fill the two sides "
+               "here. Nothing is opened again — the peaks come from what "
+               "was saved.")
+    labels = {c: tc_cell_label(c) for c in cells}
+    left, right = st.columns(2, gap="medium")
+    with left:
+        with st.container(border=True):
+            cell_a, pick_a = tc_side(0, saved, cells, labels)
+    with right:
+        with st.container(border=True):
+            cell_b, pick_b = tc_side(1, saved, cells, labels)
+    if not pick_a or not pick_b:
+        st.caption("Choose a saved beat analysis on each side.")
+        return
+    same = cell_a == cell_b
+    groups = []
+    for cell, picked in ((cell_a, pick_a), (cell_b, pick_b)):
+        name = str(db_card(cell).get("name") or "").strip() or str(cell)
+        groups.append(f"{name} · {picked[0][1]}" if same else name)
+    labels.setdefault(str(s.get("db_cell") or ""),
+                      tc_cell_label(str(s.get("db_cell") or "")))
+    if groups[0] == groups[1]:
+        groups = [f"{groups[0]} (A)", f"{groups[1]} (B)"]
+    if [i for i, _ in pick_a] == [i for i, _ in pick_b]:
+        st.caption("⚠️ Both sides are the same analysis: choose "
+                   "another on one of them to have something to compare.")
+    sides, units, failed = [], {}, []
+    for (cell, picked), label in zip(((cell_a, pick_a), (cell_b, pick_b)),
+                                     groups):
+        frames, found, bad = tc_frames(cell, picked, label)
+        sides.append((cell, frames))
+        units.update({m: u for m, u in found.items() if m not in units})
+        failed += bad
+    if failed:
+        st.warning("Could not read: " + "; ".join(failed))
+    if not all(frames for _, frames in sides):
+        st.caption("One of the sides holds no beats to compare.")
+        return
+    every = pd.concat([rows for _, frames in sides for _, rows in frames],
+                      ignore_index=True)
+    measures = [m for m, _, _ in BT_PEAK_MEASURES]
+    if s.get("tc_what") not in measures:
+        s["tc_what"] = measures[0]
+    w1, w2, w3 = st.columns([2, 1.5, 1.4], vertical_alignment="bottom")
+    w1.selectbox("What to compare", measures, key="tc_what")
+    s.setdefault("tc_chart", TC_CHARTS[0])
+    w2.segmented_control("How to draw it", TC_CHARTS, key="tc_chart",
+                         help="Peak by peak follows the recording; the "
+                              "dots show every peak of both sides; mean ± "
+                              "SD is the one bar each a paper prints.")
+    s.setdefault("tc_x", "Beat number")
+    w3.segmented_control("Across", ("Beat number", "Time"), key="tc_x",
+                         help="Beat number lines the peaks up one by one; "
+                              "Time puts each where it happened.")
+    what = str(s["tc_what"])
+    unit = units.get(what, "")
+    how = str(s.get("tc_chart") or TC_CHARTS[0])
+    figure = tc_figure(sides, groups, every, what, unit, units, how,
+                       str(s.get("tc_x") or "Beat number"))
+    st.plotly_chart(figure, **STRETCH, key=f"tcf_fig_{how}",
+                    config={"displaylogo": False})
+    st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
+    said = []
+    for group in groups:
+        values = pd.to_numeric(every[every["Group"] == group][what],
+                               errors="coerce").dropna()
+        if not values.empty:
+            said.append(f"**{cells_md(group)}**: {values.mean():.4g} ± "
+                        f"{values.std(ddof=1):.3g} ({len(values)} peaks)")
+    if said:
+        st.markdown(" · ".join(said) + (f" {unit}" if unit else ""))
+    paired = bool(same and tc_pair(every, groups, what)[0] is not None)
+    words, line = xc_test(tc_points(every, groups, what, paired), what,
+                          unit="beats")
+    if words:
+        st.markdown(words)
+        if line:
+            st.code(line, language=None, wrap_lines=True)
+        st.caption(
+            "The same cell on both sides, so the beats are paired beat by "
+            "beat (beat 3 against beat 3)."
+            if paired else
+            "Two cells, so the peaks are compared as two groups. Beats of "
+            "one cell are not independent of each other: this says how "
+            "far apart these two recordings are, and a claim about the "
+            "conditions needs several cells (📊 Across cells).")
+    wide = tc_wide(every, groups, what)
+    table = tc_measures(every, groups, units, paired)
+    with st.expander(f"📋 Every measure, both sides ({len(table)} of them)",
+                     expanded=True):
+        st.dataframe(table.round(6), **STRETCH, hide_index=True)
+        st.caption("p: " + ("Wilcoxon signed-rank, the beats paired"
+                            if paired else "Mann–Whitney U")
+                   + ". One measure at a time, so with many measures read "
+                     "p against the number of them (Holm) before claiming "
+                     "any one of them.")
+        d1, d2, d3 = st.columns(3)
+        d1.download_button(
+            "💾 Every measure (CSV)", table.to_csv(index=False).encode(
+                "utf-8"), file_name="two_cells_every_measure.csv",
+            mime="text/csv", key="tcb_table", **STRETCH)
+        d2.download_button(
+            "💾 This measure, peak by peak (CSV)",
+            wide.to_csv().encode("utf-8"), mime="text/csv",
+            file_name="two_cells_"
+            + re.sub(r"[^A-Za-z0-9]+", "_", what).strip("_").lower()
+            + ".csv", key="tcb_wide", **STRETCH)
+        d3.download_button(
+            "💾 Every peak of both sides (CSV)",
+            every.to_csv(index=False).encode("utf-8"), mime="text/csv",
+            file_name="two_cells_every_peak.csv", key="tcb_every",
+            **STRETCH)
+    tc_save_box(figure, what, groups, [cell_a, cell_b], labels, wide, every,
+                table, words, line)
+    # 🪞 symmetry gets its own pair of charts: beat by beat, and
+    # over the recording (the user compares symmetry both ways)
+    sym = bt_symmetry_pair(every, groups, units, "tc")
+    if sym:
+        shown, which = sym
+        tc_save_box(shown, which, groups, [cell_a, cell_b], labels,
+                    tc_wide(every, groups, which), every, table,
+                    *xc_test(tc_points(every, groups, which, paired), which,
+                             unit="beats"), where="sym")
+
+
+with tab_two:
+    section("Two cells, one saved beat analysis against another")
+    app_fragment(tc_tab, key="tc_tab")()
 
 
 
