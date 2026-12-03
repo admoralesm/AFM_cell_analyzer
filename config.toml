@@ -15,8 +15,19 @@ level = "info"
 port = 8501
 headless = true
 runOnSave = true
-maxUploadSize = 2000
+maxUploadSize = 500
+# a message the size of a figure with its data (MB)
 maxMessageSize = 200
+# nothing changes the files under the app while it runs: not watching
+# them saves the server walking them over and over
+fileWatcherType = "none"
+
+[runner]
+# Streamlit's "magic" rewrites the whole script's syntax tree on every
+# session so that a bare expression prints itself. This app always says
+# st.something, so the rewriting only costs time: seconds of it, on a
+# file this size, every time the app is opened.
+magicEnabled = false
 
 [browser]
 gatherUsageStats = false
