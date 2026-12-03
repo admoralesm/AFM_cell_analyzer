@@ -11501,6 +11501,224 @@ def od_connect(fresh=False):
     return None
 
 
+# ---------------------------------------------------------------------
+# An older onedrive_store.py, taught what this app.py needs
+#
+# The app is deployed as two files, and only app.py is certain to be the
+# latest: a copy of onedrive_store.py from an earlier version is given the
+# few abilities added since, bound to its class at run time. They are
+# written against what every version has (the Graph helpers, the folders,
+# the indexes), so nothing has to be uploaded for a cell's own name,
+# merging two cells, tagged figures, deleting, or a figure filed with its
+# analysis. od_store_gap() says whether anything is still missing.
+
+
+def _od_api():
+    """The module's own helpers, whichever copy is loaded."""
+    mod = onedrive_store
+    return (mod._request, mod.safe_name, mod.plain_name,
+            getattr(mod, "_missing",
+                    lambda exc: "404" in str(exc) or "not found"
+                    in str(exc).lower()),
+            mod.OneDriveError)
+
+
+def _od_move_item(self, path, into, name=None):
+    """One file or folder moved into the folder ``into``: OneDrive moves
+    it where it stands, so nothing is read and written again."""
+    request, _safe, _plain, _gone, _error = _od_api()
+    target = request("GET", self._by_path(into), token=self.token())
+    body = {"parentReference": {"id": target.get("id")}}
+    if name:
+        body["name"] = name
+    answer = request("PATCH", self._by_path(path), token=self.token(),
+                     data=json.dumps(body).encode(),
+                     headers={"Content-Type": "application/json"})
+    seen = self.__dict__.setdefault("_folders_seen", set())
+    for known in [f for f in seen if f == path or f.startswith(f"{path}/")]:
+        seen.discard(known)
+    return answer
+
+
+def _od_merge_into(self, source, target, cell, counts, items=False):
+    """Everything inside ``source`` moved into ``target``: a free name as
+    it stands, a folder in both merged folder by folder, a taken name as
+    “name (from <cell>)”."""
+    _request, _safe, plain_name, _gone, _error = _od_api()
+    kinds = set(self.ITEM_FOLDERS.values())
+    taken = {e["name"] for e in self._children(target)}
+    for entry in self._children(source):
+        name = entry["name"]
+        if name == "cell.json":
+            continue
+        if name not in taken:
+            self.move_item(f"{source}/{name}", target)
+            taken.add(name)
+            counts["moved"] += 1
+        elif "folder" in entry and not items:
+            self._merge_into(f"{source}/{name}",
+                             self.ensure_folder(name, target), cell,
+                             counts, items=name in kinds)
+        else:
+            stem, dot, ext = name.rpartition(".")
+            new = (f"{stem} (from {plain_name(cell)}){dot}{ext}" if dot
+                   else f"{name} (from {plain_name(cell)})")
+            self.move_item(f"{source}/{name}", target, name=new)
+            taken.add(new)
+            counts["moved"] += 1
+            counts["renamed"].append(new)
+
+
+def _od_merge_cells(self, cell, into):
+    """One cell emptied into another: everything moved over, the cards
+    joined, the emptied folder recycled, the lists written again."""
+    request, safe_name, _plain, missing, OneDriveError = _od_api()
+    cell, into = str(cell or "").strip(), str(into or "").strip()
+    if not cell or not into:
+        raise OneDriveError("Name both cells.")
+    if safe_name(cell) == safe_name(into):
+        raise OneDriveError("That is the same cell.")
+    source = f"{self.cells_folder()}/{safe_name(cell)}"
+    try:
+        request("GET", self._by_path(source), token=self.token())
+    except OneDriveError as exc:
+        if missing(exc):
+            raise OneDriveError(f"{cell} has no folder in OneDrive to "
+                                "merge.") from exc
+        raise
+    target = self.cell_folder(into)
+    counts = {"moved": 0, "renamed": [], "items": 0}
+    self._merge_into(source, target, cell, counts)
+    for where in sorted(set(self.ITEM_FOLDERS.values())):
+        for item in self._children(f"{target}/{where}"):
+            if "folder" not in item:
+                continue
+            folder = f"{target}/{where}/{item['name']}"
+            try:
+                record = json.loads(
+                    self._download(f"{folder}/item.json").decode("utf-8"))
+            except Exception:
+                continue
+            if str(record.get("cell") or "") == into:
+                continue
+            record["cell"] = into
+            self.upload(folder, "item.json", json.dumps(record, indent=2))
+            counts["items"] += 1
+    old = self.load_cell_info(cell) or {}
+    card = dict(self.load_cell_info(into) or {}, cell=into)
+    for field in self.CELL_FIELDS:
+        if field in ("cell", "updated_at", "notes"):
+            continue
+        if not str(card.get(field) or "").strip():
+            card[field] = old.get(field, "")
+    notes = [str(c.get("notes") or "").strip() for c in (card, old)]
+    if notes[1] and notes[1] not in notes[0]:
+        card["notes"] = "\n".join(n for n in notes if n)
+    self.save_cell_info(card)
+    try:
+        request("DELETE", self._by_path(source), token=self.token())
+    except OneDriveError as exc:
+        if not missing(exc):
+            raise
+    self.__dict__.setdefault("_folders_seen", set()).discard(source)
+    try:
+        frame = self.load_index()
+        if not frame.empty and "cell_id" in frame.columns:
+            hit = frame["cell_id"].astype(str) == cell
+            if hit.any():
+                frame.loc[hit, "cell_id"] = into
+                self.upload(self.ensure_folder(self.root_folder),
+                            self.INDEX_NAME, frame.to_csv(index=False))
+    except OneDriveError:
+        pass
+    self.rebuild_items_index()
+    counts["card"] = card
+    return counts
+
+
+def _od_delete_item(self, cell, kind, item_id):
+    """An analysis taken out of its cell: its folder to the recycle bin,
+    its line out of the list of analyses."""
+    request, _safe, _plain, missing, OneDriveError = _od_api()
+    folder = self._item_folder(cell, kind, item_id)
+    self.__dict__.setdefault("_folders_seen", set()).discard(folder)
+    try:
+        request("DELETE", self._by_path(folder), token=self.token())
+    except OneDriveError as exc:
+        if not missing(exc):
+            raise
+    frame = self.load_items_index()
+    if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+        gone = ((frame["item_id"].astype(str) == str(item_id))
+                & (frame["cell"].astype(str) == str(cell))
+                & (frame["kind"].astype(str) == str(kind)))
+        self._put_items_index(frame[~gone])
+
+
+def _od_delete_cell_file(self, cell, name, folder="Files"):
+    """One of a cell's files to OneDrive's recycle bin."""
+    request, safe_name, _plain, _gone, _error = _od_api()
+    root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+    path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+    request("DELETE", self._by_path(path), token=self.token())
+
+
+def _od_item_files(self, cell, kind, item_id):
+    """The files of a saved analysis (one folder down too), as paths
+    inside its folder."""
+    folder = self._item_folder(cell, kind, item_id)
+    out = []
+    for entry in self._children(folder):
+        if "folder" in entry:
+            out += [f"{entry['name']}/{e['name']}"
+                    for e in self._children(f"{folder}/{entry['name']}")
+                    if "file" in e]
+        elif "file" in entry:
+            out.append(entry["name"])
+    return sorted(out)
+
+
+# what this app.py needs of the store, and what to bind when it is absent
+OD_TEACH = {"move_item": _od_move_item, "_merge_into": _od_merge_into,
+            "merge_cells": _od_merge_cells, "delete_item": _od_delete_item,
+            "delete_cell_file": _od_delete_cell_file,
+            "item_files": _od_item_files}
+# the columns those abilities write, which an older copy does not list
+OD_COLUMNS = {"ITEMS_FIRST": ("name", ["of_item", "of_name", "tag",
+                                       "window"]),
+              "CELL_FIELDS": ("cell", ["name"])}
+
+
+def od_teach_store(cls):
+    """An older onedrive_store.py given what this app.py needs: the few
+    methods added since, and the columns they write. -> what is still
+    missing (nothing, normally)."""
+    for name, how in OD_TEACH.items():
+        if not hasattr(cls, name):
+            try:
+                setattr(cls, name, how)
+            except Exception:
+                pass
+    for listed, (after, wanted) in OD_COLUMNS.items():
+        held = list(getattr(cls, listed, []) or [])
+        missing = [c for c in wanted if c not in held]
+        if held and missing:
+            at = held.index(after) + 1 if after in held else len(held)
+            try:
+                setattr(cls, listed, held[:at] + missing + held[at:])
+            except Exception:
+                pass
+    return [name for name in OD_TEACH if not hasattr(cls, name)]
+
+
+def od_store_gap():
+    """What the running onedrive_store.py cannot do even after being
+    taught: [] when it can do everything (the usual)."""
+    if OneDriveStore is None:
+        return []
+    return od_teach_store(OneDriveStore)
+
+
 def od_store():
     """The connected OneDrive: the one every window shares when there is
     one (a sign-in made in any window of the app, or the Secrets'), else
@@ -11535,15 +11753,10 @@ def od_store():
             # what it saved before now sits in a folder of the kind's
             # plain name; 🧩 below puts those back in the list
             s["_od_old_folders"] = True
-        # a figure is filed with the analysis it was made from: its two
-        # columns travel in the list of analyses, whichever version of
-        # onedrive_store.py is running (they are written from item.json
-        # when the list is built again, too)
-        first = list(getattr(OneDriveStore, "ITEMS_FIRST", []) or [])
-        if first and "of_item" not in first:
-            at = first.index("name") + 1 if "name" in first else len(first)
-            OneDriveStore.ITEMS_FIRST = (first[:at] + ["of_item", "of_name"]
-                                         + first[at:])
+        # and the abilities added since whichever copy is running: a
+        # cell's own name, merging two cells, tagged figures, deleting,
+        # and a figure filed with the analysis it was made from
+        od_teach_store(OneDriveStore)
     # a connection made by an older onedrive_store.py, still in memory
     # after the new one was uploaded: given the new one's abilities, its
     # sign-in kept
@@ -11578,21 +11791,27 @@ def od_store_file():
 
 
 def od_old_store_note(where="", icon="⬆️"):
-    """A line where it matters when the onedrive_store.py deployed is
-    older than this app.py needs. -> True when it is."""
-    have, want = od_store_version()
-    if onedrive_store is None or have >= want:
+    """
+    Nothing, normally: an older onedrive_store.py is taught what this
+    app.py needs (od_teach_store), so its version no longer matters and
+    there is nothing to say. A line only if something could not be
+    taught — a copy so old that the Graph helpers themselves have
+    changed. -> True when there is.
+    """
+    if onedrive_store is None:
         return False
+    gap = od_store_gap()
+    if not gap:
+        return False
+    have, want = od_store_version()
     st.warning(
-        f"The onedrive_store.py running is version {have}; this app.py "
-        f"needs version {want}{f' for {where}' if where else ''}. Upload "
-        "the new onedrive_store.py in GitHub, in the same folder and on "
-        "the same branch as the app.py that is deployed, then reboot the "
-        "app (⋮ at the top right → Reboot). Everything else keeps working "
-        "meanwhile.", icon=icon)
-    st.caption(f"The file it is running now: `{od_store_file()}`. If that "
-               "is not where you uploaded it, that copy is the one to "
-               "replace.")
+        f"The onedrive_store.py running (version {have}) cannot "
+        + (f"{where}" if where else "do everything this app.py does")
+        + f": it is missing {', '.join(gap)}. Upload the version {want} "
+        "onedrive_store.py in GitHub, in the same folder and on the same "
+        "branch as app.py, then reboot the app (⋮ at the top right → "
+        "Reboot). Everything else keeps working meanwhile.", icon=icon)
+    st.caption(f"The file it is running now: `{od_store_file()}`.")
     return True
 
 
@@ -12147,10 +12366,174 @@ def cells_rename_item(cell, kind, item, key, on_figure=None):
         s["_cells_note"] = f"⚠️ Could not change the title: {exc}"
 
 
-def cells_rename_box(cell, kind, item, row, where, drawn=None):
-    """✏️ Beside a saved figure or analysis: its title typed here. For a
-    figure, the title can be written on the plot itself as well (``drawn``
-    says whether it is there now)."""
+def cells_fig_number(text):
+    """One end of an axis typed by hand: a number, or None for “work it
+    out” (empty, or anything that is not a number)."""
+    try:
+        value = float(str(text).replace(",", ".").strip())
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def cells_fig_axis(figure, which):
+    """What one axis of a saved figure says now: its title and its two
+    ends (the ends only where they were set by hand)."""
+    axis = getattr(figure.layout, which, None)
+    title = str(getattr(getattr(axis, "title", None), "text", "") or "")
+    ends = list(getattr(axis, "range", None) or [None, None])
+    return title, ends[0], ends[1]
+
+
+def cells_fig_look(figure, look):
+    """
+    The editor’s changes written onto a figure: the axis titles, each
+    axis’s two ends (empty means OneDrive keeps working them out from the
+    data), the look (its template, how big the writing is, the grid, the
+    legend) and how tall it is drawn. Every panel of a figure with more
+    than one is changed together.
+    """
+    for which, title, low, high in (
+            ("xaxis", look.get("xtitle"), look.get("x0"), look.get("x1")),
+            ("yaxis", look.get("ytitle"), look.get("y0"), look.get("y1"))):
+        change = {"showgrid": bool(look.get("grid", True))}
+        if title is not None:
+            change["title_text"] = str(title)
+        if low is not None and high is not None and low != high:
+            change["range"] = [min(low, high), max(low, high)]
+            change["autorange"] = False
+        else:                     # worked out from the data again
+            change["range"] = None
+            change["autorange"] = True
+        (figure.update_xaxes if which == "xaxis"
+         else figure.update_yaxes)(**change)
+    figure.update_layout(showlegend=bool(look.get("legend", True)))
+    if look.get("template"):
+        figure.update_layout(template=look["template"])
+    if look.get("font"):
+        figure.update_layout(font=dict(size=int(look["font"])))
+    if look.get("height"):
+        figure.update_layout(height=int(look["height"]))
+    return figure
+
+
+def cells_fig_apply(cell, kind, item, where):
+    """
+    ✏️ Everything the editor holds, written onto one saved figure at
+    once: its title (in its item.json and in the list of analyses, and on
+    the plot itself when asked), its axes and its look (in its own
+    figure.json and in the plot.html beside it). What is saved is what it
+    looks like from now on, wherever it is opened.
+    """
+    s = st.session_state
+    title = str(s.get(f"cellsrn_{where}_{item}") or "").strip()
+    if not title:
+        s["_cells_note"] = "⚠️ Give it a title first."
+        return
+    try:
+        store = cell_store()
+        was = ""
+        with contextlib.suppress(Exception):
+            was = str(json.loads(cells_item_file(
+                store, cell, kind, item,
+                "item.json").decode("utf-8")).get("name") or "")
+        changes = {"name": title,
+                   "renamed_at": datetime.now().isoformat(timespec="seconds")}
+        if was and was != title:
+            changes["named_before"] = was
+        record = db_patch_item(cell, kind, item, changes)
+        cells_rename_cached(cell, kind, item, title)
+        if kind != "figure":
+            s["_cells_note"] = f"✅ It is “{title}” now."
+            return
+        figure = pio.from_json(cells_item_file(
+            store, cell, kind, item, "figure.json").decode("utf-8"))
+        cells_fig_look(figure, {
+            "xtitle": s.get(f"cellsfx_{where}_{item}"),
+            "ytitle": s.get(f"cellsfy_{where}_{item}"),
+            "x0": cells_fig_number(s.get(f"cellsfx0_{where}_{item}")),
+            "x1": cells_fig_number(s.get(f"cellsfx1_{where}_{item}")),
+            "y0": cells_fig_number(s.get(f"cellsfy0_{where}_{item}")),
+            "y1": cells_fig_number(s.get(f"cellsfy1_{where}_{item}")),
+            "grid": s.get(f"cellsfg_{where}_{item}", True),
+            "legend": s.get(f"cellsfl_{where}_{item}", True),
+            # the list shows a plain name; the figure wants its template
+            "template": CELLS_FIG_LOOKS.get(
+                str(s.get(f"cellsft_{where}_{item}") or ""), ""),
+            "font": s.get(f"cellsff_{where}_{item}"),
+            "height": s.get(f"cellsfh_{where}_{item}")})
+        on_plot = bool(s.get(f"cellsrt_{where}_{item}"))
+        figure.update_layout(title=({"text": title, "x": 0.5,
+                                     "xanchor": "center"} if on_plot
+                                    else None))
+        top = getattr(getattr(figure.layout, "margin", None), "t", None)
+        if on_plot and (top is None or float(top) < 60):
+            figure.update_layout(margin=dict(t=60))
+        folder = str(record.get("onedrive_path") or "")
+        store.upload(folder, "figure.json", figure.to_json())
+        with contextlib.suppress(Exception):
+            store.upload(folder, "plot.html",
+                         figure.to_html(include_plotlyjs="cdn"))
+        s.setdefault("_cells_figs", {})[str(item)] = figure
+        s.pop(f"_cells_png_{item}", None)
+        s["_cells_note"] = (f"✅ “{title}” saved as it is now: its "
+                            "title, its axes and its look.")
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not save the changes: {exc}"
+
+
+def cells_fig_picture(cell, kind, item, where, title):
+    """
+    🖼 The figure as a picture: a PNG made here, offered to download and
+    kept in the figure’s own folder in OneDrive (figure.png), so the
+    picture is stored beside the plot it came from. Where a deployment
+    cannot render pictures, the plot.html beside it keeps the figure sharp
+    at any size and the camera icon on the chart still saves a PNG.
+    """
+    s = st.session_state
+    wide = int(s.get(f"cellsfw_{where}_{item}") or 1400)
+    try:
+        store = cell_store()
+        figure = (s.get("_cells_figs") or {}).get(str(item))
+        if figure is None or isinstance(figure, str):
+            figure = pio.from_json(cells_item_file(
+                store, cell, kind, item, "figure.json").decode("utf-8"))
+        png = figure.to_image(format="png", width=wide,
+                              height=int(wide * 0.62), scale=2)
+    except Exception as exc:
+        s[f"_cells_png_{item}"] = None
+        s["_cells_note"] = (
+            "⚠️ This deployment cannot render pictures "
+            f"({type(exc).__name__}). The camera icon on the figure above "
+            "saves a PNG, and plot.html in its folder keeps it sharp at "
+            "any size.")
+        return
+    s[f"_cells_png_{item}"] = png
+    try:
+        record = json.loads(cells_item_file(
+            store, cell, kind, item, "item.json").decode("utf-8"))
+        store.upload(str(record.get("onedrive_path") or ""), "figure.png",
+                     png)
+        s["_cells_note"] = (f"✅ The picture of “{title}” is "
+                            "figure.png in its folder, and ready to "
+                            "download here.")
+    except Exception as exc:
+        s["_cells_note"] = ("✅ The picture is ready to download. It "
+                            f"could not be kept in OneDrive: {exc}")
+
+
+CELLS_FIG_LOOKS = {"Plain white": "simple_white", "White": "plotly_white",
+                   "Grid": "plotly", "Dark": "plotly_dark",
+                   "As it is": ""}
+
+
+def cells_rename_box(cell, kind, item, row, where, drawn=None, figure=None):
+    """
+    ✏️ Beside a saved figure or analysis: its title, and for a figure
+    its axes (what they are called and where they start and end), its
+    look, and the picture of it — all written back into the figure that
+    is saved, so what is kept is what you set here.
+    """
     s = st.session_state
     key = f"cellsrn_{where}_{item}"
     if key not in s:
@@ -12158,7 +12541,31 @@ def cells_rename_box(cell, kind, item, row, where, drawn=None):
     tick = f"cellsrt_{where}_{item}"
     if drawn is not None:
         s.setdefault(tick, bool(drawn))
-    with st.popover("✏️", help="Change its title.", **STRETCH):
+    whole = kind == "figure" and figure is not None \
+        and not isinstance(figure, str)
+    if whole:                               # what the figure says now
+        for which, box in (("xaxis", "x"), ("yaxis", "y")):
+            said, low, high = cells_fig_axis(figure, which)
+            s.setdefault(f"cellsf{box}_{where}_{item}", said)
+            s.setdefault(f"cellsf{box}0_{where}_{item}",
+                         "" if low is None else f"{low:.6g}")
+            s.setdefault(f"cellsf{box}1_{where}_{item}",
+                         "" if high is None else f"{high:.6g}")
+        shown = getattr(figure.layout.xaxis, "showgrid", None)
+        s.setdefault(f"cellsfg_{where}_{item}", bool(shown)
+                     if shown is not None else True)
+        s.setdefault(f"cellsfl_{where}_{item}",
+                     bool(getattr(figure.layout, "showlegend", True)
+                          is not False))
+        s.setdefault(f"cellsff_{where}_{item}",
+                     int(getattr(getattr(figure.layout, "font", None),
+                                 "size", None) or 14))
+        s.setdefault(f"cellsfh_{where}_{item}",
+                     int(getattr(figure.layout, "height", None) or 420))
+        s.setdefault(f"cellsft_{where}_{item}", "As it is")
+    with st.popover("✏️", help="Its title, its axes, its look and its "
+                                  "picture." if whole else "Change its "
+                                  "title.", **STRETCH):
         st.markdown("**✏️ Its title**")
         st.text_input("Title", key=key, placeholder="what to call it",
                       help="How it is listed on the cell's page, in ☁️ "
@@ -12167,10 +12574,69 @@ def cells_rename_box(cell, kind, item, row, where, drawn=None):
             st.checkbox("Write it on the plot too", key=tick,
                         help="The title above the figure itself, kept with "
                              "it: in a panel, in a paper, in an email.")
-        st.button("💾 Keep the title", key=f"cellsrb_{where}_{item}",
-                  type="primary", **STRETCH, on_click=cells_rename_item,
-                  args=(cell, kind, item, key),
-                  kwargs={"on_figure": tick if drawn is not None else None})
+        if whole:
+            st.markdown("**📐 Its axes**")
+            for box, name in (("x", "x"), ("y", "y")):
+                a1, a2, a3 = st.columns([2, 1, 1])
+                a1.text_input(f"{name} axis", placeholder="what it is "
+                              "called", key=f"cellsf{box}_{where}_{item}")
+                a2.text_input("from", placeholder="auto",
+                              key=f"cellsf{box}0_{where}_{item}",
+                              help="Leave it empty and the figure works "
+                                   "the end out from the data.")
+                a3.text_input("to", placeholder="auto",
+                              key=f"cellsf{box}1_{where}_{item}")
+            st.markdown("**🎨 Its look**")
+            l1, l2 = st.columns(2)
+            l1.selectbox("Style", list(CELLS_FIG_LOOKS),
+                         key=f"cellsft_{where}_{item}",
+                         help="“As it is” keeps the style it was saved "
+                              "with.")
+            l2.number_input("Writing, in points", min_value=8,
+                            max_value=36, step=1,
+                            key=f"cellsff_{where}_{item}")
+            l3, l4 = st.columns(2)
+            l3.number_input("How tall, in pixels", min_value=200,
+                            max_value=1200, step=20,
+                            key=f"cellsfh_{where}_{item}")
+            with l4:
+                st.checkbox("Grid", key=f"cellsfg_{where}_{item}")
+                st.checkbox("Legend", key=f"cellsfl_{where}_{item}")
+        st.button("💾 Keep it as it is set here",
+                  key=f"cellsrb_{where}_{item}", type="primary", **STRETCH,
+                  on_click=(cells_fig_apply if whole else cells_rename_item),
+                  args=((cell, kind, item, where) if whole
+                        else (cell, kind, item, key)),
+                  kwargs=({} if whole else
+                          {"on_figure": tick if drawn is not None
+                           else None}))
+        if whole:
+            st.markdown("**🖼 Its picture**")
+            p1, p2 = st.columns([1.4, 1])
+            s.setdefault(f"cellsfw_{where}_{item}", 1400)
+            p1.number_input("How wide, in pixels", min_value=400,
+                            max_value=4000, step=100,
+                            key=f"cellsfw_{where}_{item}")
+            p2.button("📥 Make it and keep it", **STRETCH,
+                      key=f"cellsfpb_{where}_{item}",
+                      on_click=cells_fig_picture,
+                      args=(cell, kind, item, where,
+                            str(s.get(key) or row.get("name") or "figure")),
+                      help="A PNG of it, kept as figure.png in its own "
+                           "folder in OneDrive and offered to download "
+                           "here.")
+            png = s.get(f"_cells_png_{item}")
+            if png:
+                st.download_button(
+                    "⬇️ Download the picture",
+                    data=png, mime="image/png", **STRETCH,
+                    key=f"cellsfpd_{where}_{item}",
+                    file_name=re.sub(
+                        r"[^A-Za-z0-9]+", "_",
+                        str(s.get(key) or "figure")).strip("_").lower()
+                    + ".png")
+            st.caption("plot.html in its folder keeps the figure sharp at "
+                       "any size, and opens in any browser.")
 
 
 class CellsUpload:
@@ -24403,9 +24869,13 @@ def od_check_box(where):
             db_items_stale()
             st.rerun()
     have, want = od_store_version()
+    gap = od_store_gap()
     st.caption(f"onedrive_store.py version {have} "
-               + ("(what this app.py needs)" if have >= want
-                  else f"— this app.py needs {want}")
+               + ("(the latest)" if have >= want else
+                  f"— version {want} is the latest, and this one is "
+                  "taught what it is missing, so everything works"
+                  if not gap else
+                  f"— it cannot {', '.join(gap)}; upload version {want}")
                + f" · {od_store_file()}")
     lines = s.get("_od_check")
     if lines:
@@ -41259,21 +41729,43 @@ def bt_peaks_across(ids):
             every.to_csv(index=False).encode("utf-8"), mime="text/csv",
             file_name="peaks_every_measure.csv", key="btb_pk_all",
             **STRETCH)
+    bt_peaks_to_cell(figure, what, which, wide, every, words, line, said)
     sym = every.rename(columns={"Plot": "Group"})
     sym["Signal"] = sym["Group"]
-    bt_symmetry_pair(sym, [sets[k]["name"] for k in which], units, "bt")
-    bt_peaks_to_cell(figure, what, which, wide, every, words, line, said)
+    names = [sets[k]["name"] for k in which]
+    drawn = bt_symmetry_pair(sym, names, units, "bt")
+    if drawn:
+        shown, which_sym = drawn
+        swide = sym.pivot_table(index="Beat", columns="Group",
+                                values=which_sym, aggfunc="mean")
+        swide = swide[[n for n in names if n in swide.columns]]
+        ssaid = []
+        for name in names:
+            values = pd.to_numeric(sym[sym["Group"] == name][which_sym],
+                                   errors="coerce").dropna()
+            if not values.empty:
+                ssaid.append(f"**{name}**: {values.mean():.3f} ± "
+                             f"{values.std(ddof=1):.3f} — "
+                             f"{bt_sym_word(values.mean())} "
+                             f"({len(values)} beats)")
+        swords, sline = xc_test(pd.DataFrame({
+            "_group": sym["Group"], "cell": sym["Beat"],
+            which_sym: sym[which_sym]}), which_sym, unit="beats")
+        bt_peaks_to_cell(shown, which_sym, which, swide, every, swords,
+                         sline, ssaid, where="sym", tag="🪞 Symmetry")
 
 
-def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said):
-    """📌 The peak-by-peak comparison into a cell: the picture and the
-    numbers behind it, so the comparison itself is saved, not only how it
-    looked."""
+def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said,
+                     where="pk", tag="⚖️ Peak by peak"):
+    """📌 A comparison into a cell: the picture and the numbers behind
+    it, so the comparison itself is saved, not only how it looked. Used
+    for ⚖️ peak by peak and for 🪞 symmetry, each with its own keys."""
     s = st.session_state
     cell = str(s.get("db_cell") or "")
     if cell_store() is None:
         return
-    with st.popover("📌 Save this comparison", **STRETCH):
+    with st.popover(f"📌 Save this {'comparison' if where == 'pk' else 'figure'}"
+                    f" in a cell", **STRETCH):
         st.markdown("**📌 This comparison, into a cell**")
         st.caption("The picture, every peak of each plot as a table, every "
                    "measure of every peak, and the test in words: all in "
@@ -41283,13 +41775,13 @@ def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said):
             st.caption("Choose a cell first (🗂 Cells, or ☁️ Database at "
                        "the bottom right).")
             return
-        st.text_input("Name", key="bt_pkfig_name",
+        st.text_input("Name", key=f"bt_{where}fig_name",
                       placeholder=f"{what}, peak by peak")
-        st.text_input("Note", key="bt_pkfig_note",
+        st.text_input("Note", key=f"bt_{where}fig_note",
                       placeholder="what it shows…")
-        if st.button(f"📌 Save it in {cell}", key="btb_pkfig",
+        if st.button(f"📌 Save it in {cell}", key=f"btb_{where}fig",
                      type="primary", **STRETCH):
-            title = (str(s.get("bt_pkfig_name") or "").strip()
+            title = (str(s.get(f"bt_{where}fig_name") or "").strip()
                      or f"{what}, peak by peak")
             names = [s["_bt_sets"][k]["name"] for k in which]
             text = "\n".join(
@@ -41308,7 +41800,7 @@ def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said):
                     results[f"{what} — {name}, peaks"] = int(len(values))
             try:
                 db_save_item("figure", lambda n, nt: (
-                    {"source": "💓 Beat analysis", "tag": "⚖️ Peak by peak",
+                    {"source": "💓 Beat analysis", "tag": tag,
                      "window": "", "file": "", "what": "A comparison",
                      "signal": ", ".join(names), "measure": what,
                      "plots": names, "results": results,
@@ -41318,7 +41810,7 @@ def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said):
                      "peak_by_peak.csv": wide.to_csv(),
                      "every_measure.csv": every.to_csv(index=False),
                      "comparison.txt": text}),
-                    cell, title, str(s.get("bt_pkfig_note") or ""),
+                    cell, title, str(s.get(f"bt_{where}fig_note") or ""),
                     str(s.get("db_analyst") or ""))
                 st.success(f"✅ “{title}” is in {cell} (🗂 Cells): the "
                            "picture, peak_by_peak.csv, every_measure.csv "
@@ -44577,7 +45069,7 @@ def cells_figures(store, cell, rows):
                 t1.markdown(f"**{cells_md(row.get('name'))}**")
                 with t2:
                     cells_rename_box(cell, "figure", item, row, "fig",
-                                     drawn=drawn)
+                                     drawn=drawn, figure=figure)
                 if isinstance(figure, str):
                     st.caption(f"Could not read it: {figure[:120]}")
                 else:
@@ -44733,12 +45225,10 @@ def cells_merge(cell, other):
     try:
         store = cell_store()
         if not hasattr(store, "merge_cells"):
-            have, want = od_store_version()
             raise RuntimeError(
-                f"the onedrive_store.py running is version {have}, and "
-                f"merging cells needs version {want}. Upload the new "
-                "onedrive_store.py in GitHub beside app.py and reboot the "
-                "app (⋮ → Reboot)")
+                "this copy of onedrive_store.py cannot move folders in "
+                "OneDrive. Upload the latest one in GitHub beside app.py "
+                "and reboot the app (⋮ → Reboot)")
         got = store.merge_cells(other, cell)
         moved = int(got.get("moved", 0) or 0)
         note = (f"✅ {other} is part of {cell} now: {moved} "
