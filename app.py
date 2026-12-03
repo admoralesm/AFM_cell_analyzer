@@ -12236,8 +12236,10 @@ def tab_cell_loader(kind):
                 s[key] = ids[:1]
             c2.multiselect("Analyses (newest first)", ids, key=key,
                            format_func=lambda k: labels.get(k, str(k)),
-                           help="Each opens as its own signals, beside "
-                                "what is on the tab.")
+                           help="Each opens as its own signal, with its "
+                                "data and all its settings, beside what is "
+                                "on the tab. Open two or more and ⚖️ Peak "
+                                "by peak compares them.")
             chosen = list(s.get(key) or [])
         else:
             key = f"tli_{kind}_{cell}"
@@ -12246,14 +12248,23 @@ def tab_cell_loader(kind):
             c2.selectbox("Saved (newest first)", ids, key=key,
                          format_func=lambda k: labels.get(k, str(k)))
             chosen = [s[key]]
-        b1, b2 = st.columns(2)
-        b1.button(f"📂 Open the latest: {mine[0].get('name')}",
-                  key=f"tlb_last_{kind}", type="primary", **STRETCH,
-                  on_click=tab_open, args=(cell, kind, ids[:1]),
-                  help="As you left it: its data, every setting and mark.")
-        b2.button(f"📂 Open {'these' if len(chosen) > 1 else 'this one'}",
-                  key=f"tlb_pick_{kind}", **STRETCH, disabled=not chosen,
-                  on_click=tab_open, args=(cell, kind, chosen))
+        many = kind == "beats" and len(ids) > 1
+        cols = st.columns(3 if many else 2)
+        cols[0].button(f"📂 Open the latest: {mine[0].get('name')}",
+                       key=f"tlb_last_{kind}", type="primary", **STRETCH,
+                       on_click=tab_open, args=(cell, kind, ids[:1]),
+                       help="As you left it: its data, every setting and "
+                            "mark.")
+        cols[1].button(f"📂 Open {'these' if len(chosen) > 1 else 'this one'}",
+                       key=f"tlb_pick_{kind}", **STRETCH, disabled=not chosen,
+                       on_click=tab_open, args=(cell, kind, chosen))
+        if many:
+            cols[2].button(f"📂 Open all {len(ids)}", key=f"tlb_all_{kind}",
+                           **STRETCH, on_click=tab_open,
+                           args=(cell, kind, ids),
+                           help="Every analysis saved in this cell, each "
+                                "with its own data and settings, side by "
+                                "side in ⚖️ Peak by peak.")
         st.divider()
         tab_files_box(cell, kind)
         note = s.pop("_tab_open_note", None)
@@ -25012,13 +25023,34 @@ APP_KEPT_KEYS = ("bt_", "sc_", "ft_", "fm_", "ai_", "pub_", "xc_", "cells_",
 APP_NOT_KEPT = ("ai_close_saved", "ai_files", "ai_info_dl", "ai_next",
                 "ai_prev", "ai_send_", "ai_ts_dl", "ai_use_note",
                 "ai_xyz_dl", "ai_xyz_go", "pub_up_", "pub_down_", "pub_rm_")
-for _key in [k for k in list(st.session_state.keys())
-             if str(k).startswith(APP_KEPT_KEYS)
-             and not str(k).startswith(APP_NOT_KEPT)]:
-    try:
-        st.session_state[_key] = st.session_state[_key]
-    except Exception:
-        pass
+
+
+def app_blamed_key(exc):
+    """The key Streamlit says cannot be set, read out of its complaint."""
+    if type(exc).__name__ != "StreamlitValueAssignmentNotAllowedError":
+        return None
+    found = re.search(r"session_state\[[\'\"]([^\'\"]+)[\'\"]\]", str(exc))
+    return found.group(1) if found else None
+
+
+def app_keep_settings():
+    """The settings of the tabs that are not open, touched so Streamlit
+    keeps them. A key it will not let us set (a button, a download or an
+    uploader named as a setting is) is let go of, here and from then
+    on."""
+    s = st.session_state
+    never = s.setdefault("_app_never_keep", set())
+    for key in [k for k in list(s.keys())
+                if str(k).startswith(APP_KEPT_KEYS)
+                and not str(k).startswith(APP_NOT_KEPT)
+                and str(k) not in never]:
+        try:
+            s[key] = s[key]
+        except Exception:
+            never.add(str(key))
+
+
+app_keep_settings()
 
 
 # The bar knows which tab is open (Streamlit 1.5x and later): opening a tab
@@ -25154,6 +25186,16 @@ def app_fragment(func, key=None):
             s.setdefault("_figs", {})[label] = {}
         try:
             return func(*args, **kwargs)
+        except Exception as exc:
+            blamed = app_blamed_key(exc)
+            if blamed is None:
+                raise
+            # a button, a download or an uploader whose state was kept by
+            # mistake (it is named as a setting): let go of it and draw
+            # the tab again
+            s.setdefault("_app_never_keep", set()).add(blamed)
+            s.pop(blamed, None)
+            st.rerun()
         finally:
             s["_fig_tab"] = before if label else s.get("_fig_tab")
 
@@ -40553,6 +40595,8 @@ def bt_peaks_across(ids):
                     f"{values.std(ddof=1):.3g} ({len(values)} peaks)")
     if said:
         st.markdown(" · ".join(said) + (f" {unit}" if unit else ""))
+    else:
+        said = []
     points = pd.DataFrame({
         "_group": every["Plot"], "cell": every["Beat"], what: every[what]})
     words, line = xc_test(points, what, unit="beats")
@@ -40578,45 +40622,69 @@ def bt_peaks_across(ids):
             every.to_csv(index=False).encode("utf-8"), mime="text/csv",
             file_name="peaks_every_measure.csv", key="btb_pk_all",
             **STRETCH)
-    bt_peaks_to_cell(figure, what, which)
+    bt_peaks_to_cell(figure, what, which, wide, every, words, line, said)
 
 
-def bt_peaks_to_cell(figure, what, which):
-    """📌 The peak-by-peak comparison into a cell, as a figure."""
+def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said):
+    """📌 The peak-by-peak comparison into a cell: the picture and the
+    numbers behind it, so the comparison itself is saved, not only how it
+    looked."""
     s = st.session_state
     cell = str(s.get("db_cell") or "")
     if cell_store() is None:
         return
-    with st.popover("📌 Send this comparison", **STRETCH):
-        st.markdown("**📌 This comparison as a figure**")
+    with st.popover("📌 Save this comparison", **STRETCH):
+        st.markdown("**📌 This comparison, into a cell**")
+        st.caption("The picture, every peak of each plot as a table, every "
+                   "measure of every peak, and the test in words: all in "
+                   "one, on the cell's page and ready as a panel in 🖼 "
+                   "Figure for publication.")
         if not cell:
             st.caption("Choose a cell first (🗂 Cells, or ☁️ Database at "
-                       "the bottom right) and it goes on its page, ready "
-                       "as a panel in 🖼 Figure for publication.")
+                       "the bottom right).")
             return
         st.text_input("Name", key="bt_pkfig_name",
                       placeholder=f"{what}, peak by peak")
         st.text_input("Note", key="bt_pkfig_note",
                       placeholder="what it shows…")
-        if st.button(f"📌 Send it to {cell}", key="btb_pkfig",
+        if st.button(f"📌 Save it in {cell}", key="btb_pkfig",
                      type="primary", **STRETCH):
             title = (str(s.get("bt_pkfig_name") or "").strip()
                      or f"{what}, peak by peak")
-            names = ", ".join(s["_bt_sets"][k]["name"] for k in which)
+            names = [s["_bt_sets"][k]["name"] for k in which]
+            text = "\n".join(
+                [f"{what}, peak by peak", "", "Plots: " + ", ".join(names),
+                 ""] + [re.sub(r"\*\*", "", p) for p in said]
+                + ["", re.sub(r"\*\*", "", words or ""), "", line or ""])
+            results = {}
+            for name in names:
+                values = pd.to_numeric(
+                    every[every["Plot"] == name][what],
+                    errors="coerce").dropna()
+                if not values.empty:
+                    results[f"{what} — {name}, mean"] = float(values.mean())
+                    results[f"{what} — {name}, SD"] = float(
+                        values.std(ddof=1)) if len(values) > 1 else None
+                    results[f"{what} — {name}, peaks"] = int(len(values))
             try:
                 db_save_item("figure", lambda n, nt: (
                     {"source": "💓 Beat analysis", "tag": "⚖️ Peak by peak",
-                     "window": "", "file": "", "what": "A figure",
-                     "signal": names},
+                     "window": "", "file": "", "what": "A comparison",
+                     "signal": ", ".join(names), "measure": what,
+                     "plots": names, "results": results,
+                     "statistics": line or ""},
                     {"figure.json": figure.to_json(),
-                     "plot.html": figure.to_html(include_plotlyjs="cdn")}),
+                     "plot.html": figure.to_html(include_plotlyjs="cdn"),
+                     "peak_by_peak.csv": wide.to_csv(),
+                     "every_measure.csv": every.to_csv(index=False),
+                     "comparison.txt": text}),
                     cell, title, str(s.get("bt_pkfig_note") or ""),
                     str(s.get("db_analyst") or ""))
-                st.success(f"✅ “{title}” is on {cell}'s page (🗂 Cells), "
-                           "and can be a panel in 🖼 Figure for "
-                           "publication.")
+                st.success(f"✅ “{title}” is in {cell} (🗂 Cells): the "
+                           "picture, peak_by_peak.csv, every_measure.csv "
+                           "and the test in words.")
             except Exception as exc:
-                st.error(f"Could not send it: {exc}")
+                st.error(f"Could not save it: {exc}")
 
 
 def bt_before_after(ids, sid):
