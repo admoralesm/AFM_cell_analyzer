@@ -11535,6 +11535,15 @@ def od_store():
             # what it saved before now sits in a folder of the kind's
             # plain name; 🧩 below puts those back in the list
             s["_od_old_folders"] = True
+        # a figure is filed with the analysis it was made from: its two
+        # columns travel in the list of analyses, whichever version of
+        # onedrive_store.py is running (they are written from item.json
+        # when the list is built again, too)
+        first = list(getattr(OneDriveStore, "ITEMS_FIRST", []) or [])
+        if first and "of_item" not in first:
+            at = first.index("name") + 1 if "name" in first else len(first)
+            OneDriveStore.ITEMS_FIRST = (first[:at] + ["of_item", "of_name"]
+                                         + first[at:])
     # a connection made by an older onedrive_store.py, still in memory
     # after the new one was uploaded: given the new one's abilities, its
     # sign-in kept
@@ -12053,6 +12062,56 @@ def cells_figure_title(store, cell, item, folder, title):
     s.setdefault("_cells_figs", {})[str(item)] = figure
 
 
+def db_patch_item(cell, kind, item, changes):
+    """
+    A few fields of one saved item written again: its own item.json and
+    its line in the list of analyses. Everything else about it is left
+    exactly as it was. -> the record as it now stands.
+    """
+    store = cell_store()
+    if store is None:
+        raise RuntimeError("OneDrive is not connected")
+    record = json.loads(cells_item_file(
+        store, cell, kind, item, "item.json").decode("utf-8"))
+    folder = str(record.get("onedrive_path") or "")
+    if not folder:
+        raise RuntimeError("the save does not say which folder it is in")
+    record.update(changes)
+    store.upload(folder, "item.json",
+                 json.dumps(record, indent=2, default=str))
+    store.append_to_items_index(record)
+    return record
+
+
+def db_patch_cached(cell, kind, item, changes):
+    """The same few fields in the list this window is holding, so what
+    changed shows at once without reading OneDrive again."""
+    s = st.session_state
+    frame = s.get("_db_items")
+    if frame is not None and not getattr(frame, "empty", True) \
+            and {"item_id", "cell", "kind"} <= set(frame.columns):
+        same = ((frame["item_id"].astype(str) == str(item))
+                & (frame["cell"].astype(str) == str(cell))
+                & (frame["kind"].astype(str) == str(kind)))
+        if bool(same.any()):
+            for name, value in changes.items():
+                if name not in frame.columns:
+                    frame[name] = ""
+                frame.loc[same, name] = value
+    db_touch()
+
+
+def db_figures_of(item_id):
+    """The figures filed with one saved analysis: their names, newest
+    first (the list this window is holding, so nothing is read again)."""
+    frame = db_items()
+    if frame is None or getattr(frame, "empty", True) \
+            or "of_item" not in frame.columns or not str(item_id or ""):
+        return []
+    mine = frame[frame["of_item"].astype(str) == str(item_id)]
+    return [str(n) for n in mine.get("name", pd.Series(dtype=str))]
+
+
 def cells_rename_item(cell, kind, item, key, on_figure=None):
     """
     ✏️ A saved figure's or analysis's title changed: in its own item.json
@@ -12068,24 +12127,20 @@ def cells_rename_item(cell, kind, item, key, on_figure=None):
         return
     try:
         store = cell_store()
-        if store is None:
-            raise RuntimeError("OneDrive is not connected")
-        record = json.loads(cells_item_file(
-            store, cell, kind, item, "item.json").decode("utf-8"))
-        folder = str(record.get("onedrive_path") or "")
-        if not folder:
-            raise RuntimeError("the save does not say which folder it is in")
-        was = str(record.get("name") or "")
-        record["name"] = title
-        record["renamed_at"] = datetime.now().isoformat(timespec="seconds")
+        was = ""
+        with contextlib.suppress(Exception):
+            was = str(json.loads(cells_item_file(
+                store, cell, kind, item,
+                "item.json").decode("utf-8")).get("name") or "")
+        changes = {"name": title,
+                   "renamed_at": datetime.now().isoformat(timespec="seconds")}
         if was and was != title:
-            record["named_before"] = was
-        store.upload(folder, "item.json",
-                     json.dumps(record, indent=2, default=str))
-        store.append_to_items_index(record)
+            changes["named_before"] = was
+        record = db_patch_item(cell, kind, item, changes)
         cells_rename_cached(cell, kind, item, title)
         if on_figure is not None and kind == "figure":
-            cells_figure_title(store, cell, item, folder,
+            cells_figure_title(store, cell, item,
+                               str(record.get("onedrive_path") or ""),
                                title if s.get(on_figure) else "")
         s["_cells_note"] = f"✅ It is “{title}” now."
     except Exception as exc:
@@ -12759,6 +12814,21 @@ def cell_db_box(kind, package, restore, default_name="", can_save=True,
                     try:
                         saved = db_save_item(kind, package, cell, name,
                                              notes, who)
+                        if kind == "beats":
+                            filed = bt_signal_saved(
+                                s.get("bt_pick"), cell, name,
+                                saved.get("item_id") or "")
+                            # the tab is drawn again, so 📌 This plot as a
+                            # figure says which analysis it files into now
+                            s[f"_db_note_{kind}"] = (
+                                f"✅ Saved “{name}” in {cell}."
+                                + (f" {filed} figure"
+                                   f"{'s' if filed != 1 else ''} already "
+                                   "sent from it moved in with it."
+                                   if filed else "")
+                                + " Figures sent from it from now on are "
+                                  "filed with it.")
+                            app_rerun_here()
                         st.success(f"✅ Saved “{name}” in {cell}.")
                         if saved.get("folder_url"):
                             st.link_button("↗ Its folder in OneDrive",
@@ -37349,6 +37419,48 @@ def bt_shown_part(got):
     return frame, beats, window
 
 
+def bt_origin_of(sid):
+    """The saved analysis a signal belongs to, {} when it has none yet:
+    the analysis it was opened from, or the one it was last saved as."""
+    sets = st.session_state.get("_bt_sets") or {}
+    return dict((sets.get(sid) or {}).get("origin") or {})
+
+
+def bt_figure_made(sid, cell, item_id, title):
+    """A figure just sent from this signal, remembered for this session:
+    when the signal is saved as an analysis later, the figure is filed
+    with it, so the plot stays with the analysis it was made from."""
+    st.session_state.setdefault("_bt_figs_made", {}).setdefault(
+        str(sid), []).append((str(cell), str(item_id), str(title)))
+
+
+def bt_signal_saved(sid, cell, name, item_id, every=False):
+    """
+    A signal (or every signal on the tab) saved as an analysis: each one
+    remembers which analysis it is now, and the figures already sent from
+    it are filed with that analysis. -> how many figures were filed.
+    """
+    s = st.session_state
+    sets = s.get("_bt_sets") or {}
+    origin = {"cell": str(cell), "kind": "beats", "item_id": str(item_id),
+              "name": str(name), "group": bool(every)}
+    filed = 0
+    for k in (list(sets) if every else [str(sid)]):
+        if k in sets:
+            sets[k]["origin"] = dict(origin)
+        for fig_cell, fig_item, _title in list(
+                (s.get("_bt_figs_made") or {}).get(str(k)) or []):
+            link = {"of_item": origin["item_id"], "of_name": origin["name"],
+                    "of_cell": origin["cell"], "of_kind": "beats"}
+            try:
+                db_patch_item(fig_cell, "figure", fig_item, link)
+            except Exception:
+                continue
+            db_patch_cached(fig_cell, "figure", fig_item, link)
+            filed += 1
+    return filed
+
+
 def bt_to_cell_box(sid, got):
     """📌 This plot kept in a cell as a figure, ready for a paper: in any
     cell, with a tag for what it shows and the data of the part on the
@@ -37414,6 +37526,19 @@ def bt_to_cell_box(sid, got):
                        "kept.")
     st.caption(f"🔎 Showing x from {window}." if window
                else "Showing the whole recording.")
+    made_from = bt_origin_of(sid)
+    filed_with = db_figures_of(made_from.get("item_id"))
+    st.caption(
+        f"📊 It is filed with “{made_from['name']}”, the "
+        "analysis this signal is saved as, and opens beside it"
+        + (f" · 📌 already filed with it: "
+           + ", ".join(filed_with[:3])
+           + ("…" if len(filed_with) > 3 else "") if filed_with else "")
+        + "."
+        if made_from.get("item_id") else
+        "📊 Save this signal as an analysis (🗄 Cell "
+        "database, below) and every figure sent from it — these "
+        "included — is filed with that analysis.")
     if st.button(f"📌 Send it to {cell}", key=f"btb_tocell_{sid}",
                  type="primary", **STRETCH):
         title = (str(s.get(f"bt_figname_{sid}") or "").strip()
@@ -37437,14 +37562,25 @@ def bt_to_cell_box(sid, got):
         extra.update({"source": "💓 Beat analysis",
                       "file": bt_file_used(sid) or "", "tag": tag,
                       "window": window, "what": "A figure"})
+        # the analysis this plot was drawn from, so the two stay together
+        origin = bt_origin_of(sid)
+        if origin.get("item_id"):
+            extra.update({"of_item": str(origin["item_id"]),
+                          "of_name": str(origin.get("name") or ""),
+                          "of_cell": str(origin.get("cell") or ""),
+                          "of_kind": "beats"})
         try:
-            db_save_item("figure", lambda n, nt: (extra, files),
-                         cell, title, note,
-                         str(s.get("db_analyst") or ""))
+            made = db_save_item("figure", lambda n, nt: (extra, files),
+                                cell, title, note,
+                                str(s.get("db_analyst") or ""))
+            bt_figure_made(sid, cell, made.get("item_id") or "", title)
             st.success(f"✅ “{title}”"
                        + (f" ({tag})" if tag else "")
-                       + f" is on {cell}'s page (🗂 Cells), and can be a "
-                       "panel in 🖼 Figure for publication.")
+                       + f" is on {cell}'s page (🗂 Cells)"
+                       + (f", filed with “{origin['name']}”"
+                          if origin.get("item_id") else "")
+                       + ", and can be a panel in 🖼 Figure for "
+                         "publication.")
         except Exception as exc:
             st.error(f"Could not send it: {exc}")
 
@@ -44413,6 +44549,9 @@ def cells_figures(store, cell, rows):
     if not figs:
         return
     kept = s.setdefault("_cells_figs", {})
+    # the figures of one analysis stay together, newest analysis first
+    figs.sort(key=lambda r: (str(r.get("of_name") or "\uffff"),
+                             str(r.get("saved_at") or "")), reverse=True)
     first = s.pop("_cells_fig_open", None)
     if first:
         figs.sort(key=lambda r: str(r.get("item_id")) != first)
@@ -44448,10 +44587,13 @@ def cells_figures(store, cell, rows):
                 note = str(row.get("notes") or "")
                 if note not in ("", "nan"):
                     st.caption(note)
+                of_name = str(row.get("of_name") or "")
                 st.caption(f"From {row.get('source') or 'a tab'} · "
                            f"{str(row.get('saved_at'))[:16].replace('T', ' ')}"
                            + (f" · {pub_tag_of(row)}"
-                              if pub_tag_of(row) else ""))
+                              if pub_tag_of(row) else "")
+                           + (f" · 📊 of “{of_name}”"
+                              if of_name not in ("", "nan") else ""))
                 if str(row.get("source") or "") == "💓 Beat analysis":
                     st.button("✏️ Open in 💓 Beat analysis",
                               key=f"cellsfige_{item}", **STRETCH,
@@ -44765,7 +44907,7 @@ def cells_delete_box(cell):
                   on_click=lambda: s.pop("_cells_del", None))
 
 
-def cells_items_panel(cell, rows, title, key, empty):
+def cells_items_panel(cell, rows, title, key, empty, filed=None):
     """A cell's analyses (or plots), each with its tab, date and 📂 to put
     it back on its tab; ▶️ Load all puts back the newest of each tab."""
     h1, h2 = st.columns([1.4, 1], vertical_alignment="center")
@@ -44791,6 +44933,13 @@ def cells_items_panel(cell, rows, title, key, empty):
                        "data and every setting.")
         with i3:
             cells_rename_box(cell, kind, str(row.get("item_id")), row, key)
+        made = (filed or {}).get(str(row.get("item_id"))) or []
+        if made:
+            i1.caption("📌 " + (f"{len(made)} figures of it: "
+                                        if len(made) > 1 else "1 figure of "
+                                        "it: ")
+                       + ", ".join(str(m) for m in made[:3])
+                       + ("…" if len(made) > 3 else ""))
         i4.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
                   args=(cell, {"type": "item", "kind": kind,
                                "item_id": str(row.get("item_id")),
@@ -44907,13 +45056,19 @@ def cells_one(store, items):
         with st.container(border=True):
             cells_pictures_box(cell)
     st.markdown("#### What is in it")
+    # which figures were made from which analysis (📌 under it)
+    filed = {}
+    for r in rows:
+        of_item = str(r.get("of_item") or "")
+        if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
+            filed.setdefault(of_item, []).append(str(r.get("name") or ""))
     k1, k2, k3 = st.columns(3, gap="medium")
     with k1.container(border=True):
         cells_items_panel(cell, analyses, "🔬 Analyses, processed", "analyses",
                           "Your worked versions of the recordings (Beat "
                           "analysis, AFM output, force curves, Fourier…): "
                           "the baseline, peaks, beat types and marks by "
-                          "hand, as you left them.")
+                          "hand, as you left them.", filed=filed)
     with k2.container(border=True):
         cells_items_panel(cell, plots, "📈 Plots", "plots",
                           "Stack & compare, Series and 📊 Across cells "
@@ -45882,6 +46037,7 @@ with tab_across:
 # beats.csv each save holds, so the comparison is the saved numbers, not a
 # picture of them. Keys tc_* (what is chosen) and tcb_* (buttons).
 
+TC_PICKS = ("Two cells", "📌 Any plots, from any cells")
 TC_CHARTS = ("Peak by peak", "Every peak as a dot", "Mean ± SD")
 TC_DASHES = ("solid", "dash", "dot", "dashdot")
 
@@ -45906,30 +46062,88 @@ def tc_saved(kind="beats"):
     return out
 
 
-def tc_read(cell, item, label):
+def tc_choices(cells):
     """
-    The beats tables one saved 💓 Beat analysis holds, read from OneDrive
-    once: one, or one for each signal when several were saved together.
-    -> [(its name, the table)], or the error in words.
+    Everything in the database that can be compared peak by peak, from
+    every cell: each saved 💓 Beat analysis, and each figure sent to a
+    cell with its data (a zoomed-in peak, a tagged plot). One entry each,
+    newest first.
+    """
+    frame = db_items()
+    if frame is None or getattr(frame, "empty", True) \
+            or "kind" not in frame.columns:
+        return []
+    order = {c: n for n, c in enumerate(cells)}
+    out = []
+    for _, row in frame.iterrows():
+        kind, cell = str(row.get("kind")), str(row.get("cell"))
+        if kind not in ("beats", "figure"):
+            continue
+        if kind == "figure" and str(row.get("source") or "") \
+                != "💓 Beat analysis":
+            continue
+        name = str(row.get("name") or "")
+        when = str(row.get("saved_at") or "")[:16].replace("T", " ")
+        of_name = str(row.get("of_name") or "")
+        tag = str(row.get("tag") or "")
+        out.append({
+            "id": f"{cell}|{kind}|{row.get('item_id')}",
+            "cell": cell, "kind": kind, "item": str(row.get("item_id")),
+            "name": name, "when": when,
+            "group": f"{cell} · {name}",
+            "label": (f"{cell} · {name}"
+                      + (f" ({tag})" if kind == "figure" and tag
+                         not in ("", "nan") else "")
+                      + (f" — of “{of_name}”"
+                         if kind == "figure" and of_name not in ("", "nan")
+                         else "")
+                      + (f" · {when}" if when else ""))})
+    # newest first inside each cell, the cells in the order they are
+    # listed (the one being worked in first)
+    out.sort(key=lambda c: c["when"], reverse=True)
+    out.sort(key=lambda c: order.get(c["cell"], 99))
+    return out
+
+
+def tc_read(cell, kind, item, label):
+    """
+    The beats tables one saved item holds, read from OneDrive once: a
+    beat analysis’s own (one, or one for each signal when several were
+    saved together), or a figure’s — the beats of the part it shows
+    where it was sent with its data. -> [(its name, the table)], or why
+    it could not be read, in words.
     """
     s = st.session_state
     kept = s.setdefault("_tc_read", {})
-    key = (str(cell), str(item))
+    key = (str(cell), str(kind), str(item))
     if key in kept:
         return kept[key]
     store = cell_store()
+    wanted = (("shown_beats.csv", "beats.csv") if kind == "figure"
+              else ("beats.csv",))
     try:
-        files = [f for f in cells_item_files(store, cell, "beats", item)
-                 if str(f).endswith("beats.csv")] or ["beats.csv"]
+        try:
+            held = [str(f) for f in cells_item_files(store, cell, kind, item)]
+        except Exception:
+            held = []
+        paths = []
+        for name in wanted:
+            paths = [f for f in held
+                     if f == name or f.endswith(f"/{name}")]
+            if paths:
+                break
+        if not paths:
+            paths = [wanted[0]]
         out = []
-        for path in sorted(files):
+        for path in sorted(paths):
             table = pd.read_csv(io.BytesIO(cells_item_file(
-                store, cell, "beats", item, path)))
+                store, cell, kind, item, path)))
             inside = str(path).rsplit("/", 1)[0] if "/" in str(path) else ""
             out.append((f"{label} · {inside}" if inside else label, table))
-        kept[key] = out
+        kept[key] = out or ("nothing to read in it")
     except Exception as exc:
-        kept[key] = f"{exc}"
+        kept[key] = ("it was sent without its data"
+                     if kind == "figure" else f"{exc}")
     return kept[key]
 
 
@@ -45959,17 +46173,48 @@ def tc_side(which, saved, cells, labels):
                    format_func=lambda k: names.get(k, k),
                    help="The newest by itself. Several of them are pooled, "
                         "as one group on this side.")
-    return cell, [(k, str(names.get(k, k)).rsplit(" · ", 1)[0])
+    return cell, [{"cell": cell, "kind": "beats", "item": k,
+                   "name": str(names.get(k, k)).rsplit(" · ", 1)[0]}
                   for k in s[ikey] if k in ids]
 
 
-def tc_frames(cell, picked, label):
-    """Every peak of one side, each saved analysis a frame of its own
-    (the measures under the names used here, whatever the units).
+def tc_pick_any(choices):
+    """📌 Any plots, from any cells, each its own group: two cells, three
+    conditions, before and after in one cell, any mixture."""
+    s = st.session_state
+    ids = [c["id"] for c in choices]
+    labels = {c["id"]: c["label"] for c in choices}
+    picked = [k for k in (s.get("tc_any") or []) if k in ids]
+    if not picked:
+        # to start with: the newest of the first cell against the newest
+        # of the next one, so two cells are compared out of the box
+        whole = [c for c in choices if c["kind"] == "beats"] or choices
+        first = whole[0]
+        other = (next((c for c in whole if c["cell"] != first["cell"]), None)
+                 or next((c for c in choices
+                          if c["cell"] != first["cell"]), None)
+                 or (whole[1] if len(whole) > 1 else None))
+        picked = [first["id"]] + ([other["id"]] if other else [])
+    s["tc_any"] = picked
+    st.multiselect("Which plots — any cell, any analysis", ids,
+                   key="tc_any", format_func=lambda k: labels.get(k, k),
+                   max_selections=8,
+                   help="Every saved beat analysis, and every figure sent "
+                        "to a cell with its data. Each one picked is a "
+                        "group of its own in the charts, the table and "
+                        "the test.")
+    return [c for c in choices if c["id"] in (s.get("tc_any") or [])]
+
+
+def tc_frames(picked, label):
+    """Every peak of one side, each saved item a frame of its own (the
+    measures under the names used here, whatever the units).
     -> ([(name, rows)], {measure: unit}, [what could not be read])."""
     frames, units, failed = [], {}, []
-    for item, name in picked:
-        got = tc_read(cell, item, name)
+    for one in picked:
+        name = str(one.get("name") or "")
+        got = tc_read(one["cell"], one.get("kind") or "beats", one["item"],
+                      name)
         if isinstance(got, str):
             failed.append(f"{name}: {got[:90]}")
             continue
@@ -46003,14 +46248,25 @@ def tc_pair(every, groups, label):
 
 def tc_p(every, groups, label, paired):
     """p for one measure: Wilcoxon signed-rank where the beats pair up,
-    else Mann–Whitney U; nan when there is too little to test."""
+    Mann–Whitney U for two groups, Kruskal–Wallis for more; nan when
+    there is too little to test."""
     import warnings
 
     from scipy import stats
-    a = pd.to_numeric(every[every["Group"] == groups[0]][label],
-                      errors="coerce").dropna().to_numpy(float)
-    b = pd.to_numeric(every[every["Group"] == groups[1]][label],
-                      errors="coerce").dropna().to_numpy(float)
+    held = [pd.to_numeric(every[every["Group"] == g][label],
+                          errors="coerce").dropna().to_numpy(float)
+            for g in groups]
+    if len(groups) > 2:
+        enough = [v for v in held if v.size >= 2]
+        if len(enough) < 2:
+            return np.nan
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            try:
+                return float(stats.kruskal(*enough).pvalue)
+            except ValueError:
+                return np.nan
+    a, b = held[0], held[1]
     with warnings.catch_warnings(), np.errstate(all="ignore"):
         warnings.simplefilter("ignore")
         if paired:
@@ -46077,11 +46333,12 @@ def tc_measures(every, groups, units, paired):
             row[f"{group} SD"] = (float(values.std(ddof=1))
                                   if len(values) > 1 else np.nan)
             row[f"{group} peaks"] = int(len(values))
-        with np.errstate(all="ignore"):
-            row["Difference"] = row[f"{groups[1]} mean"] - \
-                row[f"{groups[0]} mean"]
-            row["Ratio"] = (row[f"{groups[1]} mean"]
-                            / row[f"{groups[0]} mean"])
+        if len(groups) == 2:
+            with np.errstate(all="ignore"):
+                row["Difference"] = row[f"{groups[1]} mean"] - \
+                    row[f"{groups[0]} mean"]
+                row["Ratio"] = (row[f"{groups[1]} mean"]
+                                / row[f"{groups[0]} mean"])
         row["p"] = tc_p(every, groups, label, paired)
         rows.append(row)
     return pd.DataFrame(rows)
@@ -46104,8 +46361,8 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
                     name=name if len(frames) > 1 else groups[which],
                     legendgroup=groups[which],
                     marker=dict(size=9, line=dict(width=1, color="white")),
-                    line=dict(width=2, color=CELL_COLORS[which],
-                              dash=TC_DASHES[n % len(TC_DASHES)]),
+                    line=dict(width=2, dash=TC_DASHES[n % len(TC_DASHES)],
+                              color=CELL_COLORS[which % len(CELL_COLORS)]),
                     hovertemplate=(f"{name}<br>beat %{{x}}<br>{what}: "
                                    f"%{{y:.4g}} {unit}<extra></extra>")))
         figure.update_layout(
@@ -46117,9 +46374,11 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
                                    errors="coerce").dropna()
             figure.add_trace(go.Box(
                 y=values, name=group, boxpoints="all", jitter=0.45,
-                pointpos=0, marker=dict(size=7, color=CELL_COLORS[which],
-                                        opacity=0.75),
-                line=dict(width=2, color=CELL_COLORS[which]),
+                pointpos=0, opacity=0.95,
+                marker=dict(size=7, opacity=0.75,
+                            color=CELL_COLORS[which % len(CELL_COLORS)]),
+                line=dict(width=2,
+                          color=CELL_COLORS[which % len(CELL_COLORS)]),
                 fillcolor="rgba(0,0,0,0)", boxmean="sd",
                 hovertemplate=(f"{group}<br>{what}: %{{y:.4g}} {unit}"
                                "<extra></extra>")))
@@ -46136,8 +46395,9 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
         figure.add_trace(go.Bar(
             x=shown, y=means,
             error_y=dict(type="data", array=errors, thickness=2, width=8),
-            marker=dict(color=[CELL_COLORS[0], CELL_COLORS[1]],
-                        line=dict(width=1, color="#333333")),
+            marker=dict(line=dict(width=1, color="#333333"),
+                        color=[CELL_COLORS[n % len(CELL_COLORS)]
+                               for n in range(len(groups))]),
             hovertemplate=f"%{{x}}<br>{what}: %{{y:.4g}} {unit}"
                           "<extra></extra>"))
         figure.update_layout(showlegend=False, bargap=0.55)
@@ -46148,6 +46408,14 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
         legend=dict(orientation="h", yanchor="bottom", y=1.02))
     bt_bold_axes(figure)
     return figure
+
+
+def tc_against(groups):
+    """“A against B”, or “A, B and C” for more than two."""
+    groups = [str(g) for g in groups]
+    if len(groups) == 2:
+        return f"{groups[0]} against {groups[1]}"
+    return ", ".join(groups[:-1]) + f" and {groups[-1]}" if groups else ""
 
 
 def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
@@ -46171,16 +46439,16 @@ def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
         st.selectbox("Into which cell", holds, key=into,
                      format_func=lambda c: labels.get(c, str(c)))
         st.text_input("Name", key=f"tc_name_{where}",
-                      placeholder=f"{groups[0]} against {groups[1]}, {what}")
+                      placeholder=f"{tc_against(groups)}, {what}")
         st.text_input("Note", key=f"tc_note_{where}",
                       placeholder="what it shows…")
         cell = str(s[into])
         if st.button(f"📌 Save it in {cell}", key=f"tcb_save_{where}",
                      type="primary", **STRETCH):
             title = (str(s.get(f"tc_name_{where}") or "").strip()
-                     or f"{groups[0]} against {groups[1]}, {what}")
+                     or f"{tc_against(groups)}, {what}")
             text = "\n".join(
-                [f"{what}: {groups[0]} against {groups[1]}", "",
+                [f"{what}: {tc_against(groups)}", "",
                  re.sub(r"\*\*", "", words or ""), "", line or ""])
             results = {}
             for group in groups:
@@ -46217,10 +46485,11 @@ def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
 
 def tc_tab():
     """
-    ⚖️ Two cells: a beat analysis saved in one cell against one saved in
-    another (or the same cell before and after), read straight out of the
-    database. Pick the two sides, then the measure: the peaks drawn, both
-    sides' numbers, the test, and every measure as one table.
+    ⚖️ Two cells: a beat analysis saved in one cell against one saved
+    in another (or the same cell before and after), read straight out of
+    the database — or 📌 any plots at all, picked one by one from any
+    cells, each its own group. Then the measure: the peaks drawn, every
+    group's numbers, the test, and every measure as one table.
     """
     s = st.session_state
     if cell_store() is None:
@@ -46242,43 +46511,80 @@ def tc_tab():
                 "listed here.", icon="⚖️")
         return
     st.caption("One beat analysis at a time: analyse it on 💓 Beat "
-               "analysis, save it in its cell, and fill the two sides "
-               "here. Nothing is opened again — the peaks come from what "
-               "was saved.")
+               "analysis, save it in its cell, and fill the sides here. "
+               "Nothing is opened again — the peaks come from what was "
+               "saved.")
     labels = {c: tc_cell_label(c) for c in cells}
-    left, right = st.columns(2, gap="medium")
-    with left:
-        with st.container(border=True):
-            cell_a, pick_a = tc_side(0, saved, cells, labels)
-    with right:
-        with st.container(border=True):
-            cell_b, pick_b = tc_side(1, saved, cells, labels)
-    if not pick_a or not pick_b:
-        st.caption("Choose a saved beat analysis on each side.")
-        return
-    same = cell_a == cell_b
-    groups = []
-    for cell, picked in ((cell_a, pick_a), (cell_b, pick_b)):
-        name = str(db_card(cell).get("name") or "").strip() or str(cell)
-        groups.append(f"{name} · {picked[0][1]}" if same else name)
     labels.setdefault(str(s.get("db_cell") or ""),
                       tc_cell_label(str(s.get("db_cell") or "")))
-    if groups[0] == groups[1]:
-        groups = [f"{groups[0]} (A)", f"{groups[1]} (B)"]
-    if [i for i, _ in pick_a] == [i for i, _ in pick_b]:
-        st.caption("⚠️ Both sides are the same analysis: choose "
-                   "another on one of them to have something to compare.")
+    s.setdefault("tc_how", TC_PICKS[0])
+    if s.get("tc_how") not in TC_PICKS:
+        s["tc_how"] = TC_PICKS[0]
+    st.segmented_control(
+        "How to choose them", TC_PICKS, key="tc_how",
+        help="Two cells: a cell on each side, with its own analyses. "
+             "📌 Any plots: every saved analysis and every figure "
+             "sent with its data, from every cell, each one a group of "
+             "its own.")
+    cell_a = cell_b = ""
+    if str(s["tc_how"]) == TC_PICKS[1]:
+        choices = tc_choices(cells)
+        if not choices:
+            st.caption("Nothing saved to pick from yet.")
+            return
+        with st.container(border=True):
+            picks = tc_pick_any(choices)
+        if len(picks) < 2:
+            st.caption("Pick at least two plots to compare.")
+            return
+        sets = [([one], one["group"]) for one in picks]
+        used = list(dict.fromkeys(one["cell"] for one in picks))
+        cell_a = used[0]
+        cell_b = used[1] if len(used) > 1 else used[0]
+        same = len(used) == 1
+    else:
+        left, right = st.columns(2, gap="medium")
+        with left:
+            with st.container(border=True):
+                cell_a, pick_a = tc_side(0, saved, cells, labels)
+        with right:
+            with st.container(border=True):
+                cell_b, pick_b = tc_side(1, saved, cells, labels)
+        if not pick_a or not pick_b:
+            st.caption("Choose a saved beat analysis on each side.")
+            return
+        same = cell_a == cell_b
+        names = []
+        for cell, picked in ((cell_a, pick_a), (cell_b, pick_b)):
+            named = str(db_card(cell).get("name") or "").strip() or str(cell)
+            names.append(f"{named} · {picked[0]['name']}" if same
+                         else named)
+        if names[0] == names[1]:
+            names = [f"{names[0]} (A)", f"{names[1]} (B)"]
+        if [p["item"] for p in pick_a] == [p["item"] for p in pick_b]:
+            st.caption("⚠️ Both sides are the same analysis: choose "
+                       "another on one of them to have something to "
+                       "compare.")
+        sets = [(pick_a, names[0]), (pick_b, names[1])]
+        used = list(dict.fromkeys([cell_a, cell_b]))
+    # each group's name is its own, whatever was picked
+    groups, seen = [], {}
+    for _, name in sets:
+        seen[name] = seen.get(name, 0) + 1
+        groups.append(f"{name} ({seen[name]})" if seen[name] > 1 else name)
     sides, units, failed = [], {}, []
-    for (cell, picked), label in zip(((cell_a, pick_a), (cell_b, pick_b)),
-                                     groups):
-        frames, found, bad = tc_frames(cell, picked, label)
-        sides.append((cell, frames))
+    for (picked, _), label in zip(sets, groups):
+        frames, found, bad = tc_frames(picked, label)
+        sides.append((label, frames))
         units.update({m: u for m, u in found.items() if m not in units})
         failed += bad
     if failed:
-        st.warning("Could not read: " + "; ".join(failed))
+        st.warning("Could not read: " + "; ".join(failed)
+                   + ". A figure holds its beats only when it was sent "
+                     "with its data (the tick under 📌 This plot as a "
+                     "figure).")
     if not all(frames for _, frames in sides):
-        st.caption("One of the sides holds no beats to compare.")
+        st.caption("One of them holds no beats to compare.")
         return
     every = pd.concat([rows for _, frames in sides for _, rows in frames],
                       ignore_index=True)
@@ -46313,7 +46619,8 @@ def tc_tab():
                         f"{values.std(ddof=1):.3g} ({len(values)} peaks)")
     if said:
         st.markdown(" · ".join(said) + (f" {unit}" if unit else ""))
-    paired = bool(same and tc_pair(every, groups, what)[0] is not None)
+    paired = bool(same and len(groups) == 2
+                  and tc_pair(every, groups, what)[0] is not None)
     words, line = xc_test(tc_points(every, groups, what, paired), what,
                           unit="beats")
     if words:
@@ -46324,17 +46631,20 @@ def tc_tab():
             "The same cell on both sides, so the beats are paired beat by "
             "beat (beat 3 against beat 3)."
             if paired else
-            "Two cells, so the peaks are compared as two groups. Beats of "
-            "one cell are not independent of each other: this says how "
-            "far apart these two recordings are, and a claim about the "
-            "conditions needs several cells (📊 Across cells).")
+            f"{len(groups)} plots, compared as {len(groups)} groups of "
+            "peaks. Beats of one recording are not independent of each "
+            "other: this says how far apart these recordings are, and a "
+            "claim about the conditions themselves needs several cells "
+            "(📊 Across cells).")
     wide = tc_wide(every, groups, what)
     table = tc_measures(every, groups, units, paired)
-    with st.expander(f"📋 Every measure, both sides ({len(table)} of them)",
-                     expanded=True):
+    with st.expander(f"📋 Every measure, side by side ({len(table)} of "
+                     "them)", expanded=True):
         st.dataframe(table.round(6), **STRETCH, hide_index=True)
         st.caption("p: " + ("Wilcoxon signed-rank, the beats paired"
-                            if paired else "Mann–Whitney U")
+                            if paired else "Mann–Whitney U"
+                            if len(groups) == 2 else "Kruskal–Wallis "
+                            f"over the {len(groups)} groups")
                    + ". One measure at a time, so with many measures read "
                      "p against the number of them (Holm) before claiming "
                      "any one of them.")
@@ -46350,25 +46660,25 @@ def tc_tab():
             + re.sub(r"[^A-Za-z0-9]+", "_", what).strip("_").lower()
             + ".csv", key="tcb_wide", **STRETCH)
         d3.download_button(
-            "💾 Every peak of both sides (CSV)",
+            "💾 Every peak of every plot (CSV)",
             every.to_csv(index=False).encode("utf-8"), mime="text/csv",
             file_name="two_cells_every_peak.csv", key="tcb_every",
             **STRETCH)
-    tc_save_box(figure, what, groups, [cell_a, cell_b], labels, wide, every,
+    tc_save_box(figure, what, groups, used, labels, wide, every,
                 table, words, line)
     # 🪞 symmetry gets its own pair of charts: beat by beat, and
     # over the recording (the user compares symmetry both ways)
     sym = bt_symmetry_pair(every, groups, units, "tc")
     if sym:
         shown, which = sym
-        tc_save_box(shown, which, groups, [cell_a, cell_b], labels,
+        tc_save_box(shown, which, groups, used, labels,
                     tc_wide(every, groups, which), every, table,
                     *xc_test(tc_points(every, groups, which, paired), which,
                              unit="beats"), where="sym")
 
 
 with tab_two:
-    section("Two cells, one saved beat analysis against another")
+    section("Two cells, or any plots you pick, compared peak by peak")
     app_fragment(tc_tab, key="tc_tab")()
 
 
@@ -47083,8 +47393,14 @@ def fdb_save_part(cell, who):
                                 shown, bt_analyse(shown), n, nt)),
                             came["cell"], came["name"], notes, who,
                             item_id=came["item_id"])
+                        filed = bt_signal_saved(
+                            shown, came["cell"], came["name"],
+                            came["item_id"], every=group)
                         st.success(f"✅ “{came['name']}” written again in "
-                                   f"{came['cell']}.")
+                                   f"{came['cell']}."
+                                   + (f" {filed} figure"
+                                      f"{'s' if filed != 1 else ''} filed "
+                                      "with it." if filed else ""))
                     except Exception as exc:
                         st.error(f"Could not save it: {exc}")
         if st.button(
@@ -47098,8 +47414,10 @@ def fdb_save_part(cell, who):
                      "comparisons). It opens again with all of them."):
             with st.spinner(f"Saving to {cell}…"):
                 try:
-                    db_save_item("beats", bt_db_package_all, cell, name,
-                                 notes, who)
+                    whole = db_save_item("beats", bt_db_package_all, cell,
+                                         name, notes, who)
+                    bt_signal_saved(None, cell, name,
+                                    whole.get("item_id") or "", every=True)
                     st.success(f"✅ Saved “{name}” in {cell}: {len(sets)} "
                                "signals and their figures.")
                 except Exception as exc:
@@ -47120,7 +47438,13 @@ def fdb_save_part(cell, who):
         with st.spinner(f"Saving to {cell}…"):
             try:
                 saved = db_save_item(kind, package, cell, name, notes, who)
-                st.success(f"✅ Saved “{name}” in {cell}.")
+                filed = (bt_signal_saved(s.get("bt_pick"), cell, name,
+                                         saved.get("item_id") or "")
+                         if kind == "beats" else 0)
+                st.success(f"✅ Saved “{name}” in {cell}."
+                           + (f" {filed} figure"
+                              f"{'s' if filed != 1 else ''} sent from it "
+                              "moved in with it." if filed else ""))
                 if str(saved.get("folder_url") or "").startswith("http"):
                     st.link_button("↗ Its folder in OneDrive",
                                    saved["folder_url"], **STRETCH)
@@ -47135,9 +47459,12 @@ def fdb_save_part(cell, who):
                 got = bt_analyse(sid)
                 if got is None:
                     raise RuntimeError("no two columns of numbers")
-                db_save_item("beats", lambda nm, nt, sid=sid, got=got:
-                             bt_db_package(sid, got, nm, nt),
-                             cell, label, notes, who)
+                made = db_save_item(
+                    "beats", lambda nm, nt, sid=sid, got=got:
+                    bt_db_package(sid, got, nm, nt),
+                    cell, label, notes, who)
+                bt_signal_saved(sid, cell, label,
+                                made.get("item_id") or "")
                 done.append(label)
             except Exception as exc:
                 failed.append(f"{label} ({exc})")
