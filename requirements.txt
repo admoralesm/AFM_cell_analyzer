@@ -17,3 +17,8 @@ scikit-learn
 streamlit-drawable-canvas>=0.9
 # Reading Asylum .ibw images (AFM images tab).
 igor2>=0.5
+# Pictures of the plots (📥 Make it and keep it on a saved figure, and
+# 🖼️ Prepare a PNG). Everything else works without it: the camera icon on
+# a chart saves a PNG in the browser, and plot.html keeps a figure sharp
+# at any size.
+kaleido>=0.2.1
