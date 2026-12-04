@@ -47432,7 +47432,8 @@ def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
 
 TC_MODES = ("🖼 Pictures", "📈 Beating profiles",
             "⚖️ Peak by peak")
-TC_PROFILE_WAYS = ("Over each other", "One above the other")
+TC_PROFILE_WAYS = ("Over each other", "One above the other",
+                   "🫀 The mean beat")
 
 
 def tc_pictures(cells, labels):
@@ -47581,6 +47582,113 @@ def tc_profile_reset(n, middle):
     s[f"tc_dx_{n}"] = 0.0
 
 
+def tc_zero_all(levels):
+    """Every plot's zero at once: as saved (0), or each one's median."""
+    st.session_state["_tc_zero_all"] = [float(v) for v in levels]
+
+
+def tc_mean_beat(x, y, when, before, after, points=240):
+    """
+    Every beat of a recording cut out around its own peak and laid on one
+    grid: (the grid, each beat as a row, the mean of them, their SD). The
+    mean beat is the shape the cell makes, and the SD how much that shape
+    wanders from beat to beat.
+    """
+    grid = np.linspace(-abs(before), abs(after), int(points))
+    first, last = float(np.nanmin(x)), float(np.nanmax(x))
+    cuts = []
+    for at in when:
+        at = float(at)
+        if not np.isfinite(at) or at - abs(before) < first \
+                or at + abs(after) > last:
+            continue
+        cuts.append(np.interp(grid + at, x, y))
+    if not cuts:
+        return grid, np.empty((0, grid.size)), None, None
+    stack = np.vstack(cuts)
+    spread = (stack.std(axis=0, ddof=1) if len(stack) > 1
+              else np.zeros(grid.size))
+    return grid, stack, stack.mean(axis=0), spread
+
+
+def tc_mean_beats(figure, beating, where, unit):
+    """
+    🫀 Every beat of each recording laid on top of itself, lined up on
+    its own peak: each beat faint behind (the later ones darker, so a
+    shape that drifts through the recording shows), the mean beat drawn
+    through them, and a band of ± one SD around it. The shape the cell
+    makes, and how much it wanders. -> a line about each recording.
+    """
+    s = st.session_state
+    gaps = [float(np.median(np.diff(sorted(when)))) for _n, _x, _y, _c, when
+            in beating if len(when) > 2]
+    usual = float(np.median(gaps)) if gaps else 1.0
+    s.setdefault("tc_before", round(0.35 * usual, 3))
+    s.setdefault("tc_after", round(0.75 * usual, 3))
+    s.setdefault("tc_everybeat", True)
+    m1, m2, m3 = st.columns(3, vertical_alignment="bottom")
+    m1.number_input("Before the peak, in s", min_value=0.0, step=0.01,
+                    format="%.4g", key="tc_before",
+                    help="How much of each beat to take before its peak.")
+    m2.number_input("After the peak, in s", min_value=0.01, step=0.01,
+                    format="%.4g", key="tc_after",
+                    help="And how much after it — far enough to take in "
+                         "the trough and the recovery.")
+    m3.toggle("Every beat behind the mean", key="tc_everybeat",
+              help="Each beat drawn faintly, the later ones darker: a "
+                   "shape that changes through the recording shows "
+                   "itself.")
+    before = float(s.get("tc_before") or 0.0)
+    after = float(s.get("tc_after") or 0.01)
+    said, kept = [], []
+    for n, (name, x, y, colour, when) in enumerate(beating):
+        grid, stack, mean, spread = tc_mean_beat(x, y, when, before, after)
+        if mean is None:
+            said.append(f"**{cells_md(name)}**: no whole beat fits in "
+                        "that window")
+            continue
+        if s.get("tc_everybeat"):
+            for k, one in enumerate(stack):
+                figure.add_trace(go.Scatter(
+                    x=grid, y=one, mode="lines", name=f"{name} · beat "
+                    f"{k + 1}", legendgroup=name, showlegend=False,
+                    opacity=0.12 + 0.33 * (k / max(len(stack) - 1, 1)),
+                    line=dict(width=1, color=colour), hoverinfo="skip"))
+        band = np.concatenate([mean + spread, (mean - spread)[::-1]])
+        fill = "rgba(128,128,128,0.18)"
+        with contextlib.suppress(Exception):
+            fill = _rgba(colour, 0.18)
+        figure.add_trace(go.Scatter(
+            x=np.concatenate([grid, grid[::-1]]), y=band, fill="toself",
+            fillcolor=fill, line=dict(width=0), hoverinfo="skip",
+            name=f"{name} ± SD", legendgroup=name, showlegend=False))
+        where[len(figure.data)] = (n, name, float(
+            st.session_state.get(f"tc_zv_{n}") or 0.0))
+        figure.add_trace(go.Scatter(
+            x=grid, y=mean, mode="lines", name=name, legendgroup=name,
+            line=dict(width=3, color=colour),
+            hovertemplate=f"{name}<br>%{{x:.4g}} s from the peak<br>"
+                          "%{y:.4g}<extra></extra>"))
+        kept.append(pd.DataFrame({
+            "Which": name, "From the peak (s)": grid, "Mean": mean,
+            "SD": spread, "Beats": len(stack)}))
+        wander = float(np.nanmean(spread)) if spread is not None else np.nan
+        high = float(np.nanmax(np.abs(mean))) if mean.size else np.nan
+        plain = re.search(r"\(([^)]+)\)", str(unit))
+        said.append(
+            f"**{cells_md(name)}**: {len(stack)} beats averaged · it "
+            f"wanders {bta.pretty(wander, 3)}"
+            f"{' ' + plain.group(1) if plain else ''} from the mean shape"
+            + (f" ({100 * wander / high:.0f}% of its height)"
+               if np.isfinite(high) and high else ""))
+    if said:
+        st.caption("The mean beat of each recording, lined up on the "
+                   "peak. The band is ± one SD of the beats about it.")
+    s["_tc_mean_table"] = (pd.concat(kept, ignore_index=True) if kept
+                           else None)
+    return said
+
+
 def tc_profiles(sets, groups, used, labels):
     """
     📈 The beating profiles themselves, one against the other: the
@@ -47611,32 +47719,29 @@ def tc_profiles(sets, groups, used, labels):
     pending = s.pop("_tc_zero_pending", None)
     if pending is not None:
         s[f"tc_zv_{pending[0]}"] = float(pending[1])
+    for n, level in enumerate(s.pop("_tc_zero_all", []) or []):
+        s[f"tc_zv_{n}"] = float(level)
     s.setdefault("tc_way", TC_PROFILE_WAYS[0])
-    s.setdefault("tc_zeroway", TC_ZEROS[0])
     s.setdefault("tc_start", True)
     s.setdefault("tc_peaks", True)
-    w1, w2 = st.columns([2, 2], vertical_alignment="bottom")
+    w1, w2, w3 = st.columns([2.4, 1, 1], vertical_alignment="bottom")
     w1.segmented_control("How to draw them", TC_PROFILE_WAYS, key="tc_way",
                          help="Over each other to see the shapes together; "
-                              "one above the other to follow each one.")
-    w2.segmented_control(
-        "The zero", TC_ZEROS, key="tc_zeroway",
-        help="As saved keeps each recording's own level. Median puts each "
-             "one's resting level at 0. 🎯 Click a level takes the zero "
-             "from where you click on that recording — click again to "
-             "move it.")
-    w3, w4 = st.columns(2, vertical_alignment="bottom")
-    w3.toggle("Start each at 0 s", key="tc_start",
+                              "one above the other to follow each one; "
+                              "🫀 the mean beat lays every beat of each "
+                              "recording on top of itself.")
+    w2.toggle("Start each at 0 s", key="tc_start",
               help="Each recording drawn from its own beginning, so they "
                    "line up however long after the start they were "
                    "taken.")
-    w4.toggle("The peaks as saved", key="tc_peaks",
+    w3.toggle("The peaks as saved", key="tc_peaks",
               help="Every peak where it was marked on 💓 Beat analysis, "
                    "the ones left out by hand already gone.")
-    clicking = str(s["tc_zeroway"]) == TC_ZEROS[2]
     stacked = str(s["tc_way"]) == TC_PROFILE_WAYS[1]
-    # each plot's own zero and how far it is slid along, typed here and
-    # set by clicking the plot itself
+    averaged = str(s["tc_way"]) == TC_PROFILE_WAYS[2]
+    # each plot's own zero and how far it is slid along: typed here, or
+    # taken from a click on the plot itself. Always live — the two
+    # buttons only fill the boxes in.
     middles, spans = [], []
     for _name, frame in signals:
         when, value = tc_profile_axes(frame)
@@ -47645,32 +47750,46 @@ def tc_profiles(sets, groups, used, labels):
         got = pd.to_numeric(frame[when], errors="coerce") if when else None
         spans.append(float(got.max() - got.min()) if got is not None
                      and len(got) else 1.0)
-    with st.expander("⇄ Each plot: its zero, and where it sits",
-                     expanded=clicking):
+    with st.container(border=True):
+        z1, z2, z3 = st.columns([2, 1.2, 1.2],
+                                vertical_alignment="bottom")
+        z1.markdown("**⇄ Each plot: its zero, and where it sits**")
+        z2.button("As saved", key="tcb_zero_saved", **STRETCH,
+                  help="Every zero back to 0: each recording at the level "
+                       "it was saved at.",
+                  on_click=tc_zero_all, args=([0.0] * len(signals),))
+        z3.button("Median at 0", key="tcb_zero_median", **STRETCH,
+                  help="Each recording's own resting level as its zero.",
+                  on_click=tc_zero_all, args=(middles,))
         for n, (name, _frame) in enumerate(signals):
             e1, e2, e3, e4 = st.columns([3, 2, 2, 1],
                                         vertical_alignment="bottom")
             e1.markdown(f"**{cells_md(name)}**")
             step = max(abs(middles[n]), 1e-9) / 20.0 or 0.001
-            s.setdefault(f"tc_zv_{n}", float(middles[n]))
+            s.setdefault(f"tc_zv_{n}", 0.0)
+            shown = "visible" if n == 0 else "collapsed"
             e2.number_input("Its zero", key=f"tc_zv_{n}", step=step,
-                            format="%.6g", disabled=not clicking,
-                            help="The height that counts as 0. Click the "
-                                 "plot to take it from there, or type it.")
+                            format="%.6g", label_visibility=shown,
+                            help="The height that counts as 0 for this "
+                                 "one. Type it, or click the plot and the "
+                                 "height clicked lands here.")
             s.setdefault(f"tc_dx_{n}", 0.0)
             e3.number_input("Slide it, in s", key=f"tc_dx_{n}",
                             step=round(spans[n] / 40.0, 4) or 0.01,
-                            format="%.4g",
+                            format="%.4g", label_visibility=shown,
                             help="Left or right along the time axis, to "
                                  "lay one beat over another.")
             e4.button("↺", key=f"tcb_reset_{n}", **STRETCH,
                       help="Its zero and its place back as they were.",
-                      on_click=tc_profile_reset, args=(n, middles[n]))
+                      on_click=tc_profile_reset, args=(n, 0.0))
+        st.caption("🎯 Click a point on a recording and its height "
+                   "becomes that plot's zero — the box above fills in, and "
+                   "can be typed over.")
     figure = (make_subplots(rows=len(signals), cols=1, shared_xaxes=True,
                             vertical_spacing=0.04,
                             subplot_titles=[n for n, _ in signals])
               if stacked else go.Figure())
-    said, unit, rows, where, zeros = [], "", [], {}, {}
+    said, unit, rows, where, zeros, beating = [], "", [], {}, {}, []
     for n, (name, frame) in enumerate(signals):
         when, value = tc_profile_axes(frame)
         if when is None or value is None:
@@ -47681,12 +47800,11 @@ def tc_profiles(sets, groups, used, labels):
         if s.get("tc_start"):
             x = x - float(np.nanmin(x))
         middle = float(np.nanmedian(y))
-        zero = (0.0 if str(s["tc_zeroway"]) == TC_ZEROS[0]
-                else float(s.get(f"tc_zv_{n}", middle)) if clicking
-                else middle)
-        zeros[name] = float(zero)
+        zero = float(s.get(f"tc_zv_{n}") or 0.0)
+        slid = float(s.get(f"tc_dx_{n}") or 0.0)
+        zeros[name] = zero
         y = y - zero
-        x = x - float(s.get(f"tc_dx_{n}") or 0.0)
+        x = x - slid
         unit = unit or str(value)
         colour = tc_colour("prof", n)
         where[len(figure.data)] = (n, name, zero)
@@ -47695,13 +47813,16 @@ def tc_profiles(sets, groups, used, labels):
                            hovertemplate=f"{name}<br>%{{x:.4g}}<br>"
                                          "%{y:.4g}<extra></extra>")
         panel = {"row": n + 1, "col": 1} if stacked else {}
-        figure.add_trace(trace, **panel)
+        if not averaged:
+            figure.add_trace(trace, **panel)
         if stacked:
             figure.update_yaxes(title_text=str(value), **panel)
         mine = peaks.get(name) or {}
-        shift = float(np.nanmin(pd.to_numeric(frame[when],
-                                              errors="coerce"))) \
-            if s.get("tc_start") else 0.0
+        shift = (float(np.nanmin(pd.to_numeric(frame[when],
+                                               errors="coerce")))
+                 if s.get("tc_start") else 0.0) + slid
+        beating.append((name, x, y, colour,
+                        [float(v) - shift for v in (mine.get("up") or [])]))
         ups = downs = None
         for which, shape, tint in (("up", "triangle-up", "#2ca02c"),
                                    ("down", "triangle-down", "#9467bd")):
@@ -47711,7 +47832,7 @@ def tc_profiles(sets, groups, used, labels):
                 ups = high
             else:
                 downs = high
-            if s.get("tc_peaks") and at.size:
+            if s.get("tc_peaks") and at.size and not averaged:
                 where[len(figure.data)] = (n, name, zero)  # these too
                 figure.add_trace(go.Scatter(
                     x=at, y=high, mode="markers", name=f"{name}, {which}",
@@ -47740,6 +47861,9 @@ def tc_profiles(sets, groups, used, labels):
                         and float(np.nanmean(downs)) else np.nan),
             "Above the zero": (above / (above + below)
                                if above + below else np.nan)})
+    shapes = []
+    if averaged:
+        shapes = tc_mean_beats(figure, beating, where, unit)
     figure.update_layout(
         template="plotly_white",
         height=int(s.get("tc_height", 420)) * (len(signals) if stacked
@@ -47747,45 +47871,42 @@ def tc_profiles(sets, groups, used, labels):
         margin=dict(l=10, r=10, t=40 if stacked else 10, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.02),
         showlegend=not stacked)
-    figure.update_xaxes(title_text="Time (s)",
-                        **({"row": len(signals), "col": 1} if stacked
-                           else {}))
+    figure.update_xaxes(
+        title_text="From the peak (s)" if averaged else "Time (s)",
+        **({"row": len(signals), "col": 1} if stacked else {}))
     if not stacked:
         figure.update_yaxes(title_text=unit)
-    if str(s["tc_zeroway"]) != TC_ZEROS[0]:
+    if any(zeros.values()) or averaged:
         figure.add_hline(y=0, line_width=1, line_dash="dot",
                          line_color="#888888")
     bt_bold_axes(figure)
     figure, drawn = tc_tune_box("prof", figure,
                                 groups=[n for n, _ in signals])
-    if clicking:
-        st.caption("🎯 Click a point on a recording: that height becomes "
-                   "its zero. Click another to move it.")
-        figure.update_layout(clickmode="event+select", dragmode="zoom")
-        event = st.plotly_chart(figure, **drawn, theme=None,
-                                on_select="rerun", selection_mode="points",
-                                key=f"tcf_prof_{stacked}_click",
-                                config={"displaylogo": False})
-        points = []
-        with contextlib.suppress(Exception):
-            points = list(event.selection.points or [])
-        if points:
-            hit = points[-1]
-            # the click stays in the chart's state, so it is acted on
-            # once: the same mark again would move the zero every run
-            mark = (int(hit.get("curve_number") or 0),
-                    float(hit.get("x") or 0.0), float(hit.get("y") or 0.0))
-            which, name, zero = where.get(mark[0], (None, None, 0.0))
-            if which is not None and s.get("_tc_click_last") != mark:
-                s["_tc_click_last"] = mark
-                s["_tc_zero_pending"] = (which, zero + mark[2])
-                app_rerun_here()
-    else:
-        st.plotly_chart(figure, **drawn, key=f"tcf_prof_{stacked}",
-                        config={"displaylogo": False})
-    if said:
+    # a click on any of it sets that plot's zero (the box above fills in)
+    figure.update_layout(clickmode="event+select", dragmode="zoom")
+    event = st.plotly_chart(figure, **drawn, theme=None,
+                            on_select="rerun", selection_mode="points",
+                            key=f"tcf_prof_{stacked}_{averaged}",
+                            config={"displaylogo": False})
+    points = []
+    with contextlib.suppress(Exception):
+        points = list(event.selection.points or [])
+    if points:
+        hit = points[-1]
+        # the click stays in the chart's state, so it is acted on once:
+        # the same mark again would move the zero every run
+        mark = (int(hit.get("curve_number") or 0),
+                float(hit.get("x") or 0.0), float(hit.get("y") or 0.0))
+        which, name, zero = where.get(mark[0], (None, None, 0.0))
+        if which is not None and s.get("_tc_click_last") != mark:
+            s["_tc_click_last"] = mark
+            s["_tc_zero_pending"] = (which, zero + mark[2])
+            app_rerun_here()
+    if shapes:
+        st.markdown(" · ".join(shapes))
+    elif said:
         st.markdown(" · ".join(said))
-    if rows and s.get("tc_peaks"):
+    if rows and s.get("tc_peaks") and not averaged:
         with st.container(border=True):
             st.markdown("#### ↕ Positive against negative, from this zero")
             st.dataframe(pd.DataFrame(rows).round(6), **STRETCH,
@@ -47803,12 +47924,16 @@ def tc_profiles(sets, groups, used, labels):
     if rows:
         files["positive_against_negative.csv"] = pd.DataFrame(
             rows).to_csv(index=False)
+    shaped = s.get("_tc_mean_table") if averaged else None
+    if shaped is not None and not shaped.empty:
+        files["mean_beats.csv"] = shaped.to_csv(index=False)
     tc_keep_box(figure, f"{tc_against(groups)}, the profiles", used, labels,
                 "prof", files,
                 {"source": "⚖️ Two cells", "tag": "📈 Profiles",
                  "what": "A comparison", "plots": list(groups),
                  "cells": list(used), "measure": "the recordings",
-                 "zero": str(s["tc_zeroway"]),
+                 "zero": ("the mean beat" if averaged else
+                          "typed or clicked"),
                  # the zero each one was drawn from, so the figure says
                  # what its 0 means wherever it is opened
                  "results": {f"Zero — {name}": float(level)
