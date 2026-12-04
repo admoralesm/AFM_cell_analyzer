@@ -12431,8 +12431,23 @@ def cells_fig_look(figure, look):
     figure.update_layout(showlegend=bool(look.get("legend", True)))
     if look.get("template"):
         figure.update_layout(template=look["template"])
+    written = {}
     if look.get("font"):
-        figure.update_layout(font=dict(size=int(look["font"])))
+        written["size"] = int(look["font"])
+    if look.get("family"):
+        written["family"] = str(look["family"])
+    if written:
+        figure.update_layout(font=written)
+    if "bold_axes" in look:
+        for axis in ("xaxis", "yaxis", "xaxis2", "yaxis2"):
+            held = getattr(figure.layout, axis, None)
+            said = str(getattr(getattr(held, "title", None), "text", "")
+                       or "")
+            if not said:
+                continue
+            plain = re.sub(r"</?b>", "", said)
+            figure.update_layout(**{axis: {"title": {
+                "text": f"<b>{plain}</b>" if look["bold_axes"] else plain}}})
     if look.get("height"):
         figure.update_layout(height=int(look["height"]))
     if look.get("width"):
@@ -12551,6 +12566,9 @@ def cells_fig_picture(cell, kind, item, where, title):
 CELLS_FIG_LOOKS = {"Plain white": "simple_white", "White": "plotly_white",
                    "Grid": "plotly", "Dark": "plotly_dark",
                    "As it is": ""}
+# what a figure can be written in (the first keeps what it has)
+TC_FONTS = ("As it is", "Arial", "Helvetica", "Times New Roman", "Georgia",
+            "Courier New", "Verdana")
 
 
 # ---- 🖼 the Figures folder (beside the cells), kept early so a
@@ -12650,7 +12668,9 @@ def tc_tune_box(where, figure, inside=None, groups=(), wide=0, tint=None):
     tint = tint or where
     for name, value in (("title", ""), ("x", ""), ("y", ""), ("x0", ""),
                         ("x1", ""), ("y0", ""), ("y1", ""),
-                        ("style", "As it is"), ("font", 14), ("w", 0)):
+                        ("style", "As it is"), ("font", 14), ("w", 0),
+                        ("family", TC_FONTS[0]), ("boldtitle", True),
+                        ("boldaxes", True)):
         s.setdefault(key(name), value)
     s.setdefault(key("h"), int(getattr(figure.layout, "height", None) or 420))
     s.setdefault(key("grid"),
@@ -12676,6 +12696,12 @@ def tc_tune_box(where, figure, inside=None, groups=(), wide=0, tint=None):
             b1.selectbox("Style", list(CELLS_FIG_LOOKS), key=key("style"))
             b2.number_input("Writing, in points", min_value=8,
                             max_value=36, step=1, key=key("font"))
+            b3, b4 = st.columns([2, 2], vertical_alignment="bottom")
+            b3.selectbox("The lettering", TC_FONTS, key=key("family"),
+                         help="The family the whole figure is written in.")
+            with b4:
+                st.checkbox("Bold the title", key=key("boldtitle"))
+                st.checkbox("Bold the axis titles", key=key("boldaxes"))
             c1, c2 = st.columns(2)
             c1.number_input("How tall, in pixels", min_value=200,
                             max_value=1400, step=20, key=key("h"))
@@ -12723,6 +12749,9 @@ def tc_tune_box(where, figure, inside=None, groups=(), wide=0, tint=None):
         "legend": s.get(key("legend"), True),
         "template": CELLS_FIG_LOOKS.get(str(s.get(key("style")) or ""), ""),
         "font": s.get(key("font")), "height": s.get(key("h")),
+        "family": ("" if str(s.get(key("family"))) == TC_FONTS[0]
+                   else str(s.get(key("family")))),
+        "bold_axes": bool(s.get(key("boldaxes"), True)),
         # typed here, else the width this kind of chart suggests (a few
         # boxes side by side), else the page's own
         "width": int(s.get(key("w")) or 0) or int(wide or 0)})
@@ -12755,9 +12784,10 @@ def tc_tune_box(where, figure, inside=None, groups=(), wide=0, tint=None):
                                                        1))
     title = str(s.get(key("title")) or "").strip()
     if title:
-        figure.update_layout(title=dict(text=title, x=0.5,
-                                        xanchor="center"),
-                             margin=dict(t=60))
+        figure.update_layout(
+            title=dict(text=f"<b>{title}</b>"
+                       if s.get(key("boldtitle"), True) else title,
+                       x=0.5, xanchor="center"), margin=dict(t=60))
     return figure, (HUG if (int(s.get(key("w")) or 0) or int(wide or 0))
                     else STRETCH)
 
@@ -41704,10 +41734,23 @@ def bt_one_beat_box(sid, got):
                                   "other, the beat is symmetric.")
         n = int(s[key])
         beat = next((b for b in beats if int(b["n"]) == n), beats[0])
-        st.plotly_chart(bt_one_beat_figure(got, beat,
-                                           str(s[f"bt_onemir_{sid}"])),
-                        **STRETCH, key=f"btf_one_{sid}_{n}",
-                        config={"displaylogo": False})
+        q1, q2 = st.columns([3, 2], vertical_alignment="bottom")
+        s.setdefault(f"bt_onew_{sid}", 560)
+        q1.slider("How wide the beat is drawn, in pixels", min_value=0,
+                  max_value=1600, step=20, key=f"bt_onew_{sid}",
+                  help="One beat on a page-wide plot is a flat line: this "
+                       "fits the drawing to the beat. 0 fits the page.")
+        s.setdefault(f"bt_onemarks_{sid}", True)
+        q2.toggle("↔ Its length and ↕ its height", key=f"bt_onemarks_{sid}",
+                  help="Drawn on the beat itself: a line across its foot "
+                       "with how long it is, and one up its middle with "
+                       "how high.")
+        wide = int(s.get(f"bt_onew_{sid}") or 0)
+        st.plotly_chart(bt_one_beat_figure(
+            got, beat, str(s[f"bt_onemir_{sid}"]),
+            marks=bool(s.get(f"bt_onemarks_{sid}")), wide=wide),
+            **(HUG if wide else STRETCH), key=f"btf_one_{sid}_{n}",
+            config={"displaylogo": False})
         mine = rows[pd.to_numeric(rows["Beat"], errors="coerce") == n]
         row = mine.iloc[0].to_dict() if not mine.empty else {}
         shown = ("Height (positive peak)", "Depth (negative peak)",
@@ -41764,11 +41807,31 @@ def bt_one_beat_zoom(got, beat):
     s["bt_xmax"] = min(float(beat["end"]) + pad, float(x.max()))
 
 
-def bt_one_beat_figure(got, beat, mirror):
-    """One beat drawn on its own: the signal through it, the baseline, its
-    peak and its trough marked, and — asked for — the beat mirrored about
-    its peak (T) or turned half around about where it crosses the
-    baseline (TS) over it."""
+def bt_measure_marks(figure, x0, x1, base, top, said_long, said_high,
+                     colour="#444444"):
+    """↔ How long the peak is and ↕ how high, drawn on it: a line across
+    its foot with its length, and one up its middle with its height."""
+    middle = (float(x0) + float(x1)) / 2.0
+    figure.add_shape(type="line", x0=x0, x1=x1, y0=base, y1=base,
+                     line=dict(width=1.5, color=colour, dash="dot"))
+    paper = "rgba(255,255,255,0.75)"
+    figure.add_annotation(x=middle, y=base, text=said_long, showarrow=False,
+                          yshift=-15, bgcolor=paper, borderpad=2,
+                          font=dict(size=11, color=colour))
+    figure.add_shape(type="line", x0=middle, x1=middle, y0=base, y1=top,
+                     line=dict(width=1.5, color=colour, dash="dot"))
+    figure.add_annotation(x=middle, y=(float(base) + float(top)) / 2.0,
+                          text=said_high, showarrow=False, xshift=38,
+                          bgcolor=paper, borderpad=2,
+                          font=dict(size=11, color=colour))
+
+
+def bt_one_beat_figure(got, beat, mirror, marks=True, wide=0):
+    """One beat drawn on its own, fitted to the beat and not stretched
+    across the page: the signal through it, the baseline, its peak and
+    its trough marked, how long and how high it is, and — asked for — the
+    beat mirrored about its peak (T) or turned half around about where it
+    crosses the baseline (TS) over it."""
     x = np.asarray(got["x"], float)
     y = np.asarray(got["y"], float)
     # a flat baseline is one number, a fitted one a line of them
@@ -41822,11 +41885,25 @@ def bt_one_beat_figure(got, beat, mirror):
             name=name, marker=dict(size=13, color=colour, symbol="diamond",
                                    line=dict(width=1.5, color="white")),
             hovertemplate=f"{name} %{{x:.4g}}<br>%{{y:.4g}}<extra></extra>"))
+    if marks and beat.get("pos"):
+        event = beat["pos"]
+        at = float(event["peak_x"])
+        foot = float(np.interp(at, x, base))
+        top = float(np.interp(at, x, y))
+        unit = str(got.get("y_unit") or "")
+        xu = str(got.get("x_unit") or "s")
+        bt_measure_marks(
+            figure, float(event["start"]), float(event["end"]), foot, top,
+            f"↔ {bta.pretty(float(event['end']) - float(event['start']), 3)}"
+            f" {xu}".rstrip(),
+            f"↕ {bta.pretty(abs(top - foot), 3)} {unit}".rstrip())
     figure.update_layout(
         template="plotly_white", height=300,
-        margin=dict(l=10, r=10, t=10, b=10),
+        margin=dict(l=10, r=10, t=10, b=30),
         xaxis_title=got.get("xcol") or "Time", yaxis_title=bt_y_title(got),
         legend=dict(orientation="h", yanchor="bottom", y=1.02))
+    if wide:
+        figure.update_layout(width=int(wide))
     bt_bold_axes(figure)
     return figure
 
@@ -46941,6 +47018,8 @@ with tab_across:
 TC_PICKS = ("Two cells", "📌 Any plots, from any cells")
 TC_DOTS = ("Box and dots", "Box", "Dots", "Violin",
            "Dots with mean ± SD")
+TC_DOTWHERE = ("Beside it", "On it", "In front")
+TC_BOXMEAN = ("Quartiles", "With the mean", "Mean ± SD")
 TC_CHARTS = ("Peak by peak", "Every peak as a dot", "Mean ± SD")
 TC_DASHES = ("solid", "dash", "dot", "dashdot")
 
@@ -47278,6 +47357,13 @@ def tc_figure(sides, groups, every, what, unit, units, how, across,
         fat = float(s.get("tc_boxw") or 0.5)
         dot = int(s.get("tc_dotsize") or 7)
         solid = bool(s.get("tc_fill"))
+        thick = float(s.get("tc_boxline") or 2.0)
+        beside = {TC_DOTWHERE[0]: -1.6, TC_DOTWHERE[1]: 0.0,
+                  TC_DOTWHERE[2]: 1.4}.get(
+                      str(s.get("tc_dotwhere") or ""), -1.6)
+        middle = {TC_BOXMEAN[0]: False, TC_BOXMEAN[1]: True,
+                  TC_BOXMEAN[2]: "sd"}.get(
+                      str(s.get("tc_boxmean") or ""), "sd")
         for which, group in enumerate(groups):
             values = pd.to_numeric(every[every["Group"] == group][what],
                                    errors="coerce").dropna()
@@ -47293,10 +47379,10 @@ def tc_figure(sides, groups, every, what, unit, units, how, across,
             if shape == TC_DOTS[3]:                       # violin
                 figure.add_trace(go.Violin(
                     y=values, name=group, points="all", jitter=0.45,
-                    pointpos=0, meanline_visible=True, box_visible=True,
-                    width=fat, marker=spots,
-                    line=dict(width=2, color=colour), fillcolor=inside,
-                    hovertemplate=hover))
+                    pointpos=beside, box_visible=True, width=fat,
+                    meanline_visible=middle is not False, marker=spots,
+                    line=dict(width=thick, color=colour),
+                    fillcolor=inside, hovertemplate=hover))
             elif shape == TC_DOTS[4]:                     # dots, mean ± SD
                 spread = float(values.std(ddof=1)) if len(values) > 1 else 0
                 figure.add_trace(go.Box(
@@ -47320,9 +47406,10 @@ def tc_figure(sides, groups, every, what, unit, units, how, across,
                 figure.add_trace(go.Box(                  # without them
                     y=values, name=group,
                     boxpoints="all" if shape == TC_DOTS[0] else False,
-                    jitter=0.45, pointpos=0, opacity=0.95, marker=spots,
-                    width=fat, line=dict(width=2, color=colour),
-                    fillcolor=inside, boxmean="sd", hovertemplate=hover))
+                    jitter=0.45, pointpos=beside, opacity=0.95,
+                    marker=spots, width=fat, boxmean=middle,
+                    line=dict(width=thick, color=colour),
+                    fillcolor=inside, hovertemplate=hover))
         figure.update_layout(showlegend=False)
     else:
         means, errors, shown = [], [], []
@@ -47739,6 +47826,17 @@ def tc_one_peak(beating, peaks, unit):
                   help="The peak laid back to front over itself about its "
                        "own top: where the two lines sit on each other, "
                        "it is symmetric.")
+        q1, q2 = st.columns([3, 2], vertical_alignment="bottom")
+        s.setdefault("tc_pk_wide", 560)
+        q1.slider("How wide the peak is drawn, in pixels", min_value=0,
+                  max_value=1600, step=20, key="tc_pk_wide",
+                  help="One peak across a whole page is a flat line: this "
+                       "fits the drawing to the peak. 0 fits the page.")
+        s.setdefault("tc_pk_marks", True)
+        q2.toggle("↔ Its length and ↕ its height", key="tc_pk_marks",
+                  help="Drawn on the peak itself: a line across its foot "
+                       "with how long it is, and one up its middle with "
+                       "how high.")
         k = int(s["tc_pk_n"]) - 1
         at = held[k]
         before = float(s.get("tc_before") or 0.0) or 0.3
@@ -47762,14 +47860,27 @@ def tc_one_peak(beating, peaks, unit):
                          line_color="#888888")
         figure.add_hline(y=0, line_width=1, line_dash="dot",
                          line_color="#888888")
+        if s.get("tc_pk_marks"):
+            low, high, top = tc_peak_foot(x, y, at)
+            if low is not None:
+                plain = re.search(r"\(([^)]+)\)", str(unit))
+                bt_measure_marks(
+                    figure, low - at, high - at, 0.0, top,
+                    f"↔ {bta.pretty(high - low, 3)} s",
+                    f"↕ {bta.pretty(top, 3)}"
+                    f"{' ' + plain.group(1) if plain else ''}")
         figure.update_layout(
             template="plotly_white", height=300,
-            margin=dict(l=10, r=10, t=10, b=10),
+            margin=dict(l=10, r=10, t=10, b=30),
             xaxis_title="From the top of the peak (s)",
             yaxis_title=str(unit),
             legend=dict(orientation="h", yanchor="bottom", y=1.02))
+        wide = int(s.get("tc_pk_wide") or 0)
+        if wide:
+            figure.update_layout(width=wide)
         bt_bold_axes(figure)
-        st.plotly_chart(figure, **STRETCH, key=f"tcf_pk_{which}_{k}",
+        st.plotly_chart(figure, **(HUG if wide else STRETCH),
+                        key=f"tcf_pk_{which}_{k}",
                         config={"displaylogo": False})
         table = (peaks.get(which) or {}).get("table")
         row = {}
@@ -47805,6 +47916,25 @@ def tc_one_peak(beating, peaks, unit):
         st.caption("Measured on 💓 Beat analysis when it was saved, so "
                    "the numbers are the ones behind the comparison. The "
                    "window is the one set above.")
+
+
+def tc_peak_foot(x, y, at):
+    """Where one peak leaves the zero and comes back to it, and how high
+    it goes: (from, to, its top), or (None, None, None)."""
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    if not x.size:
+        return None, None, None
+    k = int(np.argmin(np.abs(x - float(at))))
+    sign = 1.0 if y[k] >= 0 else -1.0
+    low = high = k
+    while low > 0 and sign * y[low] > 0:
+        low -= 1
+    while high < y.size - 1 and sign * y[high] > 0:
+        high += 1
+    if high <= low:
+        return None, None, None
+    return float(x[low]), float(x[high]), float(y[k])
 
 
 def tc_peak_step(numbers, step):
@@ -48280,9 +48410,25 @@ def tc_tab():
         if how == TC_CHARTS[1]:
             s.setdefault("tc_dotsize", 7)
             s.setdefault("tc_fill", False)
+            s.setdefault("tc_boxline", 2.0)
+            s.setdefault("tc_dotwhere", TC_DOTWHERE[0])
+            s.setdefault("tc_boxmean", TC_BOXMEAN[1])
             f1.slider("How big the dots are", min_value=3, max_value=18,
                       step=1, key="tc_dotsize")
-            f2.checkbox("Fill the box", key="tc_fill",
+            f2.slider("How thick its lines are", min_value=0.5,
+                      max_value=5.0, step=0.5, key="tc_boxline")
+            g1, g2, g3 = st.columns([2, 2, 1.2],
+                                    vertical_alignment="bottom")
+            g1.segmented_control("Where the dots sit", TC_DOTWHERE,
+                                 key="tc_dotwhere",
+                                 help="Beside the box, on it, or in front "
+                                      "of it.")
+            g2.segmented_control("What the middle shows", TC_BOXMEAN,
+                                 key="tc_boxmean",
+                                 help="The quartiles alone, the mean as a "
+                                      "dashed line, or the mean with a "
+                                      "diamond of ± one SD.")
+            g3.checkbox("Fill it", key="tc_fill",
                         help="A pale fill in its own colour instead of an "
                              "outline.")
     figure = tc_figure(sides, groups, every, what, unit, units, how,
