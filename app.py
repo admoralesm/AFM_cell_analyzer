@@ -1045,6 +1045,9 @@ def _stretch_kwargs():
 
 
 STRETCH = _stretch_kwargs()
+# a chart drawn at its own width instead of the column's
+HUG = ({"width": "content"} if "width" in STRETCH
+       else {"use_container_width": False})
 
 
 def flat_table(frame, align_right=None, caption=None):
@@ -12399,12 +12402,30 @@ def cells_fig_look(figure, look):
         change = {"showgrid": bool(look.get("grid", True))}
         if title is not None:
             change["title_text"] = str(title)
-        if low is not None and high is not None and low != high:
-            change["range"] = [min(low, high), max(low, high)]
-            change["autorange"] = False
-        else:                     # worked out from the data again
-            change["range"] = None
+        if low is None and high is None:
+            change["range"] = None        # worked out from the data again
             change["autorange"] = True
+        else:
+            # one end alone: the other comes from the data, so "from 0"
+            # does what it says without having to find the top
+            if low is None or high is None:
+                seen = []
+                for trace in figure.data:
+                    held = getattr(trace, "x" if which == "xaxis" else "y",
+                                   None)
+                    if held is None or len(held) == 0:
+                        continue
+                    values = pd.to_numeric(pd.Series(list(held)),
+                                           errors="coerce").dropna()
+                    if not values.empty:
+                        seen += [float(values.min()), float(values.max())]
+                if seen:
+                    span = max(seen) - min(seen) or 1.0
+                    low = min(seen) - 0.05 * span if low is None else low
+                    high = max(seen) + 0.05 * span if high is None else high
+            if low is not None and high is not None and low != high:
+                change["range"] = [min(low, high), max(low, high)]
+                change["autorange"] = False
         (figure.update_xaxes if which == "xaxis"
          else figure.update_yaxes)(**change)
     figure.update_layout(showlegend=bool(look.get("legend", True)))
@@ -12414,6 +12435,10 @@ def cells_fig_look(figure, look):
         figure.update_layout(font=dict(size=int(look["font"])))
     if look.get("height"):
         figure.update_layout(height=int(look["height"]))
+    if look.get("width"):
+        figure.update_layout(width=int(look["width"]))
+    elif look.get("width") == 0:
+        figure.update_layout(width=None)
     return figure
 
 
@@ -12461,7 +12486,8 @@ def cells_fig_apply(cell, kind, item, where):
             "template": CELLS_FIG_LOOKS.get(
                 str(s.get(f"cellsft_{where}_{item}") or ""), ""),
             "font": s.get(f"cellsff_{where}_{item}"),
-            "height": s.get(f"cellsfh_{where}_{item}")})
+            "height": s.get(f"cellsfh_{where}_{item}"),
+            "width": s.get(f"cellsfd_{where}_{item}")})
         on_plot = bool(s.get(f"cellsrt_{where}_{item}"))
         figure.update_layout(title=({"text": title, "x": 0.5,
                                      "xanchor": "center"} if on_plot
@@ -12527,6 +12553,170 @@ CELLS_FIG_LOOKS = {"Plain white": "simple_white", "White": "plotly_white",
                    "As it is": ""}
 
 
+# ---- 🖼 the Figures folder (beside the cells), kept early so a
+# comparison on any tab can be put straight into it
+FIGS_INDEX = "figures_index.csv"
+FIGS_FIELDS = ["figure", "saved_at", "by", "notes", "panels", "cells"]
+
+
+def figs_folder(store, make=False):
+    """The figures' folder beside the cells."""
+    root = str(store.root_folder or "").strip("/")
+    if make:
+        return store.ensure_folder("figures", store.ensure_folder(root)
+                                   if root else "")
+    return "/".join(p for p in (root, "figures") if p)
+
+
+def figs_index(refresh=False):
+    """Every figure saved in the folder, newest first."""
+    s = st.session_state
+    store = cell_store()
+    if store is None:
+        return pd.DataFrame(columns=FIGS_FIELDS)
+    if refresh or s.get("_figs_index") is None:
+        try:
+            text = store._download(
+                f"{figs_folder(store)}/{FIGS_INDEX}").decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text), dtype=str,
+                                keep_default_na=False)
+        except Exception:
+            frame = pd.DataFrame(columns=FIGS_FIELDS)
+        for column in FIGS_FIELDS:
+            if column not in frame:
+                frame[column] = ""
+        if "saved_at" in frame and not frame.empty:
+            frame = frame.sort_values("saved_at", ascending=False)
+        s["_figs_index"] = frame
+    return s["_figs_index"]
+
+
+def figs_put_index(frame):
+    store = cell_store()
+    store.upload(figs_folder(store, make=True), FIGS_INDEX,
+                 frame[FIGS_FIELDS].to_csv(index=False))
+    st.session_state["_figs_index"] = frame
+
+
+def figs_save(name, figure, panels, notes, who, cells=""):
+    """💾 One figure kept in the folder: itself, what it was built from,
+    and its line in the list."""
+    store = cell_store()
+    stamp = datetime.now()
+    folder = store.ensure_folder(onedrive_store.plain_name(name),
+                                 figs_folder(store, make=True))
+    store.upload(folder, "figure.html",
+                 figure.to_html(include_plotlyjs="cdn"))
+    store.upload(folder, "figure.json", figure.to_json())
+    store.upload(folder, "panels.json", json.dumps(panels, default=str))
+    row = {"figure": name, "saved_at": stamp.isoformat(timespec="seconds"),
+           "by": who, "notes": notes,
+           "panels": str(len(panels.get("_pub_panels") or [])),
+           "cells": cells}
+    frame = figs_index(refresh=True)
+    frame = frame[frame["figure"].astype(str) != str(name)]
+    figs_put_index(pd.concat([frame, pd.DataFrame([row])],
+                             ignore_index=True)[FIGS_FIELDS])
+    return folder
+
+
+def tc_tune_box(where, figure, inside=None):
+    """
+    🎨 A comparison chart tuned before it is saved: its title, what the
+    axes are called and where they run, its style, how big the writing
+    is, the grid, the legend, and how wide and how tall it is drawn. What
+    is left empty is left as the chart made it, and what is set here is
+    what is saved and what a picture of it shows.
+    -> (the figure, how to draw it).
+    """
+    s = st.session_state
+    def key(name):
+        return f"tc_t{where}_{name}"
+
+    for name, value in (("title", ""), ("x", ""), ("y", ""), ("x0", ""),
+                        ("x1", ""), ("y0", ""), ("y1", ""),
+                        ("style", "As it is"), ("font", 14), ("w", 0)):
+        s.setdefault(key(name), value)
+    s.setdefault(key("h"), int(getattr(figure.layout, "height", None) or 420))
+    s.setdefault(key("grid"),
+                 getattr(figure.layout.xaxis, "showgrid", None) is not False)
+    s.setdefault(key("legend"),
+                 getattr(figure.layout, "showlegend", None) is not False)
+    with (inside or st.container()):
+        with st.popover("🎨 Tune it", **STRETCH,
+                        help="Its title, its axes, its style and its size "
+                             "— as it is drawn here, as it is saved, and "
+                             "as a picture of it comes out."):
+            st.markdown("**🎨 This chart**")
+            st.text_input("Title on the chart", key=key("title"),
+                          placeholder="none")
+            for box, name in (("x", "x"), ("y", "y")):
+                a1, a2, a3 = st.columns([2, 1, 1])
+                a1.text_input(f"{name} axis", key=key(box),
+                              placeholder="as it is")
+                a2.text_input("from", key=key(f"{box}0"),
+                              placeholder="auto")
+                a3.text_input("to", key=key(f"{box}1"), placeholder="auto")
+            b1, b2 = st.columns(2)
+            b1.selectbox("Style", list(CELLS_FIG_LOOKS), key=key("style"))
+            b2.number_input("Writing, in points", min_value=8,
+                            max_value=36, step=1, key=key("font"))
+            c1, c2 = st.columns(2)
+            c1.number_input("How tall, in pixels", min_value=200,
+                            max_value=1400, step=20, key=key("h"))
+            c1.number_input("How wide, in pixels (0 = fit the page)",
+                            min_value=0, max_value=3000, step=20,
+                            key=key("w"))
+            with c2:
+                st.checkbox("Grid", key=key("grid"))
+                st.checkbox("Legend", key=key("legend"))
+            st.caption("Set here, kept when you save it below.")
+    said = str(s.get(key("x")) or "").strip()
+    other = str(s.get(key("y")) or "").strip()
+    cells_fig_look(figure, {
+        "xtitle": said or None, "ytitle": other or None,
+        "x0": cells_fig_number(s.get(key("x0"))),
+        "x1": cells_fig_number(s.get(key("x1"))),
+        "y0": cells_fig_number(s.get(key("y0"))),
+        "y1": cells_fig_number(s.get(key("y1"))),
+        "grid": s.get(key("grid"), True),
+        "legend": s.get(key("legend"), True),
+        "template": CELLS_FIG_LOOKS.get(str(s.get(key("style")) or ""), ""),
+        "font": s.get(key("font")), "height": s.get(key("h")),
+        "width": int(s.get(key("w")) or 0)})
+    title = str(s.get(key("title")) or "").strip()
+    if title:
+        figure.update_layout(title=dict(text=title, x=0.5,
+                                        xanchor="center"),
+                             margin=dict(t=60))
+    return figure, (HUG if int(s.get(key("w")) or 0) else STRETCH)
+
+
+def tc_figures_box(figure, suggested, where, cells=""):
+    """🖼 A comparison kept in the Figures folder as well, beside the
+    cells: for a panel, a paper, or to open again on 🖼 Figure for
+    publication."""
+    s = st.session_state
+    if cell_store() is None or figure is None:
+        return
+    key = f"tcfig_{where}"
+    st.text_input("🖼 Keep it in the Figures folder as", key=key,
+                  placeholder=suggested,
+                  help="AFM cells/figures/ in OneDrive, beside the cells: "
+                       "the same name takes the place of what is there.")
+    if st.button("🖼 Keep it in Figures", key=f"tcfigb_{where}",
+                 **STRETCH):
+        name = str(s.get(key) or "").strip() or suggested
+        try:
+            figs_save(name, figure, {}, "", str(s.get("db_analyst") or ""),
+                      cells)
+            st.success(f"✅ “{name}” is in the Figures folder "
+                       "(🖼 Figure for publication → 🗂 The Figures "
+                       "folder).")
+        except Exception as exc:
+            st.error(f"Could not keep it there: {exc}")
+
+
 def cells_rename_box(cell, kind, item, row, where, drawn=None, figure=None):
     """
     ✏️ Beside a saved figure or analysis: its title, and for a figure
@@ -12562,6 +12752,8 @@ def cells_rename_box(cell, kind, item, row, where, drawn=None, figure=None):
                                  "size", None) or 14))
         s.setdefault(f"cellsfh_{where}_{item}",
                      int(getattr(figure.layout, "height", None) or 420))
+        s.setdefault(f"cellsfd_{where}_{item}",
+                     int(getattr(figure.layout, "width", None) or 0))
         s.setdefault(f"cellsft_{where}_{item}", "As it is")
     with st.popover("✏️", help="Its title, its axes, its look and its "
                                   "picture." if whole else "Change its "
@@ -12599,6 +12791,9 @@ def cells_rename_box(cell, kind, item, row, where, drawn=None, figure=None):
             l3.number_input("How tall, in pixels", min_value=200,
                             max_value=1200, step=20,
                             key=f"cellsfh_{where}_{item}")
+            l3.number_input("How wide, in pixels (0 = fit the page)",
+                            min_value=0, max_value=3000, step=20,
+                            key=f"cellsfd_{where}_{item}")
             with l4:
                 st.checkbox("Grid", key=f"cellsfg_{where}_{item}")
                 st.checkbox("Legend", key=f"cellsfl_{where}_{item}")
@@ -41370,7 +41565,8 @@ def bt_symmetry_pair(every, groups, units, where):
             margin=dict(l=10, r=16, t=72, b=10),
             legend=dict(orientation="h", yanchor="bottom", y=1.14))
         bt_bold_axes(figure)
-        st.plotly_chart(figure, **STRETCH, key=f"{where}f_sym_{what}",
+        figure, drawn = tc_tune_box(f"{where}sym", figure)
+        st.plotly_chart(figure, **drawn, key=f"{where}f_sym_{what}",
                         config={"displaylogo": False})
         said = []
         for group in groups:
@@ -41680,7 +41876,8 @@ def bt_peaks_across(ids):
         yaxis_title=f"{what}" + (f" ({unit})" if unit else ""),
         legend=dict(orientation="h", yanchor="bottom", y=1.02))
     bt_bold_axes(figure)
-    st.plotly_chart(figure, **STRETCH, key=f"btpk_fig_{len(which)}",
+    figure, drawn = tc_tune_box("pk", figure)
+    st.plotly_chart(figure, **drawn, key=f"btpk_fig_{len(which)}",
                     config={"displaylogo": False})
     st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
     # the numbers: each plot's peaks in a column, and how they differ
@@ -41817,6 +42014,8 @@ def bt_peaks_to_cell(figure, what, which, wide, every, words, line, said,
                            "and the test in words.")
             except Exception as exc:
                 st.error(f"Could not save it: {exc}")
+        st.divider()
+        tc_figures_box(figure, f"{what}, peak by peak", where, cell)
 
 
 def bt_before_after(ids, sid):
@@ -45086,18 +45285,142 @@ def cells_figures(store, cell, rows):
                               if pub_tag_of(row) else "")
                            + (f" · 📊 of “{of_name}”"
                               if of_name not in ("", "nan") else ""))
+                f1, f2 = st.columns(2)
                 if str(row.get("source") or "") == "💓 Beat analysis":
-                    st.button("✏️ Open in 💓 Beat analysis",
+                    f1.button("✏️ Open in 💓 Beat analysis",
                               key=f"cellsfige_{item}", **STRETCH,
                               on_click=cells_fig_to_beats,
                               args=(cell, item, row),
                               help="The signal it was drawn from, with its "
                                    "peaks, its zero and every setting as "
                                    "they were: change it and send it again.")
+                with f2:
+                    cells_fig_data_box(cell, item, row)
     if len(figs) > many:
         st.button(f"Show all {len(figs)} figures", key=f"cellsb_figs_{cell}",
                   on_click=lambda: s.update(
                       {f"_cells_figmany_{cell}": len(figs)}))
+
+
+CELLS_FILE_SAYS = {
+    "data.csv": "the signal itself, as it was read",
+    "shown.csv": "the part of the signal the figure shows",
+    "beats.csv": "every beat, every measure",
+    "shown_beats.csv": "the beats the figure shows",
+    "peaks.csv": "every peak, as marked",
+    "results.csv": "the results, as 📋 Results shows them",
+    "statistics.csv": "the statistics of the recording",
+    "peak_by_peak.csv": "the measure, peak by peak, both sides",
+    "every_measure.csv": "every measure of both sides, with p",
+    "every_peak.csv": "every peak of every plot compared",
+    "comparison.txt": "the comparison in words",
+    "settings.json": "the settings the figure was drawn with",
+    "figure.json": "the figure itself (plotly)",
+    "plot.html": "the figure as a page, sharp at any size",
+    "figure.png": "the picture of it"}
+
+
+def cells_file_says(name):
+    """What one file inside a saved item holds, in a few words."""
+    plain = str(name).rsplit("/", 1)[-1]
+    return CELLS_FILE_SAYS.get(plain, "")
+
+
+def cells_fig_data_box(cell, item, row, kind="figure"):
+    """
+    📂 The data behind a saved figure: every file kept with it, the one
+    chosen shown as a table (or as its words), to download or to open on
+    💓 Beat analysis. A figure sent with its data holds the signal, its
+    beats and its peaks — so the figure is not a picture of the numbers,
+    it is the numbers.
+    """
+    s = st.session_state
+    key = f"cellsdf_{item}"
+    with st.popover("📂 Its data", **STRETCH,
+                    help="The files kept with it: the signal, its beats, "
+                         "its peaks — shown here, and to download."):
+        store = cell_store()
+        if store is None:
+            st.caption("OneDrive is not connected.")
+            return
+        held = s.setdefault("_cells_held", {})
+        if item not in held:
+            try:
+                held[item] = [f for f in cells_item_files(
+                    store, cell, kind, item) if f != "item.json"]
+            except Exception as exc:
+                held[item] = str(exc)
+        files = held[item]
+        if isinstance(files, str):
+            st.caption(f"Could not read what it holds: {files[:140]}")
+            return
+        tables = [f for f in files
+                  if str(f).lower().endswith((".csv", ".txt", ".json"))]
+        if not tables:
+            st.caption("It was kept as a picture alone — no data with it. "
+                       "Tick “with its data” when sending a figure and "
+                       "everything behind it is kept too.")
+            return
+        order = list(CELLS_FILE_SAYS)
+        tables.sort(key=lambda f: (order.index(str(f).rsplit("/", 1)[-1])
+                                   if str(f).rsplit("/", 1)[-1] in order
+                                   else 99, str(f)))
+        if s.get(key) not in tables:
+            s[key] = tables[0]
+        st.selectbox("Which file", tables, key=key,
+                     format_func=lambda f: f + (f" — {cells_file_says(f)}"
+                                                if cells_file_says(f)
+                                                else ""))
+        pick = str(s[key])
+        got = s.setdefault("_cells_held_file", {})
+        if (item, pick) not in got:
+            try:
+                got[(item, pick)] = cells_item_file(store, cell, kind,
+                                                    item, pick)
+            except Exception as exc:
+                got[(item, pick)] = f"⚠️ {exc}".encode()
+        raw = got[(item, pick)]
+        if pick.lower().endswith(".csv"):
+            try:
+                table = pd.read_csv(io.BytesIO(raw))
+                st.caption(f"{len(table):,} rows · {len(table.columns)} "
+                           "columns" + (f" · {cells_file_says(pick)}"
+                                        if cells_file_says(pick) else ""))
+                st.dataframe(table.head(400), **STRETCH, height=260)
+            except Exception as exc:
+                table = None
+                st.caption(f"Could not read it as a table: {exc}")
+        else:
+            table = None
+            st.code(raw.decode("utf-8", "replace")[:4000], language=None,
+                    wrap_lines=True)
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇️ Download this file", data=raw,
+                           file_name=str(pick).rsplit("/", 1)[-1],
+                           key=f"cellsdfd_{item}", **STRETCH,
+                           mime="text/csv" if pick.endswith(".csv")
+                           else "text/plain")
+        if table is not None and {"Time (s)"} & set(table.columns):
+            d2.button("▶️ Open this signal in 💓 Beat analysis",
+                      key=f"cellsdfo_{item}", **STRETCH,
+                      on_click=cells_data_to_beats,
+                      args=(str(row.get("name") or pick), table, cell),
+                      help="The numbers in this file read as a recording "
+                           "of their own, ready to analyse.")
+        st.caption("It holds: " + ", ".join(str(f).rsplit("/", 1)[-1]
+                                            for f in files[:12])
+                   + ("…" if len(files) > 12 else ""))
+
+
+def cells_data_to_beats(name, table, cell):
+    """▶️ One table out of a saved item opened on 💓 Beat analysis as
+    a recording of its own."""
+    s = st.session_state
+    send_to_analysis(str(name), table, source="🗂 Cells",
+                     meta={"file": str(name), "cell": str(cell)})
+    s["db_cell"] = str(cell)
+    s["_app_toast"] = f"💓 “{name}” open in Beat analysis"
+    app_open_tab("💓 Beat analysis")
 
 
 def cells_load_items(cell, items):
@@ -46528,6 +46851,7 @@ with tab_across:
 # picture of them. Keys tc_* (what is chosen) and tcb_* (buttons).
 
 TC_PICKS = ("Two cells", "📌 Any plots, from any cells")
+TC_DOTS = ("Box", "Violin", "Dots with mean ± SD")
 TC_CHARTS = ("Peak by peak", "Every peak as a dot", "Mean ± SD")
 TC_DASHES = ("solid", "dash", "dot", "dashdot")
 
@@ -46595,22 +46919,23 @@ def tc_choices(cells):
     return out
 
 
-def tc_read(cell, kind, item, label):
+def tc_read(cell, kind, item, label, wanted=None):
     """
-    The beats tables one saved item holds, read from OneDrive once: a
-    beat analysis’s own (one, or one for each signal when several were
-    saved together), or a figure’s — the beats of the part it shows
-    where it was sent with its data. -> [(its name, the table)], or why
-    it could not be read, in words.
+    The tables one saved item holds, read from OneDrive once: its beats
+    (the default) or, with ``wanted``, the recording itself — a beat
+    analysis’s own (one, or one for each signal when several were saved
+    together), or a figure’s, which is the part it shows where it was
+    sent with its data. -> [(its name, the table)], or why it could not
+    be read, in words.
     """
     s = st.session_state
     kept = s.setdefault("_tc_read", {})
-    key = (str(cell), str(kind), str(item))
+    key = (str(cell), str(kind), str(item), wanted)
     if key in kept:
         return kept[key]
     store = cell_store()
-    wanted = (("shown_beats.csv", "beats.csv") if kind == "figure"
-              else ("beats.csv",))
+    wanted = wanted or (("shown_beats.csv", "beats.csv") if kind == "figure"
+                        else ("beats.csv",))
     try:
         try:
             held = [str(f) for f in cells_item_files(store, cell, kind, item)]
@@ -46859,19 +47184,41 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
             xaxis_title="Beat" if across == "Beat number"
             else f"Time ({units.get('When it happened', 'x')})")
     elif how == "Every peak as a dot":
+        shape = str(s.get("tc_dots") or TC_DOTS[0])
         for which, group in enumerate(groups):
             values = pd.to_numeric(every[every["Group"] == group][what],
                                    errors="coerce").dropna()
-            figure.add_trace(go.Box(
-                y=values, name=group, boxpoints="all", jitter=0.45,
-                pointpos=0, opacity=0.95,
-                marker=dict(size=7, opacity=0.75,
-                            color=CELL_COLORS[which % len(CELL_COLORS)]),
-                line=dict(width=2,
-                          color=CELL_COLORS[which % len(CELL_COLORS)]),
-                fillcolor="rgba(0,0,0,0)", boxmean="sd",
-                hovertemplate=(f"{group}<br>{what}: %{{y:.4g}} {unit}"
-                               "<extra></extra>")))
+            colour = CELL_COLORS[which % len(CELL_COLORS)]
+            spots = dict(size=7, opacity=0.75, color=colour)
+            hover = (f"{group}<br>{what}: %{{y:.4g}} {unit}"
+                     "<extra></extra>")
+            if shape == TC_DOTS[1]:
+                figure.add_trace(go.Violin(
+                    y=values, name=group, points="all", jitter=0.45,
+                    pointpos=0, meanline_visible=True, box_visible=True,
+                    marker=spots, line=dict(width=2, color=colour),
+                    fillcolor="rgba(0,0,0,0)", hovertemplate=hover))
+            elif shape == TC_DOTS[2]:
+                spread = float(values.std(ddof=1)) if len(values) > 1 else 0
+                figure.add_trace(go.Box(
+                    y=values, name=group, boxpoints="all", jitter=0.5,
+                    pointpos=0, marker=spots, fillcolor="rgba(0,0,0,0)",
+                    line=dict(width=0), hovertemplate=hover))
+                figure.add_trace(go.Scatter(
+                    x=[group], y=[float(values.mean()) if len(values)
+                                  else np.nan],
+                    error_y=dict(type="data", array=[spread], thickness=2,
+                                 width=14),
+                    mode="markers", showlegend=False, hoverinfo="skip",
+                    marker=dict(size=14, color=colour, symbol="line-ew",
+                                line=dict(width=3, color=colour))))
+            else:
+                figure.add_trace(go.Box(
+                    y=values, name=group, boxpoints="all", jitter=0.45,
+                    pointpos=0, opacity=0.95, marker=spots,
+                    line=dict(width=2, color=colour),
+                    fillcolor="rgba(0,0,0,0)", boxmean="sd",
+                    hovertemplate=hover))
         figure.update_layout(showlegend=False)
     else:
         means, errors, shown = [], [], []
@@ -46971,38 +47318,298 @@ def tc_save_box(figure, what, groups, cells, labels, wide, every, table,
                            "and the test in words.")
             except Exception as exc:
                 st.error(f"Could not save it: {exc}")
+        st.divider()
+        tc_figures_box(figure, f"{tc_against(groups)}, {what}", where,
+                       ", ".join(str(c) for c in cells))
+
+
+TC_MODES = ("🖼 Pictures", "📈 Beating profiles",
+            "⚖️ Peak by peak")
+TC_PROFILE_WAYS = ("Over each other", "One above the other")
+
+
+def tc_pictures(cells, labels):
+    """
+    🖼 Two pictures side by side, as big as the screen allows: an AFM
+    image of one cell against another’s, or two of the same cell (before
+    and after, or two places on it). They are shown from OneDrive itself,
+    so nothing is copied anywhere.
+    """
+    s = st.session_state
+    st.caption("Any picture of any cell against any other — microscope "
+               "photos, AFM images, a frame of a video. Add them on a "
+               "cell's page (🗂 Cells → 🖼 Pictures).")
+    h1, h2 = st.columns([3, 1], vertical_alignment="bottom")
+    s.setdefault("tc_picsize", 420)
+    h1.slider("How big", min_value=200, max_value=900, step=20,
+              key="tc_picsize", help="How tall each picture is drawn.")
+    if h2.button("🔄 Read the pictures again", key="tcb_pics",
+                 **STRETCH, help="OneDrive's links last a while only."):
+        db_pictures(cells, refresh=True)
+    shown = 0
+    cols = st.columns(2, gap="medium")
+    for which, col in enumerate(cols):
+        with col:
+            with st.container(border=True):
+                ckey, pkey = f"tc_pcell_{which}", f"tc_pic_{which}"
+                if str(s.get(ckey) or "") not in cells:
+                    s[ckey] = cells[min(which, len(cells) - 1)]
+                st.selectbox(f"{'AB'[which]} · which cell", cells,
+                             key=ckey,
+                             format_func=lambda c: labels.get(c, str(c)))
+                cell = str(s[ckey])
+                pictures = db_pictures([cell]).get(cell, [])
+                names = [p["name"] for p in pictures]
+                if not names:
+                    st.caption("This cell has no pictures yet.")
+                    continue
+                if str(s.get(pkey) or "") not in names:
+                    s[pkey] = names[min(which, len(names) - 1)]
+                st.selectbox("Which picture", names, key=pkey)
+                picture = next(p for p in pictures if p["name"] == s[pkey])
+                link = str(picture.get("url") or "")
+                if picture.get("thumb") or picture.get("large"):
+                    st.markdown(
+                        cells_img(picture.get("large") or picture["thumb"],
+                                  int(s.get("tc_picsize") or 420),
+                                  link=link or None,
+                                  video=picture["kind"] == "video"),
+                        unsafe_allow_html=True)
+                    shown += 1
+                else:
+                    st.caption("OneDrive has no thumbnail of it yet — 🔄 "
+                               "above in a minute.")
+                st.caption(f"{picture['name']} · "
+                           f"{picture.get('folder') or 'the cell’s folder'}"
+                           + (f" · {int(picture['size']) // 1024:,} KB"
+                              if picture.get("size") else ""))
+                if link.startswith("http"):
+                    st.link_button("↗ Open it in OneDrive", link,
+                                   **STRETCH)
+    if shown == 2:
+        st.caption("Side by side at the same height. Open either one in "
+                   "OneDrive to see it full size, or put both in a panel "
+                   "with 🖼 Figure for publication.")
+
+
+def tc_signals(picked, label):
+    """The recordings behind one side: the figure's own part of the
+    signal where it was sent with its data, else the whole thing.
+    -> ([(name, frame)], [what could not be read])."""
+    out, failed = [], []
+    for one in picked:
+        kind = one.get("kind") or "beats"
+        name = str(one.get("name") or "")
+        got = tc_read(one["cell"], kind, one["item"], name,
+                      wanted=(("shown.csv", "data.csv") if kind == "figure"
+                              else ("data.csv",)))
+        if isinstance(got, str):
+            failed.append(f"{name}: {got}")
+            continue
+        out += [(f"{label} · {signal}" if len(picked) > 1 or
+                 len(got) > 1 else label, frame) for signal, frame in got]
+    return out, failed
+
+
+def tc_profile_axes(frame):
+    """Which column is the time and which is the signal, whatever the
+    recording was called."""
+    columns = [str(c) for c in frame.columns]
+    numbers = [c for c in columns
+               if pd.api.types.is_numeric_dtype(frame[c])]
+    if not numbers:
+        return None, None
+    when = next((c for c in numbers if "time" in c.lower()), numbers[0])
+    rest = [c for c in numbers if c != when]
+    value = next((c for c in rest if any(
+        word in c.lower() for word in ("force", "height", "deflection",
+                                       "signal", "amplitude"))),
+        rest[0] if rest else None)
+    return when, value
+
+
+def tc_profiles(sets, groups, used, labels):
+    """
+    📈 The beating profiles themselves, one against the other: the
+    recordings as they were saved, over each other or one above the
+    other, with each one's own time and its own baseline taken off where
+    that helps. The comparison of the shapes, before any measure of them.
+    """
+    s = st.session_state
+    from plotly.subplots import make_subplots
+    signals, failed = [], []
+    for (picked, _), label in zip(sets, groups):
+        mine, bad = tc_signals(picked, label)
+        signals += mine
+        failed += bad
+    if failed:
+        st.warning("Could not read: " + "; ".join(failed)
+                   + ". A figure holds the signal only when it was sent "
+                     "with its data.")
+    if not signals:
+        st.caption("Neither of them holds the recording itself.")
+        return
+    s.setdefault("tc_way", TC_PROFILE_WAYS[0])
+    s.setdefault("tc_zero", True)
+    s.setdefault("tc_start", True)
+    w1, w2, w3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    w1.segmented_control("How to draw them", TC_PROFILE_WAYS, key="tc_way",
+                         help="Over each other to see the shapes together; "
+                              "one above the other to follow each one.")
+    w2.toggle("Start each at 0 s", key="tc_start",
+              help="Each recording drawn from its own beginning, so they "
+                   "line up however long after the start they were taken.")
+    w3.toggle("Baseline at 0", key="tc_zero",
+              help="Each one's own resting level taken off, so profiles "
+                   "that sat at different heights can be compared.")
+    stacked = str(s["tc_way"]) == TC_PROFILE_WAYS[1]
+    figure = (make_subplots(rows=len(signals), cols=1, shared_xaxes=True,
+                            vertical_spacing=0.04,
+                            subplot_titles=[n for n, _ in signals])
+              if stacked else go.Figure())
+    said, unit = [], ""
+    for n, (name, frame) in enumerate(signals):
+        when, value = tc_profile_axes(frame)
+        if when is None or value is None:
+            failed.append(f"{name}: no numbers in it")
+            continue
+        x = pd.to_numeric(frame[when], errors="coerce")
+        y = pd.to_numeric(frame[value], errors="coerce")
+        if s.get("tc_start"):
+            x = x - float(x.min())
+        if s.get("tc_zero"):
+            y = y - float(y.median())
+        unit = unit or str(value)
+        trace = go.Scatter(x=x, y=y, mode="lines", name=name,
+                           line=dict(width=1.6,
+                                     color=CELL_COLORS[n % len(CELL_COLORS)]),
+                           hovertemplate=f"{name}<br>%{{x:.4g}}<br>"
+                                         "%{y:.4g}<extra></extra>")
+        if stacked:
+            figure.add_trace(trace, row=n + 1, col=1)
+            figure.update_yaxes(title_text=str(value), row=n + 1, col=1)
+        else:
+            figure.add_trace(trace)
+        said.append(f"**{cells_md(name)}**: {len(frame):,} points over "
+                    f"{float(x.max() - x.min()):.4g} s")
+    figure.update_layout(
+        template="plotly_white",
+        height=int(s.get("tc_height", 420)) * (len(signals) if stacked
+                                               else 1),
+        margin=dict(l=10, r=10, t=40 if stacked else 10, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        showlegend=not stacked)
+    figure.update_xaxes(title_text="Time (s)",
+                        **({"row": len(signals), "col": 1} if stacked
+                           else {}))
+    if not stacked:
+        figure.update_yaxes(title_text=unit)
+    bt_bold_axes(figure)
+    figure, drawn = tc_tune_box("prof", figure)
+    st.plotly_chart(figure, **drawn, key=f"tcf_prof_{stacked}",
+                    config={"displaylogo": False})
+    if said:
+        st.markdown(" · ".join(said))
+    st.caption("The recordings as they were saved. ⚖️ Peak by peak, "
+               "above, measures them beat by beat.")
+    files = {"profiles.csv": pd.concat(
+        [frame.assign(**{"Which": name}) for name, frame in signals],
+        ignore_index=True).to_csv(index=False)}
+    tc_keep_box(figure, f"{tc_against(groups)}, the profiles", used, labels,
+                "prof", files,
+                {"source": "⚖️ Two cells", "tag": "📈 Profiles",
+                 "what": "A comparison", "plots": list(groups),
+                 "cells": list(used), "measure": "the recordings",
+                 "results": {}})
+
+
+def tc_keep_box(figure, suggested, cells, labels, where, files, extra):
+    """📌 A comparison into a cell: the picture and the numbers behind
+    it, whichever comparison it is."""
+    s = st.session_state
+    holds = [c for c in dict.fromkeys(list(cells)
+                                      + [str(s.get("db_cell") or "")]) if c]
+    if not holds or cell_store() is None:
+        return
+    into = f"tc_into_{where}"
+    if str(s.get(into) or "") not in holds:
+        s[into] = holds[0]
+    with st.popover("📌 Save this comparison", **STRETCH):
+        st.markdown("**📌 This comparison, into a cell**")
+        st.selectbox("Into which cell", holds, key=into,
+                     format_func=lambda c: labels.get(c, str(c)))
+        st.text_input("Name", key=f"tc_name_{where}", placeholder=suggested)
+        st.text_input("Note", key=f"tc_note_{where}",
+                      placeholder="what it shows…")
+        cell = str(s[into])
+        if st.button(f"📌 Save it in {cell}", key=f"tcb_save_{where}",
+                     type="primary", **STRETCH):
+            title = str(s.get(f"tc_name_{where}") or "").strip() or suggested
+            kept = dict(files)
+            kept.setdefault("figure.json", figure.to_json())
+            kept.setdefault("plot.html",
+                            figure.to_html(include_plotlyjs="cdn"))
+            try:
+                db_save_item("figure", lambda n, nt: (extra, kept), cell,
+                             title, str(s.get(f"tc_note_{where}") or ""),
+                             str(s.get("db_analyst") or ""))
+                st.success(f"✅ “{title}” is in {cell} (🗂 Cells), "
+                           "with the numbers behind it.")
+            except Exception as exc:
+                st.error(f"Could not save it: {exc}")
+        st.divider()
+        tc_figures_box(figure, suggested, where,
+                       ", ".join(str(c) for c in cells))
 
 
 def tc_tab():
     """
-    ⚖️ Two cells: a beat analysis saved in one cell against one saved
-    in another (or the same cell before and after), read straight out of
-    the database — or 📌 any plots at all, picked one by one from any
-    cells, each its own group. Then the measure: the peaks drawn, every
-    group's numbers, the test, and every measure as one table.
+    ⚖️ Two cells, a comparison in three ways: their pictures side by
+    side (AFM images, photos — of two cells or two of the same cell),
+    their beating profiles over each other, and the measures of their
+    peaks. The last two take a beat analysis saved in one cell against
+    one saved in another, or 📌 any plots at all, picked one by one from
+    any cells, each its own group.
     """
     s = st.session_state
     if cell_store() is None:
         st.info("Connect OneDrive (☁️ Database, bottom right, or 🗂 Cells) "
-                "to compare two saved beat analyses.", icon="⚖️")
+                "to compare two cells.", icon="⚖️")
         od_check_box("tc")
         return
     db_items()
     note = s.pop("_tc_note", None)
     if note:
         (st.success if note.startswith("✅") else st.warning)(note)
+    s.setdefault("tc_mode", TC_MODES[1])
+    if s.get("tc_mode") not in TC_MODES:
+        s["tc_mode"] = TC_MODES[1]
+    st.segmented_control(
+        "What to compare", TC_MODES, key="tc_mode",
+        help="Pictures: two images side by side. Beating profiles: the "
+             "recordings themselves, over each other. Peak by peak: "
+             "every measure of every beat, with the test.")
+    every_cell = list(db_cells())
+    if str(s["tc_mode"]) == TC_MODES[0]:
+        if not every_cell:
+            st.info("No cells yet.", icon="🖼")
+            return
+        tc_pictures(every_cell,
+                    {c: tc_cell_label(c) for c in every_cell})
+        return
     saved = tc_saved()
-    cells = [c for c in db_cells() if c in saved]
+    cells = [c for c in every_cell if c in saved]
     cells += [c for c in saved if c not in cells]
     if not cells:
-        st.info("Nothing to compare yet. Analyse a recording on 💓 Beat "
-                "analysis, then save it in its cell (🗄 Cell database at "
-                "the foot of that tab) — once two are saved, they are "
-                "listed here.", icon="⚖️")
+        st.info("Nothing saved to compare yet. Analyse a recording on 💓 "
+                "Beat analysis, then save it in its cell (🗄 Cell "
+                "database at the foot of that tab) — once two are saved, "
+                "they are listed here. 🖼 Pictures, above, needs nothing "
+                "saved.", icon="⚖️")
         return
     st.caption("One beat analysis at a time: analyse it on 💓 Beat "
                "analysis, save it in its cell, and fill the sides here. "
-               "Nothing is opened again — the peaks come from what was "
+               "Nothing is opened again — it all comes from what was "
                "saved.")
     labels = {c: tc_cell_label(c) for c in cells}
     labels.setdefault(str(s.get("db_cell") or ""),
@@ -47062,6 +47669,9 @@ def tc_tab():
     for _, name in sets:
         seen[name] = seen.get(name, 0) + 1
         groups.append(f"{name} ({seen[name]})" if seen[name] > 1 else name)
+    if str(s["tc_mode"]) == TC_MODES[1]:
+        tc_profiles(sets, groups, used, labels)
+        return
     sides, units, failed = [], {}, []
     for (picked, _), label in zip(sets, groups):
         frames, found, bad = tc_frames(picked, label)
@@ -47084,6 +47694,7 @@ def tc_tab():
     w1, w2, w3 = st.columns([2, 1.5, 1.4], vertical_alignment="bottom")
     w1.selectbox("What to compare", measures, key="tc_what")
     s.setdefault("tc_chart", TC_CHARTS[0])
+    s.setdefault("tc_dots", TC_DOTS[0])
     w2.segmented_control("How to draw it", TC_CHARTS, key="tc_chart",
                          help="Peak by peak follows the recording; the "
                               "dots show every peak of both sides; mean ± "
@@ -47095,9 +47706,15 @@ def tc_tab():
     what = str(s["tc_what"])
     unit = units.get(what, "")
     how = str(s.get("tc_chart") or TC_CHARTS[0])
+    if how == TC_CHARTS[1]:
+        st.segmented_control(
+            "The shape of it", TC_DOTS, key="tc_dots",
+            help="A box with every peak beside it, a violin of how they "
+                 "are spread, or the peaks alone with the mean and SD.")
     figure = tc_figure(sides, groups, every, what, unit, units, how,
                        str(s.get("tc_x") or "Beat number"))
-    st.plotly_chart(figure, **STRETCH, key=f"tcf_fig_{how}",
+    figure, drawn = tc_tune_box("main", figure)
+    st.plotly_chart(figure, **drawn, key=f"tcf_fig_{how}",
                     config={"displaylogo": False})
     st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
     said = []
@@ -47168,7 +47785,8 @@ def tc_tab():
 
 
 with tab_two:
-    section("Two cells, or any plots you pick, compared peak by peak")
+    section("Two cells compared: their pictures, their beating profiles, "
+            "their peaks")
     app_fragment(tc_tab, key="tc_tab")()
 
 
@@ -47193,71 +47811,6 @@ PUB_PALETTE = CELL_COLORS
 # (AFM cells/figures/<name>/), each with the figure to open in a browser,
 # the panels it was built from (to put it back on the tab) and a picture
 # of it. A line each in figures_index.csv.
-
-FIGS_INDEX = "figures_index.csv"
-FIGS_FIELDS = ["figure", "saved_at", "by", "notes", "panels", "cells"]
-
-
-def figs_folder(store, make=False):
-    """The figures' folder beside the cells."""
-    root = str(store.root_folder or "").strip("/")
-    if make:
-        return store.ensure_folder("figures", store.ensure_folder(root)
-                                   if root else "")
-    return "/".join(p for p in (root, "figures") if p)
-
-
-def figs_index(refresh=False):
-    """Every figure saved in the folder, newest first."""
-    s = st.session_state
-    store = cell_store()
-    if store is None:
-        return pd.DataFrame(columns=FIGS_FIELDS)
-    if refresh or s.get("_figs_index") is None:
-        try:
-            text = store._download(
-                f"{figs_folder(store)}/{FIGS_INDEX}").decode("utf-8")
-            frame = pd.read_csv(io.StringIO(text), dtype=str,
-                                keep_default_na=False)
-        except Exception:
-            frame = pd.DataFrame(columns=FIGS_FIELDS)
-        for column in FIGS_FIELDS:
-            if column not in frame:
-                frame[column] = ""
-        if "saved_at" in frame and not frame.empty:
-            frame = frame.sort_values("saved_at", ascending=False)
-        s["_figs_index"] = frame
-    return s["_figs_index"]
-
-
-def figs_put_index(frame):
-    store = cell_store()
-    store.upload(figs_folder(store, make=True), FIGS_INDEX,
-                 frame[FIGS_FIELDS].to_csv(index=False))
-    st.session_state["_figs_index"] = frame
-
-
-def figs_save(name, figure, panels, notes, who, cells=""):
-    """💾 One figure kept in the folder: itself, what it was built from,
-    and its line in the list."""
-    store = cell_store()
-    stamp = datetime.now()
-    folder = store.ensure_folder(onedrive_store.plain_name(name),
-                                 figs_folder(store, make=True))
-    store.upload(folder, "figure.html",
-                 figure.to_html(include_plotlyjs="cdn"))
-    store.upload(folder, "figure.json", figure.to_json())
-    store.upload(folder, "panels.json", json.dumps(panels, default=str))
-    row = {"figure": name, "saved_at": stamp.isoformat(timespec="seconds"),
-           "by": who, "notes": notes,
-           "panels": str(len(panels.get("_pub_panels") or [])),
-           "cells": cells}
-    frame = figs_index(refresh=True)
-    frame = frame[frame["figure"].astype(str) != str(name)]
-    figs_put_index(pd.concat([frame, pd.DataFrame([row])],
-                             ignore_index=True)[FIGS_FIELDS])
-    return folder
-
 
 def figs_load(name):
     """A saved figure's panels back on the tab."""
