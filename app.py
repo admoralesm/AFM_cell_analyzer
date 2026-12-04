@@ -12620,7 +12620,14 @@ def figs_save(name, figure, panels, notes, who, cells=""):
     return folder
 
 
-def tc_tune_box(where, figure, inside=None):
+def tc_colour(where, n):
+    """The colour a comparison's nth group is drawn in: the one chosen in
+    🎨 Tune it, else the next of the standard set."""
+    return str(st.session_state.get(f"tc_c{where}_{n}")
+               or CELL_COLORS[n % len(CELL_COLORS)])
+
+
+def tc_tune_box(where, figure, inside=None, groups=(), wide=0, tint=None):
     """
     🎨 A comparison chart tuned before it is saved: its title, what the
     axes are called and where they run, its style, how big the writing
@@ -12633,9 +12640,13 @@ def tc_tune_box(where, figure, inside=None):
     def key(name):
         return f"tc_t{where}_{name}"
 
+    tint = tint or where
     for name, value in (("title", ""), ("x", ""), ("y", ""), ("x0", ""),
                         ("x1", ""), ("y0", ""), ("y1", ""),
-                        ("style", "As it is"), ("font", 14), ("w", 0)):
+                        ("style", "As it is"), ("font", 14),
+                        # a few boxes side by side look stretched across a
+                        # whole page: such a chart starts at its own width
+                        ("w", int(wide or 0))):
         s.setdefault(key(name), value)
     s.setdefault(key("h"), int(getattr(figure.layout, "height", None) or 420))
     s.setdefault(key("grid"),
@@ -12670,6 +12681,22 @@ def tc_tune_box(where, figure, inside=None):
             with c2:
                 st.checkbox("Grid", key=key("grid"))
                 st.checkbox("Legend", key=key("legend"))
+            if groups:
+                st.markdown("**🎨 Each one: its colour, and the "
+                            "legend**")
+                for n, group in enumerate(groups):
+                    g1, g2 = st.columns([1, 4],
+                                        vertical_alignment="center")
+                    s.setdefault(f"tc_c{tint}_{n}",
+                                 CELL_COLORS[n % len(CELL_COLORS)])
+                    s.setdefault(f"tc_l{tint}_{n}", True)
+                    g1.color_picker(f"Colour of {group}",
+                                    key=f"tc_c{tint}_{n}",
+                                    label_visibility="collapsed")
+                    g2.checkbox(f"{group} · in the legend",
+                                key=f"tc_l{tint}_{n}")
+                st.caption("A colour set here is the one it is drawn in, "
+                           "here and wherever the figure is saved.")
             st.caption("Set here, kept when you save it below.")
     said = str(s.get(key("x")) or "").strip()
     other = str(s.get(key("y")) or "").strip()
@@ -12684,6 +12711,17 @@ def tc_tune_box(where, figure, inside=None):
         "template": CELLS_FIG_LOOKS.get(str(s.get(key("style")) or ""), ""),
         "font": s.get(key("font")), "height": s.get(key("h")),
         "width": int(s.get(key("w")) or 0)})
+    # what each group shows in the legend (a trace hidden stays drawn)
+    for n, group in enumerate(groups):
+        if s.get(f"tc_l{tint}_{n}", True):
+            continue
+        for trace in figure.data:
+            name = str(getattr(trace, "name", "") or "")
+            if name == group or name.startswith(f"{group},") \
+                    or name.startswith(f"{group} ·") \
+                    or str(getattr(trace, "legendgroup", "") or "") == group:
+                with contextlib.suppress(Exception):
+                    trace.update(showlegend=False)
     title = str(s.get(key("title")) or "").strip()
     if title:
         figure.update_layout(title=dict(text=title, x=0.5,
@@ -25802,7 +25840,7 @@ APP_TAB_LABELS = [
     # the cells first: where work starts, and is taken up again
     "🗂 Cells",
     "📊 Across cells",
-    "⚖️ Two cells",
+    "⚖️ Comparison between two cells",
     "🖼 Figure for publication",
     "💓 Beat analysis",
     "🎬 Video: clip and analyze",
@@ -25824,7 +25862,7 @@ APP_TAB_FRAGMENTS = {
     "📚 Stack & compare": "sc_stack", "🔗 Series": "sc_series",
     "🤝 Force and motion": "fm_tab", "〰 Fourier": "ft_tab",
     "🗂 Cells": "cells_tab", "📊 Across cells": "xc_tab",
-    "⚖️ Two cells": "tc_tab", "🖼 Figure for publication": "pub_tab"}
+    "⚖️ Comparison between two cells": "tc_tab", "🖼 Figure for publication": "pub_tab"}
 
 
 def app_tab_opened():
@@ -25910,7 +25948,8 @@ except TypeError:
     "🔬 AFM output analysis", "📚 Stack & compare", "🔗 Series",
     "🤝 Force and motion", "〰 Fourier", "📈 Single force curve",
     "🔧 Create force-ε file from ibw files", "🧮 Fitting", "🗂 Cells",
-    "📊 Across cells", "⚖️ Two cells", "🎥 Compression video",
+    "📊 Across cells", "⚖️ Comparison between two cells",
+    "🎥 Compression video",
     "📋 Database", "🖼 Figure for publication")]
 FITTING_TAB_NUMBER = APP_TAB_LABELS.index("🧮 Fitting") + 1
 
@@ -41525,7 +41564,7 @@ def bt_symmetry_pair(every, groups, units, where):
         for n, group in enumerate(groups):
             part = every[every["Group"] == group]
             values = pd.to_numeric(part[what], errors="coerce")
-            colour = CELL_COLORS[n % len(CELL_COLORS)]
+            colour = tc_colour(f"{where}sym", n)
             figure.add_trace(go.Scatter(
                 x=part["Beat"], y=values, mode="lines+markers", name=group,
                 legendgroup=group,
@@ -41569,7 +41608,7 @@ def bt_symmetry_pair(every, groups, units, where):
             margin=dict(l=10, r=16, t=72, b=10),
             legend=dict(orientation="h", yanchor="bottom", y=1.14))
         bt_bold_axes(figure)
-        figure, drawn = tc_tune_box(f"{where}sym", figure)
+        figure, drawn = tc_tune_box(f"{where}sym", figure, groups=groups)
         st.plotly_chart(figure, **drawn, key=f"{where}f_sym_{what}",
                         config={"displaylogo": False})
         said = []
@@ -41880,7 +41919,9 @@ def bt_peaks_across(ids):
         yaxis_title=f"{what}" + (f" ({unit})" if unit else ""),
         legend=dict(orientation="h", yanchor="bottom", y=1.02))
     bt_bold_axes(figure)
-    figure, drawn = tc_tune_box("pk", figure)
+    figure, drawn = tc_tune_box("pk", figure,
+                                groups=[sets[k]["name"] for k in which]
+                                if which else ())
     st.plotly_chart(figure, **drawn, key=f"btpk_fig_{len(which)}",
                     config={"displaylogo": False})
     st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
@@ -47175,7 +47216,8 @@ def tc_measures(every, groups, units, paired):
     return pd.DataFrame(rows)
 
 
-def tc_figure(sides, groups, every, what, unit, units, how, across):
+def tc_figure(sides, groups, every, what, unit, units, how, across,
+              where="main"):
     """The comparison drawn: peak by peak along the recording, every peak
     as a dot, or the two means with their SD."""
     s = st.session_state
@@ -47193,7 +47235,7 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
                     legendgroup=groups[which],
                     marker=dict(size=9, line=dict(width=1, color="white")),
                     line=dict(width=2, dash=TC_DASHES[n % len(TC_DASHES)],
-                              color=CELL_COLORS[which % len(CELL_COLORS)]),
+                              color=tc_colour(where, which)),
                     hovertemplate=(f"{name}<br>beat %{{x}}<br>{what}: "
                                    f"%{{y:.4g}} {unit}<extra></extra>")))
         figure.update_layout(
@@ -47201,10 +47243,11 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
             else f"Time ({units.get('When it happened', 'x')})")
     elif how == "Every peak as a dot":
         shape = str(s.get("tc_dots") or TC_DOTS[0])
+        fat = float(s.get("tc_boxw") or 0.5)
         for which, group in enumerate(groups):
             values = pd.to_numeric(every[every["Group"] == group][what],
                                    errors="coerce").dropna()
-            colour = CELL_COLORS[which % len(CELL_COLORS)]
+            colour = tc_colour(where, which)
             spots = dict(size=7, opacity=0.75, color=colour)
             hover = (f"{group}<br>{what}: %{{y:.4g}} {unit}"
                      "<extra></extra>")
@@ -47212,6 +47255,7 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
                 figure.add_trace(go.Violin(
                     y=values, name=group, points="all", jitter=0.45,
                     pointpos=0, meanline_visible=True, box_visible=True,
+                    width=fat,
                     marker=spots, line=dict(width=2, color=colour),
                     fillcolor="rgba(0,0,0,0)", hovertemplate=hover))
             elif shape == TC_DOTS[2]:
@@ -47219,7 +47263,7 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
                 figure.add_trace(go.Box(
                     y=values, name=group, boxpoints="all", jitter=0.5,
                     pointpos=0, marker=spots, fillcolor="rgba(0,0,0,0)",
-                    line=dict(width=0), hovertemplate=hover))
+                    width=fat, line=dict(width=0), hovertemplate=hover))
                 figure.add_trace(go.Scatter(
                     x=[group], y=[float(values.mean()) if len(values)
                                   else np.nan],
@@ -47231,7 +47275,7 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
             else:
                 figure.add_trace(go.Box(
                     y=values, name=group, boxpoints="all", jitter=0.45,
-                    pointpos=0, opacity=0.95, marker=spots,
+                    pointpos=0, opacity=0.95, marker=spots, width=fat,
                     line=dict(width=2, color=colour),
                     fillcolor="rgba(0,0,0,0)", boxmean="sd",
                     hovertemplate=hover))
@@ -47249,11 +47293,13 @@ def tc_figure(sides, groups, every, what, unit, units, how, across):
             x=shown, y=means,
             error_y=dict(type="data", array=errors, thickness=2, width=8),
             marker=dict(line=dict(width=1, color="#333333"),
-                        color=[CELL_COLORS[n % len(CELL_COLORS)]
+                        color=[tc_colour(where, n)
                                for n in range(len(groups))]),
             hovertemplate=f"%{{x}}<br>{what}: %{{y:.4g}} {unit}"
                           "<extra></extra>"))
-        figure.update_layout(showlegend=False, bargap=0.55)
+        figure.update_layout(showlegend=False,
+                             bargap=max(0.05, 1.0
+                                        - float(s.get("tc_boxw") or 0.5)))
     figure.update_layout(
         template="plotly_white", height=int(s.get("tc_height", 420)),
         margin=dict(l=10, r=10, t=10, b=10),
@@ -47536,7 +47582,7 @@ def tc_profiles(sets, groups, used, labels):
                             vertical_spacing=0.04,
                             subplot_titles=[n for n, _ in signals])
               if stacked else go.Figure())
-    said, unit, rows, where = [], "", [], {}
+    said, unit, rows, where, zeros = [], "", [], {}, {}
     for n, (name, frame) in enumerate(signals):
         when, value = tc_profile_axes(frame)
         if when is None or value is None:
@@ -47549,9 +47595,10 @@ def tc_profiles(sets, groups, used, labels):
         middle = float(np.nanmedian(y))
         zero = (0.0 if str(s["tc_zeroway"]) == TC_ZEROS[0]
                 else kept_zero.get(name, middle) if clicking else middle)
+        zeros[name] = float(zero)
         y = y - zero
         unit = unit or str(value)
-        colour = CELL_COLORS[n % len(CELL_COLORS)]
+        colour = tc_colour("prof", n)
         where[len(figure.data)] = (name, zero)
         trace = go.Scatter(x=x, y=y, mode="lines", name=name,
                            line=dict(width=1.6, color=colour),
@@ -47619,7 +47666,8 @@ def tc_profiles(sets, groups, used, labels):
         figure.add_hline(y=0, line_width=1, line_dash="dot",
                          line_color="#888888")
     bt_bold_axes(figure)
-    figure, drawn = tc_tune_box("prof", figure)
+    figure, drawn = tc_tune_box("prof", figure,
+                                groups=[n for n, _ in signals])
     if clicking:
         st.caption("🎯 Click a point on a recording: that height becomes "
                    "its zero. Click another to move it.")
@@ -47670,7 +47718,11 @@ def tc_profiles(sets, groups, used, labels):
                 {"source": "⚖️ Two cells", "tag": "📈 Profiles",
                  "what": "A comparison", "plots": list(groups),
                  "cells": list(used), "measure": "the recordings",
-                 "results": {}})
+                 "zero": str(s["tc_zeroway"]),
+                 # the zero each one was drawn from, so the figure says
+                 # what its 0 means wherever it is opened
+                 "results": {f"Zero — {name}": float(level)
+                             for name, level in zeros.items()}})
 
 
 def tc_keep_box(figure, suggested, cells, labels, where, files, extra):
@@ -47856,14 +47908,28 @@ def tc_tab():
     what = str(s["tc_what"])
     unit = units.get(what, "")
     how = str(s.get("tc_chart") or TC_CHARTS[0])
-    if how == TC_CHARTS[1]:
-        st.segmented_control(
-            "The shape of it", TC_DOTS, key="tc_dots",
-            help="A box with every peak beside it, a violin of how they "
-                 "are spread, or the peaks alone with the mean and SD.")
+    s.setdefault("tc_boxw", 0.5)
+    if how in (TC_CHARTS[1], TC_CHARTS[2]):
+        f1, f2 = st.columns([2, 2], vertical_alignment="bottom")
+        if how == TC_CHARTS[1]:
+            f1.segmented_control(
+                "The shape of it", TC_DOTS, key="tc_dots",
+                help="A box with every peak beside it, a violin of how "
+                     "they are spread, or the peaks alone with the mean "
+                     "and SD.")
+        f2.slider("How wide each one is", min_value=0.1, max_value=0.95,
+                  step=0.05, key="tc_boxw",
+                  help="Narrower boxes for two groups, so the plot does "
+                       "not look stretched. 🎨 Tune it sets how wide the "
+                       "whole figure is.")
     figure = tc_figure(sides, groups, every, what, unit, units, how,
                        str(s.get("tc_x") or "Beat number"))
-    figure, drawn = tc_tune_box("main", figure)
+    # each way of drawing it keeps its own size and axes; the colours are
+    # the groups' own, whichever way they are drawn
+    look = {TC_CHARTS[0]: "main", TC_CHARTS[1]: "box"}.get(how, "bar")
+    figure, drawn = tc_tune_box(
+        look, figure, groups=groups, tint="main",
+        wide=0 if look == "main" else min(1400, 240 + 170 * len(groups)))
     st.plotly_chart(figure, **drawn, key=f"tcf_fig_{how}",
                     config={"displaylogo": False})
     st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
@@ -47935,8 +48001,8 @@ def tc_tab():
 
 
 with tab_two:
-    section("Two cells compared: their pictures, their beating profiles, "
-            "their peaks")
+    section("Comparison between two cells: their pictures, their beating "
+            "profiles, their peaks")
     app_fragment(tc_tab, key="tc_tab")()
 
 
