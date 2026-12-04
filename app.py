@@ -38227,6 +38227,10 @@ def bt_to_cell_box(sid, got):
         extra.update({"source": "💓 Beat analysis",
                       "file": bt_file_used(sid) or "", "tag": tag,
                       "window": window, "what": "A figure"})
+        # the window in numbers as well, so the figure opens again
+        # showing exactly what it shows here
+        if s.get("bt_xmin") is not None and s.get("bt_xmax") is not None:
+            extra["window_x"] = [float(s["bt_xmin"]), float(s["bt_xmax"])]
         # the analysis this plot was drawn from, so the two stay together
         origin = bt_origin_of(sid)
         if origin.get("item_id"):
@@ -45180,9 +45184,21 @@ def bt_figure_edit(record, fetch):
     plain["name"] = str(record.get("signal") or record.get("name")
                         or "a figure")
     bt_db_restore(plain, fetch)
-    st.session_state["_bt_db_note"] = (
-        f"✏️ “{record.get('name', '')}” is back as it was drawn: change it "
-        "and send it again with 📌 Figure.")
+    s = st.session_state
+    # the same peaks, the same zero, the same window: what the figure
+    # shows is what comes back
+    span = record.get("window_x") or []
+    if len(span) == 2:
+        s["bt_xmin"], s["bt_xmax"] = float(span[0]), float(span[1])
+    elif record.get("window"):
+        s["bt_xmin"] = s["bt_xmax"] = None
+    s["_bt_db_note"] = (
+        f"✏️ “{record.get('name', '')}” is back as it was drawn — the "
+        "same peaks, the ones left out by hand included, the same zero "
+        "and the same settings"
+        + (f", showing {record['window']}" if len(span) == 2
+           and record.get("window") else "")
+        + ". Change it and send it again with 📌 Figure.")
 
 
 def cells_fig_to_beats(cell, item, row):
@@ -47428,20 +47444,62 @@ def tc_profile_axes(frame):
     return when, value
 
 
+TC_ZEROS = ("As saved", "Median at 0", "🎯 Click a level")
+
+
+def tc_signal_peaks(picked, label, howmany):
+    """The peaks a side was saved with, by when they happened: where each
+    positive peak and each negative peak was marked on 💓 Beat
+    analysis. {name: {"up": [times], "down": [times]}}."""
+    out = {}
+    for one in picked:
+        kind = one.get("kind") or "beats"
+        name = str(one.get("name") or "")
+        got = tc_read(one["cell"], kind, one["item"], name)
+        if isinstance(got, str):
+            continue
+        for signal, table in got:
+            which = (f"{label} · {signal}" if howmany > 1 or len(got) > 1
+                     else label)
+            up = bt_peak_col(table, "Positive peak at")
+            down = bt_peak_col(table, "Negative peak at")
+            out[which] = {
+                "up": [] if up is None else
+                pd.to_numeric(table[up], errors="coerce").dropna().tolist(),
+                "down": [] if down is None else
+                pd.to_numeric(table[down],
+                              errors="coerce").dropna().tolist()}
+    return out
+
+
+def tc_at(x, y, when):
+    """What the recording reads at each of those moments."""
+    if not len(when):
+        return np.array([]), np.array([])
+    at = np.asarray(when, float)
+    keep = (at >= float(np.nanmin(x))) & (at <= float(np.nanmax(x)))
+    at = at[keep]
+    return at, np.interp(at, np.asarray(x, float), np.asarray(y, float))
+
+
 def tc_profiles(sets, groups, used, labels):
     """
     📈 The beating profiles themselves, one against the other: the
     recordings as they were saved, over each other or one above the
-    other, with each one's own time and its own baseline taken off where
-    that helps. The comparison of the shapes, before any measure of them.
+    other, each from its own start and from a zero of its own — as it
+    was saved, its median, or a level clicked on the plot. The peaks each
+    one was saved with are drawn where they were marked, and measured
+    from that zero, so positive against negative and the symmetry of the
+    two can be read off the shapes themselves.
     """
     s = st.session_state
     from plotly.subplots import make_subplots
-    signals, failed = [], []
+    signals, failed, peaks = [], [], {}
     for (picked, _), label in zip(sets, groups):
         mine, bad = tc_signals(picked, label)
         signals += mine
         failed += bad
+        peaks.update(tc_signal_peaks(picked, label, len(picked)))
     if failed:
         st.warning("Could not read: " + "; ".join(failed)
                    + ". A figure holds the signal only when it was sent "
@@ -47450,48 +47508,101 @@ def tc_profiles(sets, groups, used, labels):
         st.caption("Neither of them holds the recording itself.")
         return
     s.setdefault("tc_way", TC_PROFILE_WAYS[0])
-    s.setdefault("tc_zero", True)
+    s.setdefault("tc_zeroway", TC_ZEROS[0])
     s.setdefault("tc_start", True)
-    w1, w2, w3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    s.setdefault("tc_peaks", True)
+    w1, w2 = st.columns([2, 2], vertical_alignment="bottom")
     w1.segmented_control("How to draw them", TC_PROFILE_WAYS, key="tc_way",
                          help="Over each other to see the shapes together; "
                               "one above the other to follow each one.")
-    w2.toggle("Start each at 0 s", key="tc_start",
+    w2.segmented_control(
+        "The zero", TC_ZEROS, key="tc_zeroway",
+        help="As saved keeps each recording's own level. Median puts each "
+             "one's resting level at 0. 🎯 Click a level takes the zero "
+             "from where you click on that recording — click again to "
+             "move it.")
+    w3, w4 = st.columns(2, vertical_alignment="bottom")
+    w3.toggle("Start each at 0 s", key="tc_start",
               help="Each recording drawn from its own beginning, so they "
-                   "line up however long after the start they were taken.")
-    w3.toggle("Baseline at 0", key="tc_zero",
-              help="Each one's own resting level taken off, so profiles "
-                   "that sat at different heights can be compared.")
+                   "line up however long after the start they were "
+                   "taken.")
+    w4.toggle("The peaks as saved", key="tc_peaks",
+              help="Every peak where it was marked on 💓 Beat analysis, "
+                   "the ones left out by hand already gone.")
+    clicking = str(s["tc_zeroway"]) == TC_ZEROS[2]
     stacked = str(s["tc_way"]) == TC_PROFILE_WAYS[1]
+    kept_zero = s.setdefault("_tc_zero", {})
     figure = (make_subplots(rows=len(signals), cols=1, shared_xaxes=True,
                             vertical_spacing=0.04,
                             subplot_titles=[n for n, _ in signals])
               if stacked else go.Figure())
-    said, unit = [], ""
+    said, unit, rows, where = [], "", [], {}
     for n, (name, frame) in enumerate(signals):
         when, value = tc_profile_axes(frame)
         if when is None or value is None:
             failed.append(f"{name}: no numbers in it")
             continue
-        x = pd.to_numeric(frame[when], errors="coerce")
-        y = pd.to_numeric(frame[value], errors="coerce")
+        x = pd.to_numeric(frame[when], errors="coerce").to_numpy(float)
+        y = pd.to_numeric(frame[value], errors="coerce").to_numpy(float)
         if s.get("tc_start"):
-            x = x - float(x.min())
-        if s.get("tc_zero"):
-            y = y - float(y.median())
+            x = x - float(np.nanmin(x))
+        middle = float(np.nanmedian(y))
+        zero = (0.0 if str(s["tc_zeroway"]) == TC_ZEROS[0]
+                else kept_zero.get(name, middle) if clicking else middle)
+        y = y - zero
         unit = unit or str(value)
+        colour = CELL_COLORS[n % len(CELL_COLORS)]
+        where[len(figure.data)] = (name, zero)
         trace = go.Scatter(x=x, y=y, mode="lines", name=name,
-                           line=dict(width=1.6,
-                                     color=CELL_COLORS[n % len(CELL_COLORS)]),
+                           line=dict(width=1.6, color=colour),
                            hovertemplate=f"{name}<br>%{{x:.4g}}<br>"
                                          "%{y:.4g}<extra></extra>")
+        panel = {"row": n + 1, "col": 1} if stacked else {}
+        figure.add_trace(trace, **panel)
         if stacked:
-            figure.add_trace(trace, row=n + 1, col=1)
-            figure.update_yaxes(title_text=str(value), row=n + 1, col=1)
-        else:
-            figure.add_trace(trace)
+            figure.update_yaxes(title_text=str(value), **panel)
+        mine = peaks.get(name) or {}
+        shift = float(np.nanmin(pd.to_numeric(frame[when],
+                                              errors="coerce"))) \
+            if s.get("tc_start") else 0.0
+        ups = downs = None
+        for which, shape, tint in (("up", "triangle-up", "#2ca02c"),
+                                   ("down", "triangle-down", "#9467bd")):
+            at, high = tc_at(x, y, [float(v) - shift
+                                    for v in (mine.get(which) or [])])
+            if which == "up":
+                ups = high
+            else:
+                downs = high
+            if s.get("tc_peaks") and at.size:
+                where[len(figure.data)] = (name, zero)   # click these too
+                figure.add_trace(go.Scatter(
+                    x=at, y=high, mode="markers", name=f"{name}, {which}",
+                    legendgroup=name, showlegend=False,
+                    marker=dict(size=9, symbol=shape, color=tint,
+                                line=dict(width=1, color="white")),
+                    hovertemplate=(f"{name}<br>%{{x:.4g}}<br>%{{y:.4g}}"
+                                   "<extra></extra>")), **panel)
         said.append(f"**{cells_md(name)}**: {len(frame):,} points over "
-                    f"{float(x.max() - x.min()):.4g} s")
+                    f"{float(np.nanmax(x) - np.nanmin(x)):.4g} s"
+                    + (f", zero at {bta.pretty(zero, 4)}" if zero else ""))
+        above = float(np.nansum(np.clip(y, 0, None)))
+        below = float(np.nansum(np.clip(-y, 0, None)))
+        rows.append({
+            "Which": name,
+            "Peaks up": 0 if ups is None else int(len(ups)),
+            "Mean up": float(np.nanmean(ups)) if ups is not None
+            and len(ups) else np.nan,
+            "Peaks down": 0 if downs is None else int(len(downs)),
+            "Mean down": float(np.nanmean(downs)) if downs is not None
+            and len(downs) else np.nan,
+            "Up ÷ down": (abs(float(np.nanmean(ups))
+                             / float(np.nanmean(downs)))
+                        if ups is not None and downs is not None
+                        and len(ups) and len(downs)
+                        and float(np.nanmean(downs)) else np.nan),
+            "Above the zero": (above / (above + below)
+                               if above + below else np.nan)})
     figure.update_layout(
         template="plotly_white",
         height=int(s.get("tc_height", 420)) * (len(signals) if stacked
@@ -47504,17 +47615,56 @@ def tc_profiles(sets, groups, used, labels):
                            else {}))
     if not stacked:
         figure.update_yaxes(title_text=unit)
+    if str(s["tc_zeroway"]) != TC_ZEROS[0]:
+        figure.add_hline(y=0, line_width=1, line_dash="dot",
+                         line_color="#888888")
     bt_bold_axes(figure)
     figure, drawn = tc_tune_box("prof", figure)
-    st.plotly_chart(figure, **drawn, key=f"tcf_prof_{stacked}",
-                    config={"displaylogo": False})
+    if clicking:
+        st.caption("🎯 Click a point on a recording: that height becomes "
+                   "its zero. Click another to move it.")
+        figure.update_layout(clickmode="event+select", dragmode="zoom")
+        event = st.plotly_chart(figure, **drawn, theme=None,
+                                on_select="rerun", selection_mode="points",
+                                key=f"tcf_prof_{stacked}_click",
+                                config={"displaylogo": False})
+        points = []
+        with contextlib.suppress(Exception):
+            points = list(event.selection.points or [])
+        if points:
+            hit = points[-1]
+            # the click stays in the chart's state, so it is acted on
+            # once: the same mark again would move the zero every run
+            mark = (int(hit.get("curve_number") or 0),
+                    float(hit.get("x") or 0.0), float(hit.get("y") or 0.0))
+            name, zero = where.get(mark[0], (None, 0.0))
+            if name is not None and s.get("_tc_click_last") != mark:
+                s["_tc_click_last"] = mark
+                kept_zero[name] = zero + mark[2]
+                app_rerun_here()
+    else:
+        st.plotly_chart(figure, **drawn, key=f"tcf_prof_{stacked}",
+                        config={"displaylogo": False})
     if said:
         st.markdown(" · ".join(said))
-    st.caption("The recordings as they were saved. ⚖️ Peak by peak, "
-               "above, measures them beat by beat.")
+    if rows and s.get("tc_peaks"):
+        with st.container(border=True):
+            st.markdown("#### ↕ Positive against negative, from this zero")
+            st.dataframe(pd.DataFrame(rows).round(6), **STRETCH,
+                         hide_index=True)
+            st.caption("Each peak read where it was marked, measured from "
+                       "the zero set above · Above the zero: the share of "
+                       "the whole recording that lies above it (0.5 is as "
+                       "much above as below). Move the zero and these "
+                       "follow.")
+    st.caption("The recordings as they were saved. ⚖️ Peak by peak "
+               "measures them beat by beat, with the test.")
     files = {"profiles.csv": pd.concat(
         [frame.assign(**{"Which": name}) for name, frame in signals],
         ignore_index=True).to_csv(index=False)}
+    if rows:
+        files["positive_against_negative.csv"] = pd.DataFrame(
+            rows).to_csv(index=False)
     tc_keep_box(figure, f"{tc_against(groups)}, the profiles", used, labels,
                 "prof", files,
                 {"source": "⚖️ Two cells", "tag": "📈 Profiles",
