@@ -41825,23 +41825,77 @@ def bt_one_beat_zoom(got, beat):
     s["bt_xmax"] = min(float(beat["end"]) + pad, float(x.max()))
 
 
-def bt_measure_marks(figure, x0, x1, base, top, said_long, said_high,
-                     colour="#444444"):
-    """↔ How long the peak is and ↕ how high, drawn on it: a line across
-    its foot with its length, and one up its middle with its height."""
-    middle = (float(x0) + float(x1)) / 2.0
-    figure.add_shape(type="line", x0=x0, x1=x1, y0=base, y1=base,
-                     line=dict(width=1.5, color=colour, dash="dot"))
-    paper = "rgba(255,255,255,0.75)"
-    figure.add_annotation(x=middle, y=base, text=said_long, showarrow=False,
-                          yshift=-15, bgcolor=paper, borderpad=2,
+BT_MARK_PAPER = "rgba(255,255,255,0.8)"
+BT_MARK_LONG = "#444444"        # how long the beat lasts
+BT_MARK_HIGH = "#2ca02c"        # how far up, as the peak is marked
+BT_MARK_DEEP = "#9467bd"        # how far down, as the trough is marked
+
+
+def bt_arrow(figure, x0, y0, x1, y1, colour=BT_MARK_LONG, width=1.4):
+    """A line from one point to the other with an arrowhead at each end."""
+    for (ax, ay), (x, y) in ((((x0, y0)), (x1, y1)),
+                             (((x1, y1)), (x0, y0))):
+        figure.add_annotation(x=float(x), y=float(y), ax=float(ax),
+                              ay=float(ay), xref="x", yref="y", axref="x",
+                              ayref="y", text="", showarrow=True,
+                              arrowhead=2, arrowsize=1.1, arrowwidth=width,
+                              arrowcolor=colour)
+
+
+def bt_mark_says(figure, x, y, text, colour, xshift=0, yshift=0):
+    """One measurement's number, on a light patch so that it reads over
+    the line."""
+    figure.add_annotation(x=float(x), y=float(y), text=str(text),
+                          showarrow=False, xshift=xshift, yshift=yshift,
+                          bgcolor=BT_MARK_PAPER, borderpad=2,
                           font=dict(size=11, color=colour))
-    figure.add_shape(type="line", x0=middle, x1=middle, y0=base, y1=top,
-                     line=dict(width=1.5, color=colour, dash="dot"))
-    figure.add_annotation(x=middle, y=(float(base) + float(top)) / 2.0,
-                          text=said_high, showarrow=False, xshift=38,
-                          bgcolor=paper, borderpad=2,
-                          font=dict(size=11, color=colour))
+
+
+def bt_beat_marks(figure, base, rise=None, stop=None, said_long="",
+                  up_at=None, top=None, said_high="",
+                  down_at=None, bottom=None, said_deep="", floor=False):
+    """
+    What one beat measures, drawn on the beat itself so that the picture
+    says what the numbers say: ↔ from where it rises off the baseline to
+    where it stops, back at it; ↕ from the baseline up to the top; and ↕
+    from the baseline down to the trough. Each end of the beat is marked
+    where it falls, and the baseline it is all read from is drawn too
+    when the plot has not drawn it already.
+    """
+    base = float(base)
+    if floor:
+        figure.add_hline(y=base, line_width=1.2, line_dash="dash",
+                         line_color="#888888")
+    if rise is not None and stop is not None and float(stop) > float(rise):
+        rise, stop = float(rise), float(stop)
+        for at, said in ((rise, "rises"), (stop, "stops")):
+            figure.add_vline(x=at, line_width=1, line_dash="dot",
+                             line_color=BT_MARK_LONG)
+            figure.add_annotation(x=at, y=1.0, yref="paper", text=said,
+                                  showarrow=False, yshift=-2,
+                                  bgcolor=BT_MARK_PAPER, borderpad=2,
+                                  font=dict(size=10, color=BT_MARK_LONG))
+        bt_arrow(figure, rise, base, stop, base, BT_MARK_LONG)
+        if said_long:
+            # along the bottom, between the two ends, where nothing else
+            # is drawn: on the line itself it lands on the signal
+            figure.add_annotation(x=(rise + stop) / 2.0, xref="x", y=0.0,
+                                  yref="paper", yanchor="bottom", yshift=4,
+                                  text=said_long, showarrow=False,
+                                  bgcolor=BT_MARK_PAPER, borderpad=2,
+                                  font=dict(size=11, color=BT_MARK_LONG))
+    for at, end, said, colour, side in (
+            (up_at, top, said_high, BT_MARK_HIGH, 1),
+            (down_at, bottom, said_deep, BT_MARK_DEEP, -1)):
+        if at is None or end is None or not np.isfinite(float(end)):
+            continue
+        at, end = float(at), float(end)
+        if abs(end - base) <= 0:
+            continue
+        bt_arrow(figure, at, base, at, end, colour)
+        if said:
+            bt_mark_says(figure, at, (base + end) / 2.0, said, colour,
+                         xshift=side * 38)
 
 
 def bt_one_beat_figure(got, beat, mirror, marks=True, wide=0):
@@ -41903,18 +41957,27 @@ def bt_one_beat_figure(got, beat, mirror, marks=True, wide=0):
             name=name, marker=dict(size=13, color=colour, symbol="diamond",
                                    line=dict(width=1.5, color="white")),
             hovertemplate=f"{name} %{{x:.4g}}<br>%{{y:.4g}}<extra></extra>"))
-    if marks and beat.get("pos"):
-        event = beat["pos"]
-        at = float(event["peak_x"])
-        foot = float(np.interp(at, x, base))
-        top = float(np.interp(at, x, y))
+    if marks and (beat.get("pos") or beat.get("neg")):
         unit = str(got.get("y_unit") or "")
         xu = str(got.get("x_unit") or "s")
-        bt_measure_marks(
-            figure, float(event["start"]), float(event["end"]), foot, top,
-            f"↔ {bta.pretty(float(event['end']) - float(event['start']), 3)}"
-            f" {xu}".rstrip(),
-            f"↕ {bta.pretty(abs(top - foot), 3)} {unit}".rstrip())
+        rise, stop = float(beat["start"]), float(beat["end"])
+        middle = float(np.interp((rise + stop) / 2.0, x, base))
+        marked = {"base": middle, "rise": rise, "stop": stop,
+                  "said_long": f"Duration {bta.pretty(stop - rise, 3)} "
+                               f"{xu}".rstrip()}
+        for event, where, high, said in (
+                (beat.get("pos"), "up_at", "top", "said_high"),
+                (beat.get("neg"), "down_at", "bottom", "said_deep")):
+            if not event:
+                continue
+            at = float(event["peak_x"])
+            foot = float(np.interp(at, x, base))
+            end = float(np.interp(at, x, y))
+            marked[where] = at
+            marked[high] = end
+            marked[said] = (("Height " if where == "up_at" else "Depth ")
+                            + f"{bta.pretty(end - foot, 3)} {unit}".rstrip())
+        bt_beat_marks(figure, **marked)
     figure.update_layout(
         template="plotly_white", height=300,
         margin=dict(l=10, r=10, t=10, b=30),
@@ -48217,8 +48280,8 @@ def tc_mean_beats(figure, beating, where, unit):
 
 
 TC_PEAK_SHOWN = ("Height (positive peak)", "Depth (negative peak)",
-                 "Beat duration", "Half-turn symmetry",
-                 "Mirror symmetry (positive peak)")
+                 "Positive ÷ negative peak", "Beat duration",
+                 "Half-turn symmetry", "Mirror symmetry (positive peak)")
 
 
 def tc_one_peak(beating, peaks, unit):
@@ -48270,15 +48333,34 @@ def tc_one_peak(beating, peaks, unit):
                   help="One peak across a whole page is a flat line: this "
                        "fits the drawing to the peak. 0 fits the page.")
         s.setdefault("tc_pk_marks", True)
-        q2.toggle("↔ Its length and ↕ its height", key="tc_pk_marks",
-                  help="The only things drawn on the peak: a line across "
-                       "its foot with how long it is, and one up its "
-                       "middle with how high. Off leaves the peak bare.")
+        q2.toggle("📏 Its measurements on it", key="tc_pk_marks",
+                  help="The only things drawn on the beat: where it rises "
+                       "off the baseline and where it stops, back at it, "
+                       "with how long that lasts; ↕ from the baseline up "
+                       "to the top; and ↕ from the baseline down to the "
+                       "trough. The numbers are the ones under the "
+                       "drawing. Off leaves the beat bare.")
         k = int(s["tc_pk_n"]) - 1
         at = held[k]
+        table = (peaks.get(which) or {}).get("table")
+        whole = tc_peak_row(table, at)
+        # the saved beat's own numbers, by the names its columns carry
+        rise = tc_said_num(whole, table, "Leaves baseline")
+        stop = tc_said_num(whole, table, "Back at baseline")
+        high = tc_said_num(whole, table, "Positive peak")
+        deep = tc_said_num(whole, table, "Negative peak")
+        down_at = tc_said_num(whole, table, "Negative peak at")
+        lasts = tc_said_num(whole, table, "Duration,")
+        marking = bool(s.get("tc_pk_marks"))
         before = float(s.get("tc_before") or 0.0) or 0.3
         after = float(s.get("tc_after") or 0.0) or 0.6
-        inside = (x >= at - before) & (x <= at + after)
+        left, right = at - before, at + after
+        if marking and rise is not None and stop is not None and stop > rise:
+            # the whole beat has to be in the picture for its length to
+            # mean anything: the window opens up to it
+            pad = 0.15 * (stop - rise)
+            left, right = min(left, rise - pad), max(right, stop + pad)
+        inside = (x >= left) & (x <= right)
         figure = go.Figure()
         figure.add_trace(go.Scatter(
             x=x[inside] - at, y=y[inside], mode="lines", name=f"peak {k + 1}",
@@ -48300,15 +48382,51 @@ def tc_one_peak(beating, peaks, unit):
                              line_color="#888888")
             figure.add_hline(y=0, line_width=1, line_dash="dot",
                              line_color="#888888")
-        if s.get("tc_pk_marks"):
-            low, high, top = tc_peak_foot(x, y, at)
-            if low is not None:
-                plain = re.search(r"\(([^)]+)\)", str(unit))
-                bt_measure_marks(
-                    figure, low - at, high - at, 0.0, top,
-                    f"↔ {bta.pretty(high - low, 3)} s",
-                    f"↕ {bta.pretty(top, 3)}"
-                    f"{' ' + plain.group(1) if plain else ''}")
+        if marking:
+            plain = re.search(r"\(([^)]+)\)", str(unit))
+            said = f" {plain.group(1)}" if plain else ""
+            top = float(np.interp(at, x, y))
+            # read from the baseline the beat was measured against, so
+            # the drawing says what the numbers under it say
+            base = top - high if high is not None else 0.0
+            marked = {"base": base, "floor": True}
+            if rise is not None and stop is not None and stop > rise:
+                marked.update(rise=rise - at, stop=stop - at,
+                              said_long="Duration "
+                                        f"{bta.pretty(lasts or stop - rise, 3)} s")
+            if high is not None:
+                marked.update(up_at=0.0, top=top,
+                              said_high=f"Height {bta.pretty(high, 3)}{said}")
+            elif tc_peak_foot(x, y, at)[0] is not None:
+                low, back, tall = tc_peak_foot(x, y, at)
+                marked.update(up_at=0.0, top=tall,
+                              said_high=f"Height {bta.pretty(tall, 3)}{said}")
+                marked.setdefault("rise", low - at)
+                marked.setdefault("stop", back - at)
+                marked.setdefault("said_long",
+                                  f"Duration {bta.pretty(back - low, 3)} s")
+            # a trough is below the baseline whichever way the saved
+            # number carries its sign
+            trough = None if deep is None else base - abs(deep)
+            if trough is not None and down_at is not None:
+                marked.update(down_at=down_at - at, bottom=trough,
+                              said_deep=f"Depth {bta.pretty(deep, 3)}{said}")
+            bt_beat_marks(figure, **marked)
+            # the top and the trough themselves, named as on 💓 Beat
+            # analysis, so the two arrows have something to point at
+            for where, value, name, colour in (
+                    (0.0, top, "top", BT_MARK_HIGH),
+                    (None if down_at is None else down_at - at,
+                     trough, "trough", BT_MARK_DEEP)):
+                if where is None or value is None:
+                    continue
+                figure.add_trace(go.Scatter(
+                    x=[where], y=[value], mode="markers", name=name,
+                    marker=dict(size=11, color=colour, symbol="diamond",
+                                line=dict(width=1.5, color="white")),
+                    showlegend=False,
+                    hovertemplate=f"{name} %{{x:.4g}} s"
+                                  "<br>%{y:.4g}<extra></extra>"))
         figure.update_layout(
             template="plotly_white", height=300,
             margin=dict(l=10, r=10, t=10, b=30),
@@ -48323,25 +48441,24 @@ def tc_one_peak(beating, peaks, unit):
         st.plotly_chart(figure, **(HUG if wide else STRETCH),
                         key=f"tcf_pk_{which}_{k}",
                         config={"displaylogo": False})
-        table = (peaks.get(which) or {}).get("table")
         row = {}
-        if table is not None and k < len(table):
+        if whole is not None:
             for label, start, _ in BT_PEAK_MEASURES:
-                column = bt_peak_col(table, start)
-                if column is not None:
-                    row[label] = pd.to_numeric(
-                        pd.Series([table.iloc[k][column]]),
-                        errors="coerce").iloc[0]
+                value = tc_said_num(whole, table, start)
+                if value is not None:
+                    row[label] = value
         shown = [m for m in TC_PEAK_SHOWN if m in row]
         if shown:
             for col, label in zip(st.columns(len(shown)), shown):
                 value = row.get(label)
                 col.metric(label.replace(" (positive peak)", " ↑")
                            .replace(" (negative peak)", " ↓")
+                           .replace("Positive ÷ negative peak", "↑ ÷ ↓")
                            .replace("Beat duration", "Duration"),
                            "–" if value is None
                            or not np.isfinite(float(value))
-                           else bt_neat(float(value)))
+                           else bt_neat(float(value)),
+                           help=BT_PEAK_SAY.get(label))
             sym = row.get("Half-turn symmetry")
             mirror = row.get("Mirror symmetry (positive peak)")
             words = []
@@ -48354,11 +48471,41 @@ def tc_one_peak(beating, peaks, unit):
             if words:
                 st.markdown(f"**Peak {k + 1}** of {cells_md(which)}: "
                             + ", ".join(words) + ".")
-        st.caption("The peak itself with its length and its height on "
-                   "it, and nothing else. The numbers are the ones "
-                   "measured on 💓 Beat analysis when it was saved, so "
-                   "they are the ones behind the comparison; the window "
-                   "is the one set above.")
+        st.caption("The beat itself, and on it: where it rises off the "
+                   "baseline and where it stops back at it, how long "
+                   "that lasts, how far it goes up to its top and how far "
+                   "down to its trough — and nothing else. Every number "
+                   "is read from the baseline the beat was measured "
+                   "against on 💓 Beat analysis when it was saved, so the "
+                   "drawing says what the numbers below it say. The "
+                   "window opens up to the whole beat; what is set above "
+                   "only widens it.")
+
+
+def tc_peak_row(table, at):
+    """The saved beat whose positive peak is the one being looked at, by
+    when it peaks and not by its place in the list, so a beat with no
+    peak up cannot shift the rest."""
+    if table is None or not len(table):
+        return None
+    column = bt_peak_col(table, "Positive peak at")
+    if column is None:
+        return None
+    when = pd.to_numeric(table[column], errors="coerce").to_numpy(float)
+    if not np.isfinite(when).any():
+        return None
+    return table.iloc[int(np.nanargmin(np.abs(when - float(at))))]
+
+
+def tc_said_num(row, table, start):
+    """One number out of a saved beat, or None where it has none."""
+    if row is None or table is None:
+        return None
+    column = bt_peak_col(table, start)
+    if column is None:
+        return None
+    value = pd.to_numeric(pd.Series([row[column]]), errors="coerce").iloc[0]
+    return float(value) if np.isfinite(value) else None
 
 
 def tc_peak_foot(x, y, at):
