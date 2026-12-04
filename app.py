@@ -38402,20 +38402,19 @@ def bt_plot(sid, got):
     mouse = st.segmented_control(
         "The mouse on the plot", BT_MOUSE, key="bt_mouse",
         label_visibility="collapsed",
-        help="🔍 Zoom: drag to zoom in, double-click to zoom out; a click "
-             "on a ▲ or ▼ removes that peak, a click on a ✕ puts it back. "
+        help="🔍 Zoom: drag to zoom in, double-click to zoom out. "
              "🗑 Remove peaks: drag a box over peaks to take them out of "
              "the beats all at once (a box over removed ones only puts "
              "them back). "
-             "🎯 Zero: a click on the signal makes that moment x = 0 "
-             "(everything marked moves with it); with “Where it first "
-             "crosses a level” chosen in 🎯 Zero of x at, the click takes "
-             "the height instead, and x = 0 goes where the signal first "
-             "reaches it. "
+             "🎯 Zero: drag a short box over the spot on the signal and "
+             "that moment becomes x = 0 (everything marked moves with "
+             "it); with “Where it first crosses a level” chosen in 🎯 Zero "
+             "of x at, it takes the height instead, and x = 0 goes where "
+             "the signal first reaches it. "
              "🔇 Quiet part: drag a box over a part with no beats to "
              "measure its noise. "
-             "📏 Measure: click two points on the signal (A, then B) to "
-             "measure between them. "
+             "📏 Measure: drag over one point on the signal (A), then "
+             "over the other (B), to measure between them. "
              "━ Baseline / Upper / Lower: drag across the plot at the "
              "height the line should be.") or BT_ZOOM
     # the two things most wanted for a figure, in sight: a clean plot and
@@ -38577,23 +38576,41 @@ def bt_plot(sid, got):
             "removed ones puts them back. Above the baseline it takes "
             "positive peaks, below it negative ones, across it both.")
     elif measuring:
-        fig.update_layout(dragmode="zoom", clickmode="event+select")
+        # a drag, not a click: only a drag comes back with the points in
+        # it, so the middle of a short drag is the spot meant
+        fig.update_layout(dragmode="select",
+                          newselection=dict(line=dict(color="#D62728",
+                                                      width=1.5)))
         event = st.plotly_chart(fig, key=f"btc_{ver}_measure", config=config,
-                                on_select="rerun", selection_mode="points",
+                                on_select="rerun",
+                                selection_mode=("box", "points"),
                                 **bt_chart_width(fig))
+        spot = level = None
         try:
             points = [p for p in (event.selection.points or [])
                       if fig.data[int(p.get("curve_number", -1))].name
                       == "signal"]
         except Exception:
             points = []
-        if points and mouse == BT_ZEROC:
-            bt_zero_here(sid, float(points[-1]["x"]),
-                         points[-1].get("y"))
-            s["_bt_chart_ver"] = ver + 1
-            app_rerun_here()
-        elif points:
-            s["_bt_measure_pending"] = (sid, float(points[-1]["x"]))
+        if points:
+            spot = float(np.mean([float(p["x"]) for p in points]))
+            heights = [float(p["y"]) for p in points
+                       if p.get("y") is not None]
+            level = float(np.mean(heights)) if heights else None
+        else:
+            try:
+                boxes = list(event.selection.box or [])
+            except Exception:
+                boxes = []
+            if boxes:
+                x0, x1 = sorted(float(v) for v in boxes[-1]["x"])
+                spot = (x0 + x1) / 2.0
+        if spot is not None and s.get(f"_bt_spot_{sid}") != spot:
+            s[f"_bt_spot_{sid}"] = spot
+            if mouse == BT_ZEROC:
+                bt_zero_here(sid, spot, level)
+            else:
+                s["_bt_measure_pending"] = (sid, spot)
             s["_bt_chart_ver"] = ver + 1
             app_rerun_here()
     else:
@@ -38618,12 +38635,13 @@ def bt_plot(sid, got):
         if points:
             s["_bt_chart_ver"] = ver + 1
             app_rerun_here()
-        st.caption("Click a ▲ ▼ to remove that peak, a ✕ to put it back, "
-                   "or untick it in 🔺 Peaks below. ↶ Undo takes back the "
-                   "last change. Drag to zoom in, double-click to zoom out; "
-                   "to keep the view while peaks are clicked out, use the "
-                   "🔎 window above. Too many small peaks: 🧹 Remove… → "
-                   "✨ Suggest.")
+        st.caption("Drag to zoom in, double-click to zoom out. To take a "
+                   "peak out of the beats, choose 🗑 Remove peaks above "
+                   "and drag a box over it (a box over removed ones puts "
+                   "them back), or untick it in 🔺 Peaks below. ↶ Undo "
+                   "takes back the last change; to keep the view while "
+                   "peaks go, use the 🔎 window above. Too many small "
+                   "peaks: 🧹 Remove… → ✨ Suggest.")
     # 📏 the measuring points: always while measuring, else once placed
     if measuring or s.get(f"bt_ma_{sid}") is not None \
             or s.get(f"bt_mb_{sid}") is not None:
@@ -47130,6 +47148,403 @@ def tc_read(cell, kind, item, label, wanted=None):
     return kept[key]
 
 
+# what dragging on a beating profile does. A plain click cannot be had:
+# Streamlit only hands the app the points of a drag (a box), so both the
+# zero and taking a peak out are done by dragging a box over the spot —
+# a few pixels are enough — as 💓 Beat analysis does it.
+TC_DRAGS = ("🔍 Zoom", "🎯 x = 0 here", "🗑 Those peaks out")
+
+
+def tc_part_of(label, signal):
+    """Which signal inside a save a table came from, by the name it is
+    given here: "" when the save holds only the one."""
+    text, head = str(signal), str(label)
+    if text.startswith(head):
+        text = text[len(head):]
+    return text.lstrip(" ·").strip()
+
+
+def tc_origin(one, label, signal):
+    """One recording, named the same wherever it is read from: which
+    cell, which save, and which signal inside it (several are saved
+    together as one analysis)."""
+    cell = str(one.get("cell") or "")
+    kind = str(one.get("kind") or "beats")
+    item = str(one.get("item") or "")
+    part = tc_part_of(label, signal)
+    origin = {"cell": cell, "kind": kind, "item": item, "part": part,
+              "name": str(one.get("name") or label), "key":
+              f"{cell}|{kind}|{item}|{part}"}
+    st.session_state.setdefault("_tc_origins", {})[origin["key"]] = origin
+    return origin
+
+
+def tc_out_of(key):
+    """The peaks taken out of one recording by hand on this tab."""
+    held = (st.session_state.get("_tc_out") or {}).get(str(key)) or {}
+    return [float(v) for v in (held.get("times") or [])]
+
+
+def tc_out_mark(origin, when, on=True):
+    """One peak out of the comparison by hand, or back in: by when it
+    peaks, the way 💓 Beat analysis marks the ones left out."""
+    s = st.session_state
+    held = s.setdefault("_tc_out", {})
+    key = str(origin["key"])
+    row = dict(held.get(key) or {})
+    row.update(origin)
+    times = [float(v) for v in (row.get("times") or [])]
+    when = float(when)
+    if on:
+        if not any(abs(v - when) <= 1e-9 for v in times):
+            times.append(when)
+    else:
+        times = [v for v in times if abs(v - when) > 1e-9]
+    row["times"] = sorted(times)
+    held[key] = row
+
+
+def tc_out_clear(key=None):
+    """Every peak back in, for one recording or for all of them."""
+    held = st.session_state.setdefault("_tc_out", {})
+    if key is None:
+        held.clear()
+    else:
+        held.pop(str(key), None)
+
+
+def tc_out_rows():
+    """Every recording a peak was taken out of by hand."""
+    return [row for row in (st.session_state.get("_tc_out") or {}).values()
+            if row.get("times")]
+
+
+def tc_near(times, when, within=None):
+    """The peak nearest a click, or None when the click is nowhere near
+    one."""
+    held = [float(v) for v in (times or []) if np.isfinite(float(v))]
+    if not held:
+        return None
+    when = float(when)
+    close = min(held, key=lambda v: abs(v - when))
+    if within is None:
+        gaps = [b - a for a, b in zip(sorted(held), sorted(held)[1:])]
+        within = (float(np.median(gaps)) / 2.0 if gaps
+                  else max(abs(close), 1.0))
+    return close if abs(close - when) <= max(float(within), 0.0) else None
+
+
+def tc_cut_beats(table, times):
+    """
+    One recording's beats without the ones taken out by hand: a beat goes
+    when a removed peak falls inside it, between where it leaves the
+    baseline and where it is back at it — the rule 💓 Beat analysis uses
+    — and else when it is that beat's own peak.
+    """
+    held = [float(v) for v in (times or []) if np.isfinite(float(v))]
+    if not held or table is None or not len(table):
+        return table
+    starts = bt_peak_col(table, "Leaves baseline")
+    ends = bt_peak_col(table, "Back at baseline")
+    low = high = None
+    if starts is not None and ends is not None:
+        low = pd.to_numeric(table[starts], errors="coerce").to_numpy(float)
+        high = pd.to_numeric(table[ends], errors="coerce").to_numpy(float)
+    tops = []
+    for start in ("Positive peak at", "Negative peak at"):
+        column = bt_peak_col(table, start)
+        if column is not None:
+            tops.append(pd.to_numeric(table[column],
+                                      errors="coerce").to_numpy(float))
+    gone = np.zeros(len(table), bool)
+    for when in held:
+        hit = None
+        if low is not None:
+            inside = (low <= when) & (when <= high)
+            if bool(inside.any()):
+                hit = inside
+        if hit is None and tops:
+            for at in tops:
+                same = np.isclose(at, when, rtol=1e-9, atol=1e-9)
+                if bool(same.any()):
+                    hit = same if hit is None else (hit | same)
+        if hit is not None:
+            gone |= hit
+    return table[~gone].reset_index(drop=True)
+
+
+def tc_beats_path(store, cell, kind, item, part=""):
+    """Where one recording's beats are inside a saved item, as that item
+    holds them."""
+    wanted = (("shown_beats.csv", "beats.csv") if kind == "figure"
+              else ("beats.csv",))
+    try:
+        held = [str(f) for f in cells_item_files(store, cell, kind, item)]
+    except Exception:
+        held = []
+    for name in wanted:
+        want = f"{part}/{name}" if part else name
+        if want in held:
+            return want
+    for name in wanted:
+        for one in held:
+            if one == name or one.endswith(f"/{name}"):
+                return one
+    return None
+
+
+def tc_out_save(row):
+    """
+    The peaks taken out here written into the saved analysis itself: its
+    beats without them, the beats as they were found kept beside them,
+    and the times in the analysis's own list of peaks removed by hand, so
+    that 💓 Beat analysis opens it the same way. -> how many beats went.
+    """
+    store = cell_store()
+    if store is None:
+        raise RuntimeError("OneDrive is not connected")
+    cell, kind = str(row["cell"]), str(row["kind"])
+    item, part = str(row["item"]), str(row.get("part") or "")
+    times = sorted(float(v) for v in (row.get("times") or []))
+    if not times:
+        return 0
+    record = json.loads(cells_item_file(store, cell, kind, item,
+                                        "item.json").decode("utf-8"))
+    folder = str(record.get("onedrive_path") or "")
+    if not folder:
+        raise RuntimeError("the save does not say which folder it is in")
+    path = tc_beats_path(store, cell, kind, item, part)
+    if path is None:
+        raise RuntimeError("it holds no beats to write again")
+    table = pd.read_csv(io.BytesIO(cells_item_file(
+        store, cell, kind, item, path)))
+    kept = tc_cut_beats(table, times)
+    where = f"{folder}/{part}" if part else folder
+    name = str(path).rsplit("/", 1)[-1]
+    try:
+        held = [str(f) for f in cells_item_files(store, cell, kind, item)]
+    except Exception:
+        held = []
+    # the beats as they were found, kept once, so nothing is lost
+    first = f"{part}/beats_as_found.csv" if part else "beats_as_found.csv"
+    if first not in held:
+        store.upload(where, "beats_as_found.csv", table.to_csv(index=False))
+    store.upload(where, name, kept.to_csv(index=False))
+    more = sorted({float(v) for v in (record.get("removed") or [])} | set(times))
+    changes = {"beats_edited_at": datetime.now().isoformat(timespec="seconds")}
+    if part and record.get("parts"):
+        parts = []
+        for one in record["parts"]:
+            if str(one.get("folder") or "") == part:
+                one = dict(one, removed=sorted(
+                    {float(v) for v in (one.get("removed") or [])}
+                    | set(times)))
+            parts.append(one)
+        changes["parts"] = parts
+    else:
+        changes["removed"] = more
+    db_patch_item(cell, kind, item, changes)
+    return int(len(table) - len(kept))
+
+
+def tc_number(value, fallback=-1):
+    """A whole number out of one field of a selection — 0 included, which
+    is why it is not written inline (0 or -1 is -1)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(fallback)
+
+
+def tc_said_out(gone):
+    """What was just taken out, in words."""
+    if not gone:
+        return ("No peak under that box, so nothing was taken out. Drag "
+                "it over the peak's own mark.")
+    said = ", ".join(f"the peak at {bta.pretty(w, 4)} s of {n}"
+                     for n, w in gone[:3])
+    return ("🗑 " + said + (f" and {len(gone) - 3} more" if len(gone) > 3
+                            else "") + " out of the comparison.")
+
+
+def tc_prof_drag(event, where, marked, beating, zeroing):
+    """
+    🎯 and 🗑 on a beating profile: the box dragged over it either makes
+    that moment the recording's x = 0, or takes every peak under it out
+    of the comparison. It is a box and not a click because a box is what
+    comes back with the points in it; a few pixels' drag is enough.
+    """
+    s = st.session_state
+    box, points = None, []
+    with contextlib.suppress(Exception):
+        boxes = list(event.selection.box or [])
+        box = boxes[-1] if boxes else None
+    with contextlib.suppress(Exception):
+        points = list(event.selection.points or [])
+    if box is None and not points:
+        return
+    if box is not None:
+        x0, x1 = sorted(float(v) for v in (box.get("x") or (0.0, 0.0)))
+        y0, y1 = sorted(float(v) for v in (box.get("y") or (0.0, 0.0)))
+    else:
+        xs = [float(p.get("x") or 0.0) for p in points]
+        ys = [float(p.get("y") or 0.0) for p in points]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    # the same box stays in the chart's state: it is acted on once, or
+    # the zero would walk and peaks would go on every run
+    same = (round(x0, 9), round(x1, 9), round(y0, 9), round(y1, 9),
+            len(points), bool(zeroing),
+            str((box or {}).get("yref") or ""))
+    if s.get("_tc_drag_last") == same:
+        return
+    s["_tc_drag_last"] = same
+    middle, midy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    if zeroing:
+        which, yref = None, str((box or {}).get("yref") or "")
+        if len(yref) > 1 and yref[1:].isdigit():       # one above the other
+            which = int(yref[1:]) - 1
+        if which is None or not 0 <= which < len(beating):
+            # over each other: the recording whose line runs nearest
+            best = None
+            for k, one in enumerate(beating):
+                with contextlib.suppress(Exception):
+                    at = float(np.interp(middle, one[1], one[2]))
+                    far = abs(at - midy)
+                    if best is None or far < best[0]:
+                        best = (far, k)
+            which = best[1] if best else 0
+        s["_tc_zero_pending"] = (which,
+                                 float(s.get(f"tc_dx_{which}") or 0.0)
+                                 + middle)
+        app_rerun_here()
+        return
+    gone = []
+    for hit in points:
+        spot = where.get(tc_number(hit.get("curve_number")))
+        if spot is None or not spot.get("mark"):
+            continue                        # the line itself, not a peak
+        when = tc_near(spot["peaks"],
+                       float(hit.get("x") or 0.0) + spot["shift"])
+        if when is not None:
+            tc_out_mark(spot["origin"], when)
+            gone.append((spot["name"], when))
+    if not gone and marked:
+        # a box beside a peak rather than over it: the nearest one, as
+        # far out as the box is wide
+        reach = x1 - x0
+        if reach <= 0:
+            xs = sorted(one["x"] for one in marked)
+            gaps = [b - a for a, b in zip(xs, xs[1:]) if b > a]
+            reach = float(np.median(gaps)) / 2.0 if gaps else 1.0
+        here = [one for one in marked
+                if abs(one["x"] - middle) <= reach]
+        if here:
+            one = min(here, key=lambda q: (abs(q["y"] - midy),
+                                           abs(q["x"] - middle)))
+            tc_out_mark(one["spot"]["origin"], one["when"])
+            gone.append((one["spot"]["name"], one["when"]))
+    s["_tc_out_note"] = tc_said_out(gone)
+    app_rerun_here()
+
+
+def tc_peak_drag(event):
+    """
+    ⚖️ A box dragged over a peak on the peak-by-peak chart takes it out
+    of the comparison: a bad selection gone from every chart, every table
+    and the test at once, and savable into the analysis it came from.
+    """
+    s = st.session_state
+    points = []
+    with contextlib.suppress(Exception):
+        points = list(event.selection.points or [])
+    if not points:
+        return
+    same = tuple(sorted((tc_number(p.get("curve_number")),
+                         tc_number(p.get("point_index",
+                                         p.get("point_number"))))
+                        for p in points))
+    if s.get("_tc_cut_last") == same:
+        return                      # acted on once, not on every run
+    s["_tc_cut_last"] = same
+    gone = []
+    for hit in points:
+        name = (s.get("_tc_peak_spots") or {}).get(
+            tc_number(hit.get("curve_number")))
+        came = (s.get("_tc_from") or {}).get(str(name)) or {}
+        origin = (s.get("_tc_origins") or {}).get(str(came.get("key") or ""))
+        times = [float(v) for v in (came.get("times") or [])]
+        at = tc_number(hit.get("point_index", hit.get("point_number")))
+        when = float(times[at]) if 0 <= at < len(times) else None
+        if origin is not None and when is not None and np.isfinite(when):
+            tc_out_mark(origin, when)
+            gone.append((name, when))
+    s["_tc_out_note"] = tc_said_out(gone)
+    app_rerun_here()
+
+
+def tc_out_box(where="prof"):
+    """
+    🗑 The peaks taken out of the comparison by hand: which they are, back
+    in with one click, and saved into the analysis they came from so that
+    they stay out wherever it is opened.
+    """
+    s = st.session_state
+    rows = tc_out_rows()
+    note = str(s.pop("_tc_out_note", "") or "")
+    if not rows and not note:
+        return
+    with st.container(border=True):
+        st.markdown("#### 🗑 Peaks taken out by hand")
+        if note:
+            st.caption(note)
+        for n, row in enumerate(rows):
+            said = str(row.get("name") or row.get("item") or "")
+            if row.get("part"):
+                said = f"{said} · {row['part']}"
+            times = [float(v) for v in row["times"]]
+            c1, c2, c3 = st.columns([4, 1.3, 1.6],
+                                    vertical_alignment="bottom")
+            c1.markdown(f"**{cells_md(said)}** — {len(times)} "
+                        + ("peak" if len(times) == 1 else "peaks")
+                        + " out, at "
+                        + ", ".join(f"{bta.pretty(v, 4)} s"
+                                    for v in times[:6])
+                        + ("…" if len(times) > 6 else ""))
+            c2.button("↩ Back in", key=f"tcb_in_{where}_{n}", **STRETCH,
+                      help="Every peak of this recording back in the "
+                           "comparison.",
+                      on_click=tc_out_clear, args=(row["key"],))
+            if c3.button("💾 Save it in the analysis",
+                         key=f"tcb_outsave_{where}_{n}", **STRETCH,
+                         type="primary",
+                         help="The analysis itself written again without "
+                              "them — its beats as they were found kept "
+                              "beside them — so they are out of every "
+                              "comparison and of 💓 Beat analysis too."):
+                try:
+                    gone = tc_out_save(row)
+                    tc_out_clear(row["key"])
+                    s.pop("_tc_read", None)
+                    s["_tc_out_note"] = (
+                        f"✅ {gone} " + ("beat" if gone == 1 else "beats")
+                        + f" out of “{said}” for good. The beats as they "
+                          "were found are kept beside them, in "
+                          "beats_as_found.csv.")
+                    app_rerun_here()
+                except Exception as exc:
+                    st.error(f"Could not write it: {exc}")
+        if len(rows) > 1:
+            st.button("↩ Put them all back", key=f"tcb_inall_{where}",
+                      on_click=tc_out_clear)
+        st.caption("Taken out here they are out of every chart, every "
+                   "table and the test at once. 💾 writes the analysis's "
+                   "beats again without them and marks them as left out "
+                   "by hand, so 💓 Beat analysis opens it the same way "
+                   "and works its numbers out again; its saved results "
+                   "and report keep the numbers they were saved with. "
+                   "Until 💾 nothing in OneDrive changes.")
+
+
 def tc_side(which, saved, cells, labels):
     """One side of the comparison: which cell, then which of its saved
     beat analyses (the newest by itself; more than one pools their
@@ -47193,6 +47608,8 @@ def tc_frames(picked, label):
     """Every peak of one side, each saved item a frame of its own (the
     measures under the names used here, whatever the units).
     -> ([(name, rows)], {measure: unit}, [what could not be read])."""
+    s = st.session_state
+    came = s.setdefault("_tc_from", {})
     frames, units, failed = [], {}, []
     for one in picked:
         name = str(one.get("name") or "")
@@ -47202,11 +47619,24 @@ def tc_frames(picked, label):
             failed.append(f"{name}: {got[:90]}")
             continue
         for signal, table in got:
+            origin = tc_origin(one, name, signal)
+            table = tc_cut_beats(table, tc_out_of(origin["key"]))
             rows, found = bt_peak_frame({"table": table}, signal)
             if rows.empty:
                 continue
             rows["Group"] = label
             rows["Signal"] = signal
+            # when each of these peaked, in the recording's own time, so
+            # one clicked on the chart can be taken out of it
+            when = pd.Series(np.nan, index=range(len(table)), dtype=float)
+            for start in ("Positive peak at", "Negative peak at"):
+                column = bt_peak_col(table, start)
+                if column is not None:
+                    when = when.fillna(pd.to_numeric(
+                        table[column].reset_index(drop=True),
+                        errors="coerce"))
+            came[signal] = {"key": origin["key"], "name": signal,
+                            "times": [float(v) for v in when.tolist()]}
             frames.append((signal, rows))
             units.update({m: u for m, u in found.items() if m not in units})
     return frames, units, failed
@@ -47333,9 +47763,12 @@ def tc_figure(sides, groups, every, what, unit, units, how, across,
     as a dot, or the two means with their SD."""
     s = st.session_state
     figure = go.Figure()
+    spots = {}
+    s["_tc_peak_spots"] = spots
     if how == "Peak by peak":
         for which, (_, frames) in enumerate(sides):
             for n, (name, rows) in enumerate(frames):
+                spots[len(figure.data)] = str(name)
                 x = (rows["Beat"] if across == "Beat number" else
                      pd.to_numeric(rows["When it happened"],
                                    errors="coerce"))
@@ -47589,8 +48022,9 @@ def tc_pictures(cells, labels):
 
 def tc_signals(picked, label):
     """The recordings behind one side: the figure's own part of the
-    signal where it was sent with its data, else the whole thing.
-    -> ([(name, frame)], [what could not be read])."""
+    signal where it was sent with its data, else the whole thing. Each
+    one says which save it came from, so a peak can be taken out of it.
+    -> ([(name, frame, origin)], [what could not be read])."""
     out, failed = [], []
     for one in picked:
         kind = one.get("kind") or "beats"
@@ -47602,7 +48036,8 @@ def tc_signals(picked, label):
             failed.append(f"{name}: {got}")
             continue
         out += [(f"{label} · {signal}" if len(picked) > 1 or
-                 len(got) > 1 else label, frame) for signal, frame in got]
+                 len(got) > 1 else label, frame,
+                 tc_origin(one, name, signal)) for signal, frame in got]
     return out, failed
 
 
@@ -47640,6 +48075,8 @@ def tc_signal_peaks(picked, label, howmany):
         for signal, table in got:
             which = (f"{label} · {signal}" if howmany > 1 or len(got) > 1
                      else label)
+            origin = tc_origin(one, name, signal)
+            table = tc_cut_beats(table, tc_out_of(origin["key"]))
             up = bt_peak_col(table, "Positive peak at")
             down = bt_peak_col(table, "Negative peak at")
             out[which] = {
@@ -47647,7 +48084,7 @@ def tc_signal_peaks(picked, label, howmany):
                 pd.to_numeric(table[up], errors="coerce").tolist(),
                 "down": [] if down is None else
                 pd.to_numeric(table[down], errors="coerce").tolist(),
-                "table": table}
+                "table": table, "origin": origin}
     return out
 
 
@@ -47821,7 +48258,7 @@ def tc_one_peak(beating, peaks, unit):
         p4.button("▶", key="tcb_pk_next", **STRETCH,
                   disabled=s["tc_pk_n"] == numbers[-1],
                   on_click=tc_peak_step, args=(numbers, 1))
-        s.setdefault("tc_pk_mirror", True)
+        s.setdefault("tc_pk_mirror", False)
         p5.toggle("🪞 Mirror it", key="tc_pk_mirror",
                   help="The peak laid back to front over itself about its "
                        "own top: where the two lines sit on each other, "
@@ -47834,9 +48271,9 @@ def tc_one_peak(beating, peaks, unit):
                        "fits the drawing to the peak. 0 fits the page.")
         s.setdefault("tc_pk_marks", True)
         q2.toggle("↔ Its length and ↕ its height", key="tc_pk_marks",
-                  help="Drawn on the peak itself: a line across its foot "
-                       "with how long it is, and one up its middle with "
-                       "how high.")
+                  help="The only things drawn on the peak: a line across "
+                       "its foot with how long it is, and one up its "
+                       "middle with how high. Off leaves the peak bare.")
         k = int(s["tc_pk_n"]) - 1
         at = held[k]
         before = float(s.get("tc_before") or 0.0) or 0.3
@@ -47856,10 +48293,13 @@ def tc_one_peak(beating, peaks, unit):
                 x=x[inside] - at, y=back, mode="lines", name="mirrored",
                 line=dict(width=float(s.get("tc_lw") or 1.6) + 0.4,
                           color="#d62728", dash="dot"), hoverinfo="skip"))
-        figure.add_vline(x=0, line_width=1, line_dash="dot",
-                         line_color="#888888")
-        figure.add_hline(y=0, line_width=1, line_dash="dot",
-                         line_color="#888888")
+        if s.get("tc_pk_mirror"):
+            # the two lines the mirror is read against, and nothing else:
+            # on its own the peak carries its measurements only
+            figure.add_vline(x=0, line_width=1, line_dash="dot",
+                             line_color="#888888")
+            figure.add_hline(y=0, line_width=1, line_dash="dot",
+                             line_color="#888888")
         if s.get("tc_pk_marks"):
             low, high, top = tc_peak_foot(x, y, at)
             if low is not None:
@@ -47874,6 +48314,7 @@ def tc_one_peak(beating, peaks, unit):
             margin=dict(l=10, r=10, t=10, b=30),
             xaxis_title="From the top of the peak (s)",
             yaxis_title=str(unit),
+            showlegend=bool(s.get("tc_pk_mirror")),
             legend=dict(orientation="h", yanchor="bottom", y=1.02))
         wide = int(s.get("tc_pk_wide") or 0)
         if wide:
@@ -47913,9 +48354,11 @@ def tc_one_peak(beating, peaks, unit):
             if words:
                 st.markdown(f"**Peak {k + 1}** of {cells_md(which)}: "
                             + ", ".join(words) + ".")
-        st.caption("Measured on 💓 Beat analysis when it was saved, so "
-                   "the numbers are the ones behind the comparison. The "
-                   "window is the one set above.")
+        st.caption("The peak itself with its length and its height on "
+                   "it, and nothing else. The numbers are the ones "
+                   "measured on 💓 Beat analysis when it was saved, so "
+                   "they are the ones behind the comparison; the window "
+                   "is the one set above.")
 
 
 def tc_peak_foot(x, y, at):
@@ -47980,7 +48423,9 @@ def tc_profiles(sets, groups, used, labels):
     s.setdefault("tc_way", TC_PROFILE_WAYS[0])
     s.setdefault("tc_start", True)
     s.setdefault("tc_peaks", True)
-    w1, w2, w3 = st.columns([2.4, 1, 1], vertical_alignment="bottom")
+    s.setdefault("tc_bare", False)
+    w1, w2, w3, w4 = st.columns([2.2, 1, 1, 1],
+                                vertical_alignment="bottom")
     w1.segmented_control("How to draw them", TC_PROFILE_WAYS, key="tc_way",
                          help="Over each other to see the shapes together; "
                               "one above the other to follow each one; "
@@ -47991,20 +48436,42 @@ def tc_profiles(sets, groups, used, labels):
                    "line up however long after the start they were "
                    "taken.")
     w3.toggle("The peaks as saved", key="tc_peaks",
+              disabled=bool(s.get("tc_bare")),
               help="Every peak where it was marked on 💓 Beat analysis, "
                    "the ones left out by hand already gone.")
+    w4.toggle("🧼 Just the lines", key="tc_bare",
+              help="Nothing on the recordings at all: no peak marks, no "
+                   "baseline, no legend — the lines by themselves, for a "
+                   "figure.")
+    bare = bool(s.get("tc_bare"))
     s.setdefault("tc_lw", 1.6)
-    st.slider("How thick the lines are", min_value=0.5, max_value=4.0,
+    s.setdefault("tc_drag", TC_DRAGS[0])
+    if str(s.get("tc_drag") or "") not in TC_DRAGS:
+        s["tc_drag"] = TC_DRAGS[0]
+    v1, v2 = st.columns([2.2, 1.8], vertical_alignment="bottom")
+    v1.slider("How thick the lines are", min_value=0.5, max_value=4.0,
               step=0.1, key="tc_lw",
               help="Thicker reads better in a figure; thinner shows every "
                    "wobble of the recording.")
+    v2.segmented_control("What dragging on a plot does", TC_DRAGS,
+                         key="tc_drag",
+                         help="🔍 Zoom as usual. 🎯 drag a box over a spot "
+                              "and that moment becomes that recording's "
+                              "x = 0. 🗑 drag a box over a bad peak and it "
+                              "is out of the comparison — gone from every "
+                              "chart, every table and the test, and "
+                              "savable into the analysis itself.")
+    mode = str(s.get("tc_drag") or TC_DRAGS[0])
+    zeroing = mode == TC_DRAGS[1]
+    removing = mode == TC_DRAGS[2]
+    boxing = zeroing or removing
     stacked = str(s["tc_way"]) == TC_PROFILE_WAYS[1]
     averaged = str(s["tc_way"]) == TC_PROFILE_WAYS[2]
     # each plot's own zero and how far it is slid along: typed here, or
     # taken from a click on the plot itself. Always live — the two
     # buttons only fill the boxes in.
     middles, spans = [], []
-    for _name, frame in signals:
+    for _name, frame, _origin in signals:
         when, value = tc_profile_axes(frame)
         middles.append(float(pd.to_numeric(frame[value], errors="coerce")
                              .median()) if value else 0.0)
@@ -48024,7 +48491,7 @@ def tc_profiles(sets, groups, used, labels):
                   help="Every recording back at the level it was saved "
                        "at.", on_click=tc_base_all,
                   args=(len(signals), False))
-        for n, (name, _frame) in enumerate(signals):
+        for n, (name, _frame, _origin) in enumerate(signals):
             e1, e2, e3, e4 = st.columns([3, 2, 2, 1],
                                         vertical_alignment="bottom")
             e1.markdown(f"**{cells_md(name)}**")
@@ -48045,15 +48512,23 @@ def tc_profiles(sets, groups, used, labels):
             e4.button("↺", key=f"tcb_reset_{n}", **STRETCH,
                       help="Its x = 0 and its baseline back as they were.",
                       on_click=tc_profile_reset, args=(n, 0.0))
-        st.caption("🎯 Click a point on a recording and that moment "
-                   "becomes its 0 s — the box above fills in, and can be "
-                   "typed over.")
+        st.caption("🗑 Drag a box over a bad peak on the plot and it is "
+                   "out of the comparison — the ones taken out are listed "
+                   "under the plot and can be written into the analysis "
+                   "itself." if removing else
+                   "🎯 Drag a box over a spot on a recording and that "
+                   "moment becomes its 0 s — the box above fills in, and "
+                   "can be typed over." if zeroing else
+                   "The boxes above can be typed in. To set a zero or "
+                   "take a bad peak out by hand, choose 🎯 or 🗑 under "
+                   "“What dragging on a plot does”.")
     figure = (make_subplots(rows=len(signals), cols=1, shared_xaxes=True,
                             vertical_spacing=0.04,
-                            subplot_titles=[n for n, _ in signals])
+                            subplot_titles=[n for n, _, _ in signals])
               if stacked else go.Figure())
     said, unit, rows, where, zeros, beating = [], "", [], {}, {}, []
-    for n, (name, frame) in enumerate(signals):
+    marked = []                 # every peak drawn, to find under a box
+    for n, (name, frame, origin) in enumerate(signals):
         when, value = tc_profile_axes(frame)
         if when is None or value is None:
             failed.append(f"{name}: no numbers in it")
@@ -48070,7 +48545,17 @@ def tc_profiles(sets, groups, used, labels):
         x = x - slid
         unit = unit or str(value)
         colour = tc_colour("prof", n)
-        where[len(figure.data)] = (n, name, slid)
+        mine = peaks.get(name) or {}
+        # back to the recording's own time, for a peak clicked on it
+        shift = (float(np.nanmin(pd.to_numeric(frame[when],
+                                               errors="coerce")))
+                 if s.get("tc_start") else 0.0) + slid
+        saved = [float(v) for v in (list(mine.get("up") or [])
+                                    + list(mine.get("down") or []))
+                 if np.isfinite(float(v))]
+        spot = {"n": n, "name": name, "slid": slid, "shift": shift,
+                "origin": mine.get("origin") or origin, "peaks": saved,
+                "mark": False}
         trace = go.Scatter(x=x, y=y, mode="lines", name=name,
                            line=dict(width=float(s.get("tc_lw") or 1.6),
                                      color=colour),
@@ -48078,13 +48563,10 @@ def tc_profiles(sets, groups, used, labels):
                                          "%{y:.4g}<extra></extra>")
         panel = {"row": n + 1, "col": 1} if stacked else {}
         if not averaged:
+            where[len(figure.data)] = spot
             figure.add_trace(trace, **panel)
         if stacked:
             figure.update_yaxes(title_text=str(value), **panel)
-        mine = peaks.get(name) or {}
-        shift = (float(np.nanmin(pd.to_numeric(frame[when],
-                                               errors="coerce")))
-                 if s.get("tc_start") else 0.0) + slid
         beating.append((name, x, y, colour,
                         [float(v) - shift for v in (mine.get("up") or [])]))
         ups = downs = None
@@ -48096,8 +48578,12 @@ def tc_profiles(sets, groups, used, labels):
                 ups = high
             else:
                 downs = high
-            if s.get("tc_peaks") and at.size and not averaged:
-                where[len(figure.data)] = (n, name, slid)  # these too
+            if ((s.get("tc_peaks") and not bare) or removing) \
+                    and at.size and not averaged:
+                where[len(figure.data)] = dict(spot, mark=True)  # these too
+                marked += [{"x": float(a), "y": float(h), "when": float(a)
+                            + shift, "spot": spot}
+                           for a, h in zip(at, high)]
                 figure.add_trace(go.Scatter(
                     x=at, y=high, mode="markers", name=f"{name}, {which}",
                     legendgroup=name, showlegend=False,
@@ -48137,39 +48623,37 @@ def tc_profiles(sets, groups, used, labels):
                                                else 1),
         margin=dict(l=10, r=10, t=40 if stacked else 10, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.02),
-        showlegend=not stacked)
+        showlegend=not stacked and not bare)
     figure.update_xaxes(
         title_text="From the peak (s)" if averaged else "Time (s)",
         **({"row": len(signals), "col": 1} if stacked else {}))
     if not stacked:
         figure.update_yaxes(title_text=unit)
-    if any(zeros.values()) or averaged:
+    if (any(zeros.values()) or averaged) and not bare:
         figure.add_hline(y=0, line_width=1, line_dash="dot",
                          line_color="#888888")
     bt_bold_axes(figure)
     figure, drawn = tc_tune_box("prof", figure,
-                                groups=[n for n, _ in signals])
-    # a click on any of it sets that plot's zero (the box above fills in)
-    figure.update_layout(clickmode="event+select", dragmode="zoom")
-    event = st.plotly_chart(figure, **drawn, theme=None,
-                            on_select="rerun", selection_mode="points",
-                            key=f"tcf_prof_{stacked}_{averaged}",
+                                groups=[n for n, _, _ in signals])
+    # 🎯 and 🗑 work by dragging a box: that is the only thing Streamlit
+    # hands back with the points in it (a plain click comes back empty)
+    if bare:
+        figure.update_layout(showlegend=False)
+    if boxing:
+        figure.update_layout(
+            dragmode="select",
+            newselection=dict(line=dict(color="#D62728", width=1.5)))
+    else:
+        figure.update_layout(dragmode="zoom", clickmode="event")
+    event = st.plotly_chart(figure, **drawn,
+                            theme=None if boxing else "streamlit",
+                            on_select="rerun" if boxing else "ignore",
+                            selection_mode=("box", "points"),
+                            key=f"tcf_prof_{stacked}_{averaged}_{mode}",
                             config={"displaylogo": False})
-    points = []
-    with contextlib.suppress(Exception):
-        points = list(event.selection.points or [])
-    if points:
-        hit = points[-1]
-        # the click stays in the chart's state, so it is acted on once:
-        # the same mark again would move the zero every run
-        mark = (int(hit.get("curve_number") or 0),
-                float(hit.get("x") or 0.0), float(hit.get("y") or 0.0))
-        which, name, slid = where.get(mark[0], (None, None, 0.0))
-        if which is not None and s.get("_tc_click_last") != mark:
-            s["_tc_click_last"] = mark
-            # the moment clicked, in the recording's own time
-            s["_tc_zero_pending"] = (which, slid + mark[1])
-            app_rerun_here()
+    if boxing:
+        tc_prof_drag(event, where, marked, beating, zeroing)
+    tc_out_box("prof")
     if shapes:
         st.markdown(" · ".join(shapes))
     elif said:
@@ -48188,7 +48672,8 @@ def tc_profiles(sets, groups, used, labels):
     st.caption("The recordings as they were saved. ⚖️ Peak by peak "
                "measures them beat by beat, with the test.")
     files = {"profiles.csv": pd.concat(
-        [frame.assign(**{"Which": name}) for name, frame in signals],
+        [frame.assign(**{"Which": name})
+         for name, frame, _origin in signals],
         ignore_index=True).to_csv(index=False)}
     if rows:
         files["positive_against_negative.csv"] = pd.DataFrame(
@@ -48441,8 +48926,29 @@ def tc_tab():
     figure, drawn = tc_tune_box(
         look, figure, inside=tuner, groups=groups, tint="main",
         wide=0 if look == "main" else min(1400, 240 + 170 * len(groups)))
-    st.plotly_chart(figure, **drawn, key=f"tcf_fig_{how}",
-                    config={"displaylogo": False})
+    cutting = False
+    if how == TC_CHARTS[0]:
+        s.setdefault("tc_cutclick", False)
+        st.toggle("🗑 Drag a box over a peak to take it out",
+                  key="tc_cutclick",
+                  help="A peak that was never a beat — a spike, a bump the "
+                       "lines picked up — out of the comparison: it goes "
+                       "from every chart, every table and the test, and "
+                       "can be written into the analysis itself. Drag a "
+                       "box over one dot or over several.")
+        cutting = bool(s.get("tc_cutclick"))
+    if cutting:
+        figure.update_layout(
+            dragmode="select",
+            newselection=dict(line=dict(color="#D62728", width=1.5)))
+    event = st.plotly_chart(
+        figure, **drawn, key=f"tcf_fig_{how}_{cutting}",
+        theme=None if cutting else "streamlit",
+        on_select="rerun" if cutting else "ignore",
+        selection_mode=("box", "points"), config={"displaylogo": False})
+    if cutting:
+        tc_peak_drag(event)
+    tc_out_box("peak")
     st.caption(f"{what}: {BT_PEAK_SAY.get(what, '')}")
     said = []
     for group in groups:
