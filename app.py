@@ -683,7 +683,10 @@ COMPANION_NEEDS = {
                          "series_table", "SERIES_STARTS", "axis_title"),
     "force_curve.py": ("baseline_after", "curve_stats", "corrected",
                        "table_to_send", "incline", "pad_zero",
-                       "side_fit", "side_line", "bridged", "line_value"),
+                       "side_fit", "side_line", "bridged", "line_value",
+                       "quiet_window", "rest_part", "saturated_peak",
+                       "moving_median", "flat_top_level", "flank_band",
+                       "straight_run", "longest_run", "r_squared"),
     "beat_analysis.py": ("excursions", "pair_beats", "beat_table",
                          "summary", "beat_figure", "suggest_thresholds",
                          "peak_table", "energy_factor", "ENERGY_UNITS",
@@ -30275,10 +30278,13 @@ FC_DRAWS = tuple(FC_DRAW_ROLE) + tuple(f"━ {label} bar"
 # what a line drawn stands for: its colour is that of the approach (the
 # retract) when it marks one, the same colour as that bar
 FC_ROLES = {"Line": None, "Approach": "app", "Retract": "ret"}
+# △ where the tip of the triangle goes over a clipped top
+FC_APEX_TIPS = ("⌂ Over the middle of the flat top",
+                "╳ Where the two flanks cross")
 FC_DEFAULTS = {"fc_base": True, "fc_corr": FC_CORRECT[1],
                "fc_shape": "Sloped", "fc_apex": False, "fc_apex_lo": 0.25,
                "fc_apex_hi": 0.9, "fc_apex_flat": 0.02,
-               "fc_apex_long": False,
+               "fc_apex_long": False, "fc_apex_tip": FC_APEX_TIPS[0],
                "fc_dir": "Either way", "fc_ksd": 3.0, "fc_run": 5,
                "fc_findstart": False, "fc_lw": 1.5, "fc_height": 440,
                "fc_zero": "As recorded", "fc_pad0": 0.0, "fc_pad1": 0.0,
@@ -30567,224 +30573,6 @@ def fc_line_card(side, fit, y, t, unit):
     return readout
 
 
-def fc_run_longest(flags):
-    """The longest run of True in a row: (first, last), or None."""
-    runs, start = [], None
-    for n, here in enumerate(np.asarray(flags, bool)):
-        if here and start is None:
-            start = n
-        elif not here and start is not None:
-            runs.append((start, n - 1))
-            start = None
-    if start is not None:
-        runs.append((start, len(flags) - 1))
-    return max(runs, key=lambda r: r[1] - r[0]) if runs else None
-
-
-def fc_r2(x, y, coeffs):
-    """How well a straight line holds: 1 is every point on it."""
-    y = np.asarray(y, float)
-    spread = float(np.sum((y - y.mean()) ** 2))
-    if spread <= 0:
-        return 1.0
-    left = float(np.sum((y - np.polyval(coeffs, np.asarray(x, float))) ** 2))
-    return float(max(0.0, 1.0 - left / spread))
-
-
-def fc_smooth(y, n):
-    """A short moving median: one noisy point above or below its
-    neighbours is gone, while a step or a flat stretch stays put."""
-    y = np.asarray(y, float)
-    n = int(n)
-    n = n + 1 if n % 2 == 0 else n
-    if n < 3 or y.size < n:
-        return y.copy()
-    wide = np.pad(y, n // 2, mode="edge")
-    return np.median(np.lib.stride_tricks.sliding_window_view(wide, n),
-                     axis=-1)
-
-
-def fc_flat_top(sm, floor, flat):
-    """
-    The flat line on top: where the curve stops rising because the
-    detector has run out. Read off a short moving median, so a single
-    point above the rest is not taken for the top, and taken as the
-    level of that whole stretch rather than its highest point — the
-    level is found again from the stretch it finds, two or three times,
-    so a top that drifts a little is still caught whole.
-    -> (level, first, last), or None.
-    """
-    level = float(np.max(sm))
-    found = None
-    for _ in range(4):
-        tall = level - floor
-        if tall <= 0:
-            return None
-        run = fc_run_longest(sm >= level - flat * tall)
-        if run is None:
-            return None
-        found = run
-        again = float(np.median(sm[run[0]:run[1] + 1]))
-        if abs(again - level) <= 1e-9 * max(1.0, abs(level)):
-            break
-        level = again
-    return (level, found[0], found[1]) if found else None
-
-
-def fc_flank_band(sm, start, step, hi_v, lo_v):
-    """Walking out from the flat top, the stretch of one flank between
-    two levels: it ends where the curve drops to the lower one, or turns
-    back up into the top. -> (first, last) indices, or None."""
-    n, i, inside = sm.size, int(start), []
-    while 0 <= i < n:
-        v = float(sm[i])
-        if v > hi_v:
-            if inside:
-                break                 # back up into the flat top
-        elif v < lo_v:
-            break                     # down into the baseline
-        else:
-            inside.append(i)
-        i += step
-    return (min(inside), max(inside)) if len(inside) >= 4 else None
-
-
-def fc_straight_run(t, y, idx, noise):
-    """
-    How much of a flank is straight. Growing out from its top end point
-    by point, the line is refitted each time; the stretch kept is the
-    longest one whose points still sit within the recording's own noise
-    of it, so the fit stops where the flank bends away instead of being
-    dragged round by the bend. -> the indices to fit.
-    """
-    n = sx = sy = sxx = sxy = syy = 0.0
-    best, worse = min(5, len(idx)), 0
-    for k, i in enumerate(idx, 1):
-        x, v = float(t[i]), float(y[i])
-        n += 1.0
-        sx += x
-        sy += v
-        sxx += x * x
-        sxy += x * v
-        syy += v * v
-        if k < 5:
-            continue
-        under = n * sxx - sx * sx
-        if under <= 0:
-            continue
-        slope = (n * sxy - sx * sy) / under
-        level = (sy - slope * sx) / n
-        left = syy - level * sy - slope * sxy
-        if (max(left, 0.0) / n) ** 0.5 <= max(1.8 * noise, 1e-15):
-            best, worse = k, 0
-        else:
-            worse += 1
-            if worse >= 10:
-                break
-    return np.sort(np.asarray(idx[:best], int))
-
-
-def fc_saturated_peak(t, y, low=0.25, high=0.9, flat=0.02):
-    """
-    △ How high the peak would have gone when its top is clipped — the
-    triangle drawn by hand, worked out instead: the rise fitted on its
-    straight part, the fall on its straight part, and the apex where the
-    two lines cross.
-
-    The flat line on top is where the saturation begins, so it is found
-    first (on a moving median, proof against single noisy points) and
-    read as a level, not as the highest point. From each of its two ends
-    the flank is followed out between ``low`` and ``high`` of the way
-    down to the baseline, and the fit is kept to the part of it that is
-    still straight. -> what was found, or why it could not be.
-    """
-    t = np.asarray(t, float)
-    y = np.asarray(y, float)
-    keep = np.isfinite(t) & np.isfinite(y)
-    t, y = t[keep], y[keep]
-    if t.size < 30:
-        return {"why": "too few points"}
-    sm = fc_smooth(y, max(3, y.size // 200))
-    edge = max(5, y.size // 20)
-    quiet = np.concatenate([y[:edge], y[-edge:]])
-    floor = float(np.median(quiet))
-    noise = max(float(np.median(np.abs(quiet - floor))) * 1.4826, 1e-15)
-    if float(np.max(sm)) - floor <= 0:
-        return {"why": "it never rises above its own baseline"}
-    found = fc_flat_top(sm, floor, flat)
-    if found is None:
-        return {"why": "no top to speak of"}
-    level, a, b = found
-    tall = level - floor
-    out = {"floor": floor, "top": level, "tall": tall, "noise": noise,
-           "clipped": (float(t[a]), float(t[b])), "points": int(b - a + 1),
-           "share": float(b - a + 1) / float(y.size)}
-    if b - a + 1 < 5:
-        return dict(out, why="the top is not flat enough to be clipped "
-                             "(only a point or two sit at the highest "
-                             "level)")
-    hi_v, lo_v = floor + high * tall, floor + low * tall
-    up_band = fc_flank_band(sm, a, -1, hi_v, lo_v)
-    down_band = fc_flank_band(sm, b, 1, hi_v, lo_v)
-    if up_band is None or down_band is None:
-        return dict(out, why="not enough of a flank on both sides of the "
-                             "top, between the two levels set below")
-    # each flank followed out from the top, and cut where it bends
-    rise = fc_straight_run(t, y, np.arange(up_band[1], up_band[0] - 1, -1),
-                           noise)
-    fall = fc_straight_run(t, y, np.arange(down_band[0], down_band[1] + 1),
-                           noise)
-    if rise.size < 4 or fall.size < 4:
-        return dict(out, why="not enough of a straight run on both sides "
-                             "of the top")
-    up = np.polyfit(t[rise], y[rise], 1)
-    down = np.polyfit(t[fall], y[fall], 1)
-    if up[0] <= 0 or down[0] >= 0:
-        return dict(out, why="the two sides do not rise and fall")
-    # how far from straight each flank is over its whole length: a
-    # straight one wanders no further from its line than the recording's
-    # own noise, a bending one much further
-    bend = 1.0
-    for first, last in (up_band, down_band):
-        part = np.arange(first, last + 1)
-        line = np.polyfit(t[part], y[part], 1)
-        off = float(np.std(y[part] - np.polyval(line, t[part])))
-        bend = max(bend, off / noise)
-    where = float((down[1] - up[1]) / (up[0] - down[0]))
-    apex = float(np.polyval(up, where))
-    # which way a bending flank leans: a curve fitted through the whole
-    # of it, carried up to the apex, says whether the straight line
-    # falls short of where the flank was heading or overshoots it. A
-    # flank that steepens as it rises makes the straight line fall
-    # short; one that is already easing off before the clipping makes it
-    # overshoot.
-    lean = 0.0
-    for first, last, line in ((up_band[0], up_band[1], up),
-                              (down_band[0], down_band[1], down)):
-        part = np.arange(first, last + 1)
-        if part.size >= 8:
-            with contextlib.suppress(Exception):
-                bent = np.polyfit(t[part], y[part], 2)
-                lean += float(np.polyval(bent, where)
-                              - np.polyval(line, where)) / (2.0 * tall)
-    out.update(up=up, down=down, apex=(where, apex), height=apex - floor,
-               lean=lean,
-               over=(apex - level) / tall if tall else 0.0,
-               r2=(fc_r2(t[rise], y[rise], up), fc_r2(t[fall], y[fall], down)),
-               rise_at=(float(t[rise[0]]), float(t[rise[-1]])),
-               fall_at=(float(t[fall[0]]), float(t[fall[-1]])),
-               used=(int(rise.size), int(fall.size)), bend=bend,
-               # how much of each flank between the two levels was still
-               # straight: well under all of it, and the flank is bending,
-               # so the apex is as low as the peak can have been
-               band=(int(up_band[1] - up_band[0] + 1),
-                     int(down_band[1] - down_band[0] + 1)))
-    if apex <= level:
-        out["why"] = ("the two lines cross at or below the flat top, so "
-                      "the top is not a clipped peak")
-    return out
-
-
 def fc_apex_lines(got, ylab):
     """
     ✏ The two fitted flanks put on the plot as lines drawn, meeting at
@@ -30804,11 +30592,12 @@ def fc_apex_lines(got, ylab):
                             ("ret", "fall_at", got["down"])):
         if long:
             end = got[side][0] if role == "app" else got[side][1]
+            start = (float(end), float(np.polyval(fit, end)))
         else:
-            # the corner of the triangle: where this flank's line meets
-            # the flat top, which is where the saturation begins
-            end = (got["top"] - fit[1]) / fit[0]
-        start = (float(end), float(np.polyval(fit, end)))
+            # the corner of the triangle: where this flank's own line
+            # meets the flat top, which is where the saturation begins
+            end = got["corners"][0 if role == "app" else 1]
+            start = (float(end), float(got["top"]))
         s["_fc_n"] = int(s.get("_fc_n", 0)) + 1
         lines.append({"id": s["_fc_n"],
                       "pts": [start, (where, apex)] if role == "app"
@@ -30870,9 +30659,25 @@ def fc_apex_box(t, m, ylab):
                            "from the whole flat stretch, not from the "
                            "highest point, so one noisy point above the "
                            "rest does not move it.")
-        got = fc_saturated_peak(t, y, float(s.get("fc_apex_lo") or 0.25),
-                                float(s.get("fc_apex_hi") or 0.9),
-                                float(s.get("fc_apex_flat") or 0.02))
+        if s.get("fc_apex_tip") not in FC_APEX_TIPS:
+            s["fc_apex_tip"] = FC_APEX_TIPS[0]
+        st.segmented_control(
+            "Where the tip goes", FC_APEX_TIPS, key="fc_apex_tip",
+            label_visibility="collapsed",
+            help="⌂ Over the middle of the flat top: the peak was the "
+                 "same shape either side of its tip, so the clipping "
+                 "began and ended the same time either side of it and "
+                 "the tip stands over the middle, as high as the two "
+                 "flanks reach there. ╳ Where the two flanks cross: no "
+                 "such assumption — the tip is where the force turned "
+                 "round if the press and the retract ran at their own "
+                 "speeds, which puts it off centre when one flank is "
+                 "steeper than the other.")
+        got = fcv.saturated_peak(t, y, float(s.get("fc_apex_lo") or 0.25),
+                                 float(s.get("fc_apex_hi") or 0.9),
+                                 float(s.get("fc_apex_flat") or 0.02),
+                                 middle=s.get("fc_apex_tip")
+                                 == FC_APEX_TIPS[0])
         unit = fc_force_unit(ylab) or bta_unit(ylab)
         if got.get("why"):
             st.warning(f"It cannot be worked out here: {got['why']}.",
@@ -30916,6 +30721,21 @@ def fc_apex_box(t, m, ylab):
                    f"the fall over {got['fall_at'][0]:.4g}–"
                    f"{got['fall_at'][1]:.4g} s "
                    f"({got['used'][1]} of {got['band'][1]}).")
+        if got.get("other") is not None:
+            apart = abs(got["other_height"] - got["height"])
+            st.caption(
+                f"The other reading, "
+                + ("╳ where the two flanks cross" if got.get("middle")
+                   else "⌂ over the middle of the flat top")
+                + f", puts the tip at {got['other'][0]:.4g} s and "
+                + f"{bta.pretty(got['other_height'], 4)} {unit}".strip()
+                + (" — the same, near enough, so the peak is much the "
+                   "same shape either side."
+                   if apart <= 0.03 * abs(got["height"] or 1.0) else
+                   f" — {apart / abs(got['height'] or 1.0) * 100:.0f}% "
+                   "apart, which is the press and the retract running at "
+                   "their own speeds. Where they do, the crossing is the "
+                   "moment the force turned round."))
         if bending:
             says = ("The flanks keep steepening as they go, so two "
                     "straight lines cross lower than the curve was "
@@ -30954,91 +30774,6 @@ def fc_apex_box(t, m, ylab):
                    "lower bound.")
 
 
-def fc_rest_part(y, after=True):
-    """
-    The stretch at one end of the recording where the force still sits
-    where it sits at that end: the flat part of the approach, or of the
-    retract. A clipped top is flatter than either of them, so a baseline
-    is only ever looked for in here, never on the saturation.
-    -> (first, last) indices.
-    """
-    y = np.asarray(y, float)
-    n = y.size
-    if n < 20:
-        return 0, n - 1
-    sm = fc_smooth(y, max(3, n // 200))
-    edge = max(5, n // 50)
-    level = float(np.median(sm[-edge:] if after else sm[:edge]))
-    span = float(np.max(sm) - np.min(sm)) or 1.0
-    near = np.abs(sm - level) <= 0.05 * span
-    allow = max(3, n // 500)
-    step = -1 if after else 1
-    i = (n - 1) if after else 0
-    last, away = i, 0
-    while 0 <= i < n:
-        if near[i]:
-            last, away = i, 0
-        else:
-            away += 1
-            if away > allow:
-                break
-        i += step
-    return (int(last), n - 1) if after else (0, int(last))
-
-
-def fc_quiet_window(t, y, after=True):
-    """
-    ✨ The quietest stretch on one side of the recording: of the windows
-    tried, the one whose points wobble least about a straight line
-    through them — where a baseline reads best — as wide as that allows
-    and as near the recording's own end as it allows. Only the flat part
-    at that end of the recording is looked at, so a saturated top (which
-    is flatter than any baseline) is never taken for one.
-    -> (from, to) in the recording's own time.
-    """
-    t = np.asarray(t, float)
-    y = np.asarray(y, float)
-    keep = np.isfinite(t) & np.isfinite(y)
-    t, y = t[keep], y[keep]
-    if t.size < 40 or float(t[-1]) - float(t[0]) <= 0:
-        return tuple(fcv.default_window(
-            t if t.size else np.asarray([0.0, 1.0]), after=after))
-    lo, hi = float(t[0]), float(t[-1])
-    span = hi - lo
-    half = span / 2.0
-    first_i, last_i = fc_rest_part(y, after)
-    first, last = float(t[first_i]), float(t[last_i])
-    if last - first < span / 50.0:
-        # no flat part to speak of at that end: half the recording, as
-        # it used to be
-        first, last = (hi - half, hi) if after else (lo, lo + half)
-    room = last - first
-    tried = []
-    for part in (0.6, 0.35, 0.18):
-        width = part * room
-        step = max(width / 6.0, span / 400.0)
-        start = first
-        while start + width <= last + 1e-12:
-            a, b = start, start + width
-            inside = (t >= a) & (t <= b)
-            if int(inside.sum()) >= 12:
-                xs, ys = t[inside], y[inside]
-                middle = xs - xs.mean()
-                with contextlib.suppress(Exception):
-                    line = np.polyval(np.polyfit(middle, ys, 1), middle)
-                    tried.append((float(np.std(ys - line)), width,
-                                  (hi - b) if after else (a - lo), a, b))
-            start += step
-    if not tried:
-        return tuple(fcv.default_window(t, after=after))
-    quiet = min(one[0] for one in tried)
-    # as quiet as the quietest (near enough), then as wide as that
-    # allows, then as close to the end of the recording as that allows
-    near = [one for one in tried if one[0] <= quiet * 1.3 + 1e-12]
-    best = max(near, key=lambda one: (one[1], -one[2]))
-    return (round(float(best[3]), 9), round(float(best[4]), 9))
-
-
 def fc_find_windows():
     """✨ Both windows found again, from the signal on the plot."""
     s = st.session_state
@@ -31046,8 +30781,8 @@ def fc_find_windows():
     if len(held) != 2:
         return
     t, y = held
-    s["fc_win0"] = fc_quiet_window(t, y, after=False)
-    s["fc_win"] = fc_quiet_window(t, y, after=True)
+    s["fc_win0"] = fcv.quiet_window(t, y, after=False)
+    s["fc_win"] = fcv.quiet_window(t, y, after=True)
     s["_fc_note_win"] = ("✨ Both windows set on the quietest stretch of "
                          "the flat part at each end — never on a flat top "
                          "in the middle, however quiet it is.")
@@ -31105,9 +30840,9 @@ def fc_baseline_controls(t, y, unit=""):
     for key in ("fc_mvb", "fc_rtb", "fc_mva", "fc_rta"):
         s.setdefault(key, 0.0)
     if "fc_win" not in s:
-        s["fc_win"] = fc_quiet_window(t, y, after=True)
+        s["fc_win"] = fcv.quiet_window(t, y, after=True)
     if "fc_win0" not in s:
-        s["fc_win0"] = fc_quiet_window(t, y, after=False)
+        s["fc_win0"] = fcv.quiet_window(t, y, after=False)
     mode = s["fc_corr"]
     uses = FC_USES.get(mode, ())
     opts = {"readout": {}, "fits": (None, None)}
