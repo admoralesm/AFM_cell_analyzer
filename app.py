@@ -30278,6 +30278,7 @@ FC_ROLES = {"Line": None, "Approach": "app", "Retract": "ret"}
 FC_DEFAULTS = {"fc_base": True, "fc_corr": FC_CORRECT[1],
                "fc_shape": "Sloped", "fc_apex": False, "fc_apex_lo": 0.25,
                "fc_apex_hi": 0.9, "fc_apex_flat": 0.02,
+               "fc_apex_long": False,
                "fc_dir": "Either way", "fc_ksd": 3.0, "fc_run": 5,
                "fc_findstart": False, "fc_lw": 1.5, "fc_height": 440,
                "fc_zero": "As recorded", "fc_pad0": 0.0, "fc_pad1": 0.0,
@@ -30751,7 +30752,23 @@ def fc_saturated_peak(t, y, low=0.25, high=0.9, flat=0.02):
         bend = max(bend, off / noise)
     where = float((down[1] - up[1]) / (up[0] - down[0]))
     apex = float(np.polyval(up, where))
+    # which way a bending flank leans: a curve fitted through the whole
+    # of it, carried up to the apex, says whether the straight line
+    # falls short of where the flank was heading or overshoots it. A
+    # flank that steepens as it rises makes the straight line fall
+    # short; one that is already easing off before the clipping makes it
+    # overshoot.
+    lean = 0.0
+    for first, last, line in ((up_band[0], up_band[1], up),
+                              (down_band[0], down_band[1], down)):
+        part = np.arange(first, last + 1)
+        if part.size >= 8:
+            with contextlib.suppress(Exception):
+                bent = np.polyfit(t[part], y[part], 2)
+                lean += float(np.polyval(bent, where)
+                              - np.polyval(line, where)) / (2.0 * tall)
     out.update(up=up, down=down, apex=(where, apex), height=apex - floor,
+               lean=lean,
                over=(apex - level) / tall if tall else 0.0,
                r2=(fc_r2(t[rise], y[rise], up), fc_r2(t[fall], y[fall], down)),
                rise_at=(float(t[rise[0]]), float(t[rise[-1]])),
@@ -30769,17 +30786,28 @@ def fc_saturated_peak(t, y, low=0.25, high=0.9, flat=0.02):
 
 
 def fc_apex_lines(got, ylab):
-    """✏ The two fitted flanks put on the plot as lines drawn, meeting at
-    the apex: the triangle, as it would have been drawn by hand."""
+    """
+    ✏ The two fitted flanks put on the plot as lines drawn, meeting at
+    the apex: the triangle, as it would have been drawn by hand. It
+    stands on the flat top — each side starts where that flank's own
+    line meets the saturation and rises to the tip — unless the lines
+    are asked for all the way down the flanks instead.
+    """
     s = st.session_state
     if not got or "apex" not in got or got.get("why"):
         return
     fc_lines_push()
     lines = copy.deepcopy(s.get("_fc_lines") or [])
     where, apex = got["apex"]
+    long = bool(s.get("fc_apex_long"))
     for role, side, fit in (("app", "rise_at", got["up"]),
                             ("ret", "fall_at", got["down"])):
-        end = got[side][0] if role == "app" else got[side][1]
+        if long:
+            end = got[side][0] if role == "app" else got[side][1]
+        else:
+            # the corner of the triangle: where this flank's line meets
+            # the flat top, which is where the saturation begins
+            end = (got["top"] - fit[1]) / fit[0]
         start = (float(end), float(np.polyval(fit, end)))
         s["_fc_n"] = int(s.get("_fc_n", 0)) + 1
         lines.append({"id": s["_fc_n"],
@@ -30855,9 +30883,16 @@ def fc_apex_box(t, m, ylab):
                            f"({got['points']} points).")
             return
         bending = float(got.get("bend") or 1.0) > 1.5
+        lean = float(got.get("lean") or 0.0)
+        heading = "How high it would have gone"
+        if bending and lean > 0.05:
+            heading = "It went at least this high"
+        elif bending and lean < -0.05:
+            heading = "It went at most this high"
+        elif bending:
+            heading = "Where two straight flanks cross"
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("It went at least this high" if bending
-                  else "How high it would have gone",
+        m1.metric(heading,
                   f"{bta.pretty(got['height'], 4)} {unit}".strip(),
                   delta=f"{got['over'] * 100:.0f}% over the flat top",
                   delta_color="off")
@@ -30882,26 +30917,73 @@ def fc_apex_box(t, m, ylab):
                    f"{got['fall_at'][1]:.4g} s "
                    f"({got['used'][1]} of {got['band'][1]}).")
         if bending:
+            says = ("The flanks keep steepening as they go, so two "
+                    "straight lines cross lower than the curve was "
+                    "heading: read this height as the least the peak can "
+                    "have been." if lean > 0.05 else
+                    "The flanks are already easing off before the "
+                    "clipping begins, so two straight lines cross higher "
+                    "than the curve was heading: read this height as the "
+                    "most the peak can have been." if lean < -0.05 else
+                    "The two flanks bend opposite ways, so the crossing "
+                    "is as likely to be high as low: read it as a rough "
+                    "figure.")
             st.info(f"A flank wanders {got['bend']:.1f} × the recording's "
                     "own noise away from a straight line, so it is curved "
-                    "rather than straight, and the fit is held to the part "
-                    "near the top. Two curved flanks cross lower than the "
-                    "real peak went: read this height as the least it can "
-                    "have been.", icon="📐")
+                    "rather than straight, and the fit is held to the "
+                    f"straight part near the top. {says}", icon="📐")
         elif got["over"] < 0.05:
             st.info("The apex is barely above the flat top, so this peak "
                     "was not really clipped: the top you see is close to "
                     "how high it went.", icon="✔")
-        b1, b2 = st.columns([1.6, 3])
+        b1, b2, b3 = st.columns([1.6, 1.5, 2.4],
+                                vertical_alignment="center")
         b1.button("✏ Draw the triangle", key="fc_apex_draw", **STRETCH,
                   type="primary", on_click=fc_apex_lines, args=(got, ylab),
-                  help="The two flanks put on the plot as lines drawn, "
-                       "meeting at the apex — the same lines as by hand, "
-                       "and each can be dragged from there.")
-        b2.caption("Worth checking: the flanks are straight only while "
+                  help="The triangle put on the plot as two lines drawn: "
+                       "it stands on the flat top, one side rising from "
+                       "each end of the saturation to the tip. Each line "
+                       "can be dragged from there.")
+        b2.toggle("Down the flanks", key="fc_apex_long",
+                  help="On: each line runs all the way down its flank "
+                       "instead of starting at the flat top, so it can "
+                       "be checked against the curve by eye.")
+        b3.caption("Worth checking: the flanks are straight only while "
                    "the cell answers in the same way. Where R² falls, "
                    "narrow the window above, or read the apex as a "
                    "lower bound.")
+
+
+def fc_rest_part(y, after=True):
+    """
+    The stretch at one end of the recording where the force still sits
+    where it sits at that end: the flat part of the approach, or of the
+    retract. A clipped top is flatter than either of them, so a baseline
+    is only ever looked for in here, never on the saturation.
+    -> (first, last) indices.
+    """
+    y = np.asarray(y, float)
+    n = y.size
+    if n < 20:
+        return 0, n - 1
+    sm = fc_smooth(y, max(3, n // 200))
+    edge = max(5, n // 50)
+    level = float(np.median(sm[-edge:] if after else sm[:edge]))
+    span = float(np.max(sm) - np.min(sm)) or 1.0
+    near = np.abs(sm - level) <= 0.05 * span
+    allow = max(3, n // 500)
+    step = -1 if after else 1
+    i = (n - 1) if after else 0
+    last, away = i, 0
+    while 0 <= i < n:
+        if near[i]:
+            last, away = i, 0
+        else:
+            away += 1
+            if away > allow:
+                break
+        i += step
+    return (int(last), n - 1) if after else (0, int(last))
 
 
 def fc_quiet_window(t, y, after=True):
@@ -30909,9 +30991,10 @@ def fc_quiet_window(t, y, after=True):
     ✨ The quietest stretch on one side of the recording: of the windows
     tried, the one whose points wobble least about a straight line
     through them — where a baseline reads best — as wide as that allows
-    and as near the recording's own end as it allows. The approach's
-    flat part and the retract's are found this way, the curve itself
-    never being quiet. -> (from, to) in the recording's own time.
+    and as near the recording's own end as it allows. Only the flat part
+    at that end of the recording is looked at, so a saturated top (which
+    is flatter than any baseline) is never taken for one.
+    -> (from, to) in the recording's own time.
     """
     t = np.asarray(t, float)
     y = np.asarray(y, float)
@@ -30923,11 +31006,17 @@ def fc_quiet_window(t, y, after=True):
     lo, hi = float(t[0]), float(t[-1])
     span = hi - lo
     half = span / 2.0
-    first, last = (hi - half, hi) if after else (lo, lo + half)
+    first_i, last_i = fc_rest_part(y, after)
+    first, last = float(t[first_i]), float(t[last_i])
+    if last - first < span / 50.0:
+        # no flat part to speak of at that end: half the recording, as
+        # it used to be
+        first, last = (hi - half, hi) if after else (lo, lo + half)
+    room = last - first
     tried = []
-    for part in (0.2, 0.12, 0.06):
-        width = part * span
-        step = max(width / 4.0, span / 400.0)
+    for part in (0.6, 0.35, 0.18):
+        width = part * room
+        step = max(width / 6.0, span / 400.0)
         start = first
         while start + width <= last + 1e-12:
             a, b = start, start + width
@@ -30959,8 +31048,9 @@ def fc_find_windows():
     t, y = held
     s["fc_win0"] = fc_quiet_window(t, y, after=False)
     s["fc_win"] = fc_quiet_window(t, y, after=True)
-    s["_fc_note_win"] = "✨ Both windows set on the quietest stretch of " \
-                        "each side."
+    s["_fc_note_win"] = ("✨ Both windows set on the quietest stretch of "
+                         "the flat part at each end — never on a flat top "
+                         "in the middle, however quiet it is.")
 
 
 def fc_window_row(t, y):
@@ -32204,6 +32294,16 @@ def fc_fig_box(figure, t, m, ylab, stem):
                       placeholder="e.g. the clipped peak")
         tag = str(s.get("fc_figtagown") or "").strip()
     st.text_input("Note", key="fc_fignote", placeholder="what it shows…")
+    s.setdefault("fc_figdata", True)
+    st.checkbox("Keep the file and the settings with it, so the curve "
+                "opens again here looking exactly like this",
+                key="fc_figdata",
+                help="The force file itself, the baseline and its windows, "
+                     "the lines drawn, the look and whichever markings are "
+                     "on, in the figure's own folder. ✏️ Open in 📈 Single "
+                     "force curve, on the figure in 🗂 Cells, then puts it "
+                     "all back as it is now. Without this, only the "
+                     "picture is kept.")
     st.caption(f"🔎 Showing {window}." if window
                else "Showing the whole curve.")
     if st.button(f"📌 Send it to {cell}", key="fcb_tocell", type="primary",
@@ -32223,6 +32323,20 @@ def fc_fig_box(figure, t, m, ylab, stem):
         if said:
             files["curve.txt"] = "\n".join(f"{a}: {b}" for a, b in said)
         saved = s.get("_fc_db_file")
+        with_data = {}
+        if s.get("fc_figdata") and saved:
+            # the same package a saved force curve keeps, so the figure
+            # opens again on this tab exactly as it is drawn now
+            try:
+                whole, kept = fc_db_package(saved[0], saved[1], title, note)
+                files.update(kept)
+                files["settings.json"] = json.dumps(
+                    whole.get("settings") or {}, indent=2, default=str)
+                with_data = {"raw": whole["raw"],
+                             "settings": whole.get("settings") or {}}
+            except Exception as exc:
+                st.warning(f"The picture is kept, but not the file and "
+                           f"settings behind it: {exc}", icon="⚠️")
         extra = {"source": "📈 Single force curve", "what": "A figure",
                  "tag": tag, "window": window,
                  "file": str(saved[0]) if saved else stem,
@@ -32233,6 +32347,7 @@ def fc_fig_box(figure, t, m, ylab, stem):
                              if isinstance(v, (int, float))
                              and not isinstance(v, bool)
                              and np.isfinite(float(v))}}
+        extra.update(with_data)
         if window:
             extra["window_x"] = [float(v) for v in
                                  sorted(map(float, s.get("fc_xr")))]
@@ -32241,7 +32356,9 @@ def fc_fig_box(figure, t, m, ylab, stem):
                          note, str(s.get("db_analyst") or ""))
             st.success(f"✅ “{title}”" + (f" ({tag})" if tag else "")
                        + f" is on {cell}'s page (🗂 Cells), and can be a "
-                         "panel in 🖼 Figure for publication.")
+                         "panel in 🖼 Figure for publication"
+                       + (", and ✏️ opens again here exactly like this."
+                          if with_data else "."))
         except Exception as exc:
             st.error(f"Could not send it: {exc}")
     st.divider()
@@ -32609,10 +32726,20 @@ def force_curve_tab():
     fc_cell_box(file_name, data)
 
 
+# every button on the tab: a button's key cannot be written back into
+# session state, so none of them is kept among a curve's settings (a new
+# button belongs in both of these)
+FC_BUTTON_KEYS = ("fc_apex_draw", "fc_auto", "fc_bars_reset",
+                  "fc_close_saved", "fc_csv", "fc_findwin", "fc_line_undo",
+                  "fc_send", "fc_send_bt", "fc_send_ft", "fc_send_sr",
+                  "fc_v_reset", "fc_v_up", "fc_v_down", "fc_v_left",
+                  "fc_v_right", "fc_v_zin", "fc_v_zout")
+#  buttons, uploads and downloads: their keys cannot be written back, so
+#  they are left out of the settings a saved curve or figure keeps
 FC_DB_SKIP = re.compile(
-    r"^fc_(auto|bars_reset|chart.*|csv|file|fig.*|fit_.*|line_del_.*|"
-    r"line_redo_.*|line_undo|send|send_bt|send_ft|send_sr|v_.*|"
-    r"close_saved)$")
+    r"^fc_(apex_draw|auto|bars_reset|chart.*|csv|file|fig.*|findwin|"
+    r"fit_.*|line_del_.*|line_redo_.*|line_undo|send|send_bt|send_ft|"
+    r"send_sr|v_.*|close_saved)$")
 
 
 def fc_close_saved():
@@ -32649,6 +32776,11 @@ def fc_db_restore(record, fetch):
     for key, value in (record.get("settings") or {}).items():
         if key == "_fc_lines" or not FC_DB_SKIP.match(key):
             s[key] = value
+    # a record kept by an older version may hold a button's own key, and
+    # writing one of those back makes Streamlit refuse to draw that
+    # button: they are no part of how the curve looks, so they go
+    for key in FC_BUTTON_KEYS:
+        s.pop(key, None)
 
 
 def fc_cell_box(file_name=None, data=None):
@@ -46596,6 +46728,41 @@ def cells_fig_to_beats(cell, item, row):
                         f"{trouble}")
 
 
+def cells_fig_to_force(cell, item, row):
+    """✏️ The figure opened in 📈 Single force curve: its own file and
+    every setting where it was saved with them, so the curve comes back
+    looking exactly as it was sent; else the raw file it was drawn
+    from."""
+    s = st.session_state
+    store = cell_store()
+    trouble = ""
+    try:
+        record = store.load_item(cell, "figure", item)
+        if record is None:
+            raise RuntimeError("it is not in OneDrive any more")
+        if not record.get("raw"):
+            raise RuntimeError("it was kept as a picture alone")
+        fc_db_restore(record, lambda rel: cells_item_file(
+            store, cell, "figure", item, rel))
+        s["db_cell"] = str(cell)
+        app_open_tab("📈 Single force curve")
+        return
+    except Exception as exc:
+        trouble = str(exc)
+    name = str((row or {}).get("file") or "")
+    if name and cells_to_force_tab(cell, name):
+        app_open_tab("📈 Single force curve")
+        s["_cells_note"] = (
+            f"👀 “{(row or {}).get('name')}” was kept as a picture alone, "
+            f"so {cells_md(name)} is open in 📈 Single force curve "
+            "instead: its baseline, lines and look are not as the figure "
+            "had them. Send the figure again with the box ticked to keep "
+            "them next time.")
+        return
+    s["_cells_note"] = ("⚠️ Could not open it in 📈 Single force curve: "
+                        f"{trouble}")
+
+
 def cells_fig_open(record, fetch):
     """📌 A figure sent to a cell: shown on its page in 🗂 Cells."""
     s = st.session_state
@@ -46660,7 +46827,8 @@ def cells_figures(store, cell, rows):
                            + (f" · 📊 of “{of_name}”"
                               if of_name not in ("", "nan") else ""))
                 f1, f2, f3 = st.columns([2, 1.6, 0.7])
-                if str(row.get("source") or "") == "💓 Beat analysis":
+                came = str(row.get("source") or "")
+                if came == "💓 Beat analysis":
                     f1.button("✏️ Open in 💓 Beat analysis",
                               key=f"cellsfige_{item}", **STRETCH,
                               on_click=cells_fig_to_beats,
@@ -46668,6 +46836,16 @@ def cells_figures(store, cell, rows):
                               help="The signal it was drawn from, with its "
                                    "peaks, its zero and every setting as "
                                    "they were: change it and send it again.")
+                elif came == "📈 Single force curve":
+                    f1.button("✏️ Open in 📈 Single force curve",
+                              key=f"cellsfigf_{item}", **STRETCH,
+                              on_click=cells_fig_to_force,
+                              args=(cell, item, row),
+                              help="The force file it was drawn from, with "
+                                   "its baseline, the lines drawn, the look "
+                                   "and the markings as they were: the "
+                                   "curve comes back looking just like "
+                                   "this.")
                 with f2:
                     cells_fig_data_box(cell, item, row)
                 with f3:
