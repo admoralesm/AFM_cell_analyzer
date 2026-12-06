@@ -12950,9 +12950,10 @@ class CellsUpload:
         return self._data
 
 
-def cells_files_to_beats(cell, names):
+def cells_files_to_beats(cell, names, open_tab=True):
     """💓 Raw files of a cell read in Beat analysis, as if added there, the
-    tab opened and the cell the one saved in."""
+    cell the one saved in; the tab opened too unless something else is
+    being opened instead."""
     s = st.session_state
     store = cell_store()
     # what is open there already is not opened twice
@@ -12963,7 +12964,8 @@ def cells_files_to_beats(cell, names):
     if not names:
         s["db_cell"] = str(cell)
         s["_app_toast"] = "💓 Those files are open here already."
-        app_open_tab("💓 Beat analysis")
+        if open_tab:
+            app_open_tab("💓 Beat analysis")
         return
     ups, failed = [], []
     for name in names:
@@ -12982,7 +12984,8 @@ def cells_files_to_beats(cell, names):
                        f"of {cell} open here.")
     if failed:
         s["_bt_note"] = "⚠️ Not read: " + "; ".join(failed)
-    app_open_tab("💓 Beat analysis")
+    if open_tab:
+        app_open_tab("💓 Beat analysis")
 
 
 def tab_files_add(cell, kind):
@@ -44741,7 +44744,7 @@ def ft_extras(sig, spec):
                                   retitle(f"{sig['ycol']} band-passed",
                                           sig["yu"]): filtered[1]})
             name = f"{sig['name'].split(' ', 1)[-1]} (band-pass)"
-            c, d = st.columns(2)
+            c, d, e = st.columns(3)
             c.button("📊 Send to beat analysis", key="ftb_bp_beat",
                      on_click=send_to_analysis,
                      args=(name, frame, "the Fourier filter"),
@@ -44750,6 +44753,12 @@ def ft_extras(sig, spec):
                      on_click=send_to_stack,
                      args=(name, frame, "the Fourier filter"),
                      kwargs={"meta": sig["meta"]}, **STRETCH)
+            e.button("🔗 Send to series", key="ftb_bp_series",
+                     on_click=send_to_series,
+                     args=(name, frame, "the Fourier filter"),
+                     kwargs={"meta": sig["meta"]}, **STRETCH,
+                     help="The filtered signal to the Series tab, after "
+                          "the recordings already there.")
         return filtered
 
 
@@ -45940,7 +45949,7 @@ def cells_figures(store, cell, rows):
                               if pub_tag_of(row) else "")
                            + (f" · 📊 of “{of_name}”"
                               if of_name not in ("", "nan") else ""))
-                f1, f2 = st.columns(2)
+                f1, f2, f3 = st.columns([2, 1.6, 0.7])
                 if str(row.get("source") or "") == "💓 Beat analysis":
                     f1.button("✏️ Open in 💓 Beat analysis",
                               key=f"cellsfige_{item}", **STRETCH,
@@ -45951,6 +45960,12 @@ def cells_figures(store, cell, rows):
                                    "they were: change it and send it again.")
                 with f2:
                     cells_fig_data_box(cell, item, row)
+                with f3:
+                    cells_send_popover(cell, {
+                        "what": "item", "kind": "figure", "item": item,
+                        "name": str(row.get("name") or item),
+                        "label": f"📌 {row.get('name')}"},
+                        f"cellsfigs_{item}")
     if len(figs) > many:
         st.button(f"Show all {len(figs)} figures", key=f"cellsb_figs_{cell}",
                   on_click=lambda: s.update(
@@ -46375,6 +46390,232 @@ def cells_delete_box(cell):
                   on_click=lambda: s.pop("_cells_del", None))
 
 
+CELLS_SEND_WHERE = ("🔗 Series", "📚 Stack & compare", "💓 Beat analysis")
+CELLS_SEND_DATA = {"figure": ("shown.csv", "data.csv", "profiles.csv"),
+                   "beats": ("data.csv",), "fourier": ("signal.csv",
+                                                       "data.csv"),
+                   "force": ("curve.csv", "data.csv"),
+                   "force_motion": ("data.csv",),
+                   "afm": ("plot.csv", "data.csv")}
+CELLS_SEND_SKIP = ("item.json", "index.csv", "settings.json",
+                   "statistics.csv", "report.txt", "notes.txt")
+
+
+def cells_item_tables(cell, kind, item, name):
+    """
+    The numbers behind one saved plot or analysis, as (label, table)
+    pairs: what another tab can draw. Its own data first, and failing
+    that any table of numbers it holds.
+    """
+    store = cell_store()
+    if store is None:
+        return []
+    want = CELLS_SEND_DATA.get(str(kind), ("data.csv",))
+    got = tc_read(cell, kind, item, str(name), wanted=want)
+    out = []
+    if not isinstance(got, str):
+        out = [(str(label), frame) for label, frame in got
+               if frame is not None and len(frame)
+               and frame.select_dtypes("number").shape[1] >= 2]
+    if out:
+        return out
+    try:
+        held = [str(f) for f in cells_item_files(store, cell, kind, item)]
+    except Exception:
+        return []
+    for path in [f for f in held if f.lower().endswith((".csv", ".tsv"))
+                 and f.rsplit("/", 1)[-1] not in CELLS_SEND_SKIP][:6]:
+        try:
+            frame = pd.read_csv(io.BytesIO(cells_item_file(
+                store, cell, kind, item, path)))
+        except Exception:
+            continue
+        if frame.select_dtypes("number").shape[1] < 2:
+            continue
+        inside = path.rsplit("/", 1)[0] if "/" in path else ""
+        out.append((f"{name} · {inside}" if inside else str(name), frame))
+    return out
+
+
+def cells_send_list(cell, rows, files):
+    """
+    Everything of a cell another tab can draw: each saved plot and
+    analysis, each readable file of numbers, and the AFM .ibw files,
+    which go to the tab that reads them.
+    """
+    things = []
+    for row in (rows if rows is not None else []):
+        kind = str(row.get("kind") or "")
+        if kind in ("across",):
+            continue
+        things.append({"key": f"item:{kind}:{row.get('item_id')}",
+                       "label": f"{CELL_KIND_ICONS.get(kind, '•')} "
+                                f"{row.get('name')}",
+                       "what": "item", "kind": kind,
+                       "item": str(row.get("item_id")),
+                       "name": str(row.get("name") or row.get("item_id"))})
+    for one in (files or []):
+        name = str(one.get("name") or one)
+        low = name.lower()
+        if low.endswith(".ibw"):
+            things.append({"key": f"ibw:{name}", "label": f"🔬 {name}",
+                           "what": "ibw", "name": name})
+        elif low.endswith((".csv", ".txt", ".tsv", ".dat", ".xlsx", ".xls")):
+            things.append({"key": f"file:{name}", "label": f"📎 {name}",
+                           "what": "file", "name": name})
+    return things
+
+
+def cells_send_things(cell, things, where=None):
+    """
+    📤 A cell's plots and files on to the tab that draws them: the numbers
+    to 🔗 Series or 📚 Stack & compare, each as a file of its own, or to
+    💓 Beat analysis as signals; the AFM .ibw files to 💓 Beat analysis,
+    which reads them, whichever was asked for.
+    """
+    s = st.session_state
+    store = cell_store()
+    where = str(where or s.get("cells_sendto") or CELLS_SEND_WHERE[0])
+    series, beats = where.startswith("🔗"), where.startswith("💓")
+    done, failed, images = [], [], []
+    for thing in things or ():
+        tables = []
+        if thing["what"] == "ibw":
+            images.append(thing["name"])
+            continue
+        if thing["what"] == "file":
+            try:
+                tables = [(re.sub(r"\.[^.]+$", "", thing["name"]),
+                           sc_read(store.cell_file(cell, thing["name"]),
+                                   thing["name"]))]
+            except Exception as exc:
+                failed.append(f"{thing['name']}: {exc}")
+                continue
+        else:
+            tables = cells_item_tables(cell, thing["kind"], thing["item"],
+                                       thing["name"])
+            if not tables:
+                failed.append(f"{thing['name']}: it holds no table of "
+                              "numbers")
+                continue
+        for label, frame in tables:
+            meta = {"file": str(label), "cell": str(cell)}
+            if beats:
+                send_to_analysis(str(label), frame, source=f"🗂 {cell}",
+                                 meta=meta)
+                done.append(str(label))
+                continue
+            slot = (send_to_series if series else send_to_stack)(
+                str(label), frame, source=f"🗂 Cells · {cell}", meta=meta)
+            if slot is None:
+                failed.append(f"{label}: every slot there is in use")
+            else:
+                done.append(f"{label} → file {slot + 1}")
+    read = []
+    if images:
+        before = set(s.get("_bt_files") or {})
+        cells_files_to_beats(cell, images, open_tab=False)
+        read = sorted(set(s.get("_bt_files") or {}) - before)
+    told = []
+    if done:
+        told.append(f"✅ {where}: " + ", ".join(done[:6])
+                    + (f" and {len(done) - 6} more" if len(done) > 6
+                       else ""))
+    if read:
+        told.append(f"🔬 {len(read)} AFM .ibw "
+                    + ("file" if len(read) == 1 else "files")
+                    + " in 💓 Beat analysis, where they are read: "
+                    + ", ".join(read[:4]) + ("…" if len(read) > 4 else "")
+                    + " (an image is not a line to plot, so it goes "
+                      "there).")
+    elif images:
+        told.append(f"⚠️ The {len(images)} AFM .ibw "
+                    + ("file" if len(images) == 1 else "files")
+                    + " could not be read: "
+                    + str(s.get("_bt_note") or "💓 Beat analysis says "
+                          "why").strip())
+    if failed:
+        told.append("⚠️ Not sent: " + "; ".join(failed[:4])
+                    + ("…" if len(failed) > 4 else ""))
+    s["_cells_sent_note"] = "  \n".join(told) or "Nothing was picked."
+    s["db_cell"] = str(cell)
+    if done:
+        s["_app_toast"] = f"📤 {len(done)} in {where}"
+        app_open_tab("🔗 Series" if series else "📚 Stack & compare"
+                     if not beats else "💓 Beat analysis")
+
+
+def cells_send_box(cell, rows, files):
+    """
+    📤 Everything of a cell on to a tab that draws it: 🔗 Series puts the
+    files one after another, 📚 Stack & compare lays them over each
+    other, 💓 Beat analysis reads them as recordings. All of it goes
+    unless some of it is taken off the list.
+    """
+    s = st.session_state
+    things = cells_send_list(cell, rows, files)
+    with st.container(border=True):
+        h1, h2 = st.columns([2, 2.4], vertical_alignment="bottom")
+        h1.markdown("**📤 Send its plots and files on**")
+        if s.get("cells_sendto") not in CELLS_SEND_WHERE:
+            s["cells_sendto"] = CELLS_SEND_WHERE[0]
+        h2.segmented_control("Where to", CELLS_SEND_WHERE,
+                             key="cells_sendto",
+                             help="🔗 Series: one after another along one "
+                                  "time axis. 📚 Stack & compare: over or "
+                                  "under each other. 💓 Beat analysis: "
+                                  "each read as a recording of its own.")
+        note = str(s.get("_cells_sent_note") or "")
+        if not things:
+            st.caption("Nothing to send yet: this cell holds no saved plot "
+                       "with its numbers and no file of numbers. Save an "
+                       "analysis or add a CSV below.")
+            if note:
+                st.caption(note)
+            return
+        labels = {one["key"]: one["label"] for one in things}
+        key = f"cells_send_{cell}"
+        if key not in s or not set(s.get(key) or ()) <= set(labels):
+            s[key] = list(labels)        # everything, until some is taken off
+        st.multiselect("What goes (everything, unless taken off)",
+                       list(labels), key=key,
+                       format_func=lambda k: labels.get(k, k),
+                       help="Saved plots and analyses go as their own "
+                            "numbers; files of numbers go as they are; AFM "
+                            ".ibw files go to 💓 Beat analysis, which reads "
+                            "them.")
+        picked = [one for one in things if one["key"] in (s.get(key) or ())]
+        b1, b2 = st.columns([1.5, 2.5], vertical_alignment="bottom")
+        b1.button("📤 Send them", key=f"cellsb_send_{cell}", type="primary",
+                  **STRETCH, disabled=not picked,
+                  on_click=cells_send_things, args=(cell, picked))
+        b2.button("↺ All of it again", key=f"cellsb_sendall_{cell}",
+                  **STRETCH, on_click=lambda: s.pop(key, None),
+                  help="Everything back on the list.")
+        if note:
+            st.caption(note)
+        st.caption(f"{len(things)} to send. Each lands as a file of its "
+                   "own there, named as it is here, with this cell on it. "
+                   "Its x = 0 and its colour are set there, as for any "
+                   "file.")
+
+
+def cells_send_one(cell, thing, where):
+    """📤 One saved plot or file of a cell on its own."""
+    cells_send_things(cell, [thing], where)
+
+
+def cells_send_popover(cell, thing, key):
+    """📤 One thing's own send: to 🔗 Series or 📚 Stack & compare."""
+    with st.popover("📤", **STRETCH,
+                    help="Send its numbers to 🔗 Series or 📚 Stack & "
+                         "compare."):
+        st.markdown(f"**{thing['label']}**")
+        for n, place in enumerate(CELLS_SEND_WHERE):
+            st.button(place, key=f"{key}_{n}", **STRETCH,
+                      on_click=cells_send_one, args=(cell, thing, place))
+
+
 def cells_items_panel(cell, rows, title, key, empty, filed=None):
     """A cell's analyses (or plots), each with its tab, date and 📂 to put
     it back on its tab; ▶️ Load all puts back the newest of each tab."""
@@ -46388,8 +46629,8 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
         return
     for n, row in enumerate(rows[:30]):
         kind = str(row.get("kind"))
-        i1, i2, i3, i4 = st.columns([4, 1, 1, 1],
-                                    vertical_alignment="center")
+        i1, i2, i5, i3, i4 = st.columns([4, 1, 1, 1, 1],
+                                        vertical_alignment="center")
         when = str(row.get("saved_at") or "")[:16].replace("T", " ")
         i1.markdown(f"{CELL_KIND_ICONS.get(kind, '•')} **{cells_md(row.get('name'))}**  \n"
                     f"<span style='font-size:0.8rem;opacity:0.7'>"
@@ -46399,6 +46640,13 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
                   args=(cell, kind, str(row.get("item_id"))),
                   help=f"Open it on {CELL_KINDS.get(kind, kind)}, with its "
                        "data and every setting.")
+        with i5:
+            cells_send_popover(cell, {
+                "what": "item", "kind": kind,
+                "item": str(row.get("item_id")),
+                "name": str(row.get("name") or row.get("item_id")),
+                "label": f"{CELL_KIND_ICONS.get(kind, '•')} "
+                         f"{row.get('name')}"}, f"cellss_{key}_{n}")
         with i3:
             cells_rename_box(cell, kind, str(row.get("item_id")), row, key)
         made = (filed or {}).get(str(row.get("item_id"))) or []
@@ -46436,13 +46684,20 @@ def cells_files_panel(cell, files):
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
     for n, f in enumerate(files[:40]):
-        i1, i2, i3 = st.columns([4, 1, 1], vertical_alignment="center")
+        i1, i2, i4, i3 = st.columns([4, 1, 1, 1],
+                                    vertical_alignment="center")
         i1.markdown(file_label(f["name"], f.get("url"), f.get("size")),
                     unsafe_allow_html=True)
         if f["name"] in readable:
             i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
                       args=(cell, [f["name"]]),
                       help="Open it in 💓 Beat analysis.")
+            with i4:
+                low = str(f["name"]).lower()
+                cells_send_popover(cell, {
+                    "what": "ibw" if low.endswith(".ibw") else "file",
+                    "name": str(f["name"]),
+                    "label": f"📎 {f['name']}"}, f"cellssf_{n}")
         i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
                   args=(cell, {"type": "file", "name": f["name"],
                                "label": f["name"]}),
@@ -46543,6 +46798,7 @@ def cells_one(store, items):
                           "plots saved in it.")
     with k3.container(border=True):
         cells_files_panel(cell, files)
+    cells_send_box(cell, rows, files)
     if not mine.empty and "analysed_by" in mine:
         names = sorted({str(v).strip() for v in mine["analysed_by"]
                         if str(v).strip() not in ("", "nan", "None")})
