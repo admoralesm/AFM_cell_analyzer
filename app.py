@@ -11191,22 +11191,27 @@ def sc_upload_key(i):
 
 
 def send_to_stack(name, frame, source="the video", stats=None,
-                  zero_mode=None, lines=None, series=False, meta=None):
+                  zero_mode=None, lines=None, series=False, meta=None,
+                  peaks=None):
     """Put a table in the first free slot of the Stack & compare tab (or,
     with ``series``, of the Series tab). ``zero_mode``: where that file's
     x = 0 starts out (one of the stack's zero options), e.g. "As in the
     file" for time already counted from a chosen moment. ``meta``: what
-    the recording's own file says about it (see file_meta)."""
+    the recording's own file says about it (see file_meta). ``peaks``:
+    peaks already worked out somewhere else, kept as that file's own
+    there — {"at": the x of each, "direction": both/up/down, "height":
+    what the tab's own finder needs to clear, so it adds none of its
+    own}."""
     with sc_namespace(SC_PLACES["series" if series else "stack"]):
         return _send_here(name, frame, source, stats, zero_mode, lines,
-                          meta)
+                          meta, peaks)
 
 
 def send_to_series(name, frame, source="the video", stats=None,
-                   zero_mode=None, lines=None, meta=None):
+                   zero_mode=None, lines=None, meta=None, peaks=None):
     """The same, into the Series tab."""
     return send_to_stack(name, frame, source, stats, zero_mode, lines,
-                         series=True, meta=meta)
+                         series=True, meta=meta, peaks=peaks)
 
 
 def file_meta(file="", k=None, k_from="", invols=None, invols_from="",
@@ -13686,7 +13691,8 @@ def send_to_fourier(name, frame, source="the video", stats=None,
     return sid
 
 
-def _send_here(name, frame, source, stats, zero_mode, lines, meta=None):
+def _send_here(name, frame, source, stats, zero_mode, lines, meta=None,
+               peaks=None):
     s = st.session_state
     if frame is None:
         return
@@ -13714,6 +13720,20 @@ def _send_here(name, frame, source, stats, zero_mode, lines, meta=None):
         s[f"{SCP}pkk{free}"] = float(meta["k"])
     if (meta or {}).get("y_unit") in ("nm", "µm", "m"):
         s[f"{SCP}pkdu{free}"] = meta["y_unit"]
+    # peaks found somewhere else: kept exactly as they were marked there,
+    # with a threshold this file's own finder cannot clear, so nothing is
+    # added to them until that number is lowered here
+    at = [float(v) for v in ((peaks or {}).get("at") or ())
+          if np.isfinite(float(v))]
+    if at:
+        s[f"{SCP}pk{free}"] = True
+        s[f"{SCP}pkadd{free}"] = sorted(at)
+        s[f"{SCP}pkrm{free}"] = []
+        s[f"{SCP}pkd{free}"] = str((peaks or {}).get("direction") or "both")
+        s[f"{SCP}pksep{free}"] = 0.0
+        if (peaks or {}).get("height") is not None:
+            s[f"{SCP}pkh{free}"] = float(peaks["height"])
+        s[f"{SCP}pkfrom{free}"] = str((peaks or {}).get("from") or "")
     if sc is not None and zero_mode in sc.ZERO_MODES:
         s[f"{SCP}zmode{free}"] = zero_mode
     # lines drawn on the way (x as sent): that file's hand lines there
@@ -35025,6 +35045,9 @@ def sc_slot(i, n=3):
             removed=[v - zero for v in s.get(f"{SCP}pkrm{i}") or ()],
             added=[v - zero for v in s.get(f"{SCP}pkadd{i}") or ()])
         hand = set(int(v) for v in found["added"])
+        # peaks that came with the file, from the tab that worked them out
+        came = str(s.get(f"{SCP}pkfrom{i}") or "").strip()
+        from_say = f"as marked in {came}" if came else "added by hand"
         peak_marks = []
         for side, symbol, text in (("up", "triangle-up", "peak"),
                                    ("down", "triangle-down", "dip")):
@@ -35033,7 +35056,7 @@ def sc_slot(i, n=3):
             peak_marks.append((x[picks[~mine]], y[picks[~mine]], symbol,
                                text, 1))
             peak_marks.append((x[picks[mine]], y[picks[mine]],
-                               symbol + "-open", f"{text}, added by hand", 2))
+                               symbol + "-open", f"{text}, {from_say}", 2))
         peak_stats = found["stats"]
         order = np.argsort(x)
         threshold_lines = []
@@ -35043,8 +35066,9 @@ def sc_slot(i, n=3):
             threshold_lines.append(fit_y[order] - peaks["height"])
         edits = ""
         if found["n_removed"] or len(hand):
-            edits = (f" · by hand: {found['n_removed']} taken out, "
-                     f"{len(hand)} added (hollow)")
+            edits = (f" · {found['n_removed']} taken out, {len(hand)} "
+                     + (f"{from_say} (hollow)" if came
+                        else "added by hand (hollow)"))
         st.caption(f"⛰ {len(found['up'])} peaks up, {len(found['down'])} "
                    "down counted (▲ ▼ on the plot)" + edits)
     # this file as plotted (its zero, baseline taken off if so) to the
@@ -38058,6 +38082,7 @@ def bt_window_box(sid, got):
         help="How much of the recording is shown. A window stays where it "
              "is while peaks are clicked out; dragging on the plot zooms "
              "too, but that zoom goes when the plot is drawn again.")
+    bt_window_typed(sid, got, first, last, xu)
     a, b = s.get("bt_xmin"), s.get("bt_xmax")
     if s["bt_window"] == BT_WINDOWS[0] or a is None or b is None:
         w3.caption("Drag on the plot to zoom, or choose a window to walk "
@@ -38081,6 +38106,35 @@ def bt_window_box(sid, got):
                       bt_xmin=s[where], bt_xmax=min(s[where] + span, last)))
     else:
         w3.caption("The whole recording fits in this window.")
+
+
+def bt_window_typed(sid, got, first, last, xu):
+    """
+    📐 Exactly what stretch the plot shows, typed: from x to x. The plot
+    is what a figure sent to a cell holds, so one stretch of the
+    recording — with 🧼 Signal only, the signal alone — is two boxes
+    away. It stays while peaks are taken out.
+    """
+    said = f" ({xu})" if xu else ""
+    c1, c2, c3 = st.columns([1.5, 1.5, 1], vertical_alignment="bottom")
+    c1.number_input(f"📐 Show x from{said}", key="bt_xmin", value=None,
+                    format="%.6g", placeholder=f"{first:.6g}",
+                    help="Both boxes filled: the plot shows exactly that "
+                         "stretch and stays there while peaks are taken "
+                         "out, so the figure sent to a cell is of it. "
+                         "Empty: the whole recording, or the 🔎 window.")
+    c2.number_input(f"to{said}", key="bt_xmax", value=None, format="%.6g",
+                    placeholder=f"{last:.6g}")
+    c3.button("↔ All of it", key=f"btb_xall_{sid}", **STRETCH,
+              on_click=bt_window_typed_set,
+              help="Both ends cleared: the whole recording again.")
+
+
+def bt_window_typed_set():
+    """📐 The typed stretch taken off: the whole recording again."""
+    s = st.session_state
+    s["bt_window"] = BT_WINDOWS[0]
+    s["bt_xmin"] = s["bt_xmax"] = None
 
 
 def bt_suggest_minh(sid, got):
@@ -38388,6 +38442,176 @@ def bt_quick_remove(sid, got):
     st.caption("↶ Undo takes any of these back.")
 
 
+BT_SEND_WHAT = ("📈 The signal, with its peaks", "🔺 Its beats, a row each",
+                "Both")
+
+
+def bt_send_stats(got, beats):
+    """What goes across with the recording, as (label, value) pairs: what
+    the tab it lands on shows beside it."""
+    info = got.get("info") or {}
+    out = []
+    for name in ("Full beats", "Beats", "Beat rate", "Rate", "Interval",
+                 "Positive peak", "Negative peak", "Duration, beat"):
+        for label, value in info.items():
+            if not str(label).lower().startswith(name.lower()):
+                continue
+            if isinstance(value, (list, tuple)):
+                said = " ± ".join(bt_neat(float(v)) for v in value[:2]
+                                  if isinstance(v, (int, float))) \
+                    + (f" {value[-1]}" if isinstance(value[-1], str) else "")
+            else:
+                said = str(value)
+            out.append((str(label), said.strip()))
+            break
+    if beats is not None and len(beats):
+        out.append(("Beats sent", f"{len(beats)}"))
+    return out[:12]
+
+
+def bt_peak_times(beats, start="Positive peak at"):
+    """When these beats peak (or trough): what another tab needs to mark
+    them where this one marked them."""
+    if beats is None or not len(beats):
+        return []
+    column = bt_peak_col(beats, start)
+    if column is None:
+        return []
+    return sorted(float(v) for v in
+                  pd.to_numeric(beats[column], errors="coerce").tolist()
+                  if np.isfinite(v))
+
+
+def bt_beats_sent_table(got, beats):
+    """
+    The beats as a table another tab can plot: when each peaked first, so
+    it is the x there, then what each one measures.
+    """
+    if beats is None or not len(beats):
+        return None
+    when = bt_peak_col(beats, "Positive peak at") \
+        or bt_peak_col(beats, "Negative peak at")
+    order = ([when] if when else []) + [c for c in beats.columns
+                                        if c != when]
+    return beats[order].reset_index(drop=True)
+
+
+def bt_send_one(sid, got, series=False, what=None):
+    """
+    One recording over to 📚 Stack & compare or 🔗 Series: the part on the
+    plot with every peak marked as it is marked here, its beats as a
+    table, or both. -> what went, in words.
+    """
+    s = st.session_state
+    name = str((s.get("_bt_sets") or {}).get(sid, {}).get("name") or "beats")
+    frame, beats, window = bt_shown_part(got)
+    what = str(what or s.get(f"bt_sendwhat_{sid}") or BT_SEND_WHAT[0])
+    send = send_to_series if series else send_to_stack
+    meta = file_meta(file=str((got.get("meta") or {}).get("file") or ""),
+                     k=got.get("k"), k_from="💓 Beat analysis",
+                     y_unit=str(got.get("y_unit") or ""))
+    said = str(name) + (f" ({window})" if window else "")
+    done = []
+    if what in (BT_SEND_WHAT[0], BT_SEND_WHAT[2]):
+        ups = bt_peak_times(beats, "Positive peak at")
+        downs = bt_peak_times(beats, "Negative peak at")
+        y = np.asarray(got["y"], float) - np.asarray(got["base"], float)
+        y = y[np.isfinite(y)]
+        # a threshold its own finder cannot clear, so the peaks that land
+        # there are the ones marked here and no others; counted on the
+        # side they were marked on, so no line is drawn under a signal
+        # that never goes there
+        over = float(np.max(np.abs(y)) * 1.05) if y.size else None
+        way = "both" if ups and downs else "down" if downs else "up"
+        slot = send(said, frame, source="💓 Beat analysis",
+                    stats=bt_send_stats(got, beats),
+                    zero_mode="As in the file", meta=meta,
+                    peaks={"at": sorted(ups + downs), "direction": way,
+                           "height": over, "from": "💓 Beat analysis"})
+        if slot is not None:
+            done.append(f"“{said}” as file {slot + 1}")
+    if what in (BT_SEND_WHAT[1], BT_SEND_WHAT[2]):
+        table = bt_beats_sent_table(got, beats)
+        if table is not None:
+            slot = send(f"{said}, beats", table,
+                        source="💓 Beat analysis, its beats",
+                        stats=bt_send_stats(got, beats), meta=meta)
+            if slot is not None:
+                done.append(f"its beats as file {slot + 1}")
+    return done
+
+
+def bt_send_on(sid, got, series=False):
+    """📤 This recording, or every one loaded, sent on."""
+    s = st.session_state
+    sets = s.get("_bt_sets") or {}
+    who = str(s.get(f"bt_sendwho_{sid}") or "")
+    which = list(sets) if who.startswith("All") else [sid]
+    where = "Series" if series else "Stack & compare"
+    done = []
+    for one in which:
+        here = got if one == sid else bt_got_for(one)
+        if here is not None:
+            done += bt_send_one(one, here, series)
+    s.pop("_vq_sent_note", None)
+    if done:
+        s["_bt_sent_note"] = (f"Sent to {where}: " + ", ".join(done[:-1])
+                              + (" and " if len(done) > 1 else "")
+                              + done[-1] + ". Open that tab to see it.")
+    else:
+        s["_bt_sent_note"] = (f"Nothing went: all six slots on {where} are "
+                              "in use, or there is nothing to send. Clear "
+                              "a slot there first.")
+
+
+def bt_send_box(sid, got):
+    """
+    📤 This recording on to another tab: 📚 Stack & compare lays
+    recordings over each other, 🔗 Series puts them one after another.
+    The signal goes as it is drawn here, with its peaks kept as they are
+    marked, and its beats can go as a table of their own.
+    """
+    s = st.session_state
+    st.markdown("**📤 Send it on**")
+    _frame, beats, window = bt_shown_part(got)
+    s.setdefault(f"bt_sendwhat_{sid}", BT_SEND_WHAT[0])
+    if s.get(f"bt_sendwhat_{sid}") not in BT_SEND_WHAT:
+        s[f"bt_sendwhat_{sid}"] = BT_SEND_WHAT[0]
+    sets = s.get("_bt_sets") or {}
+    if len(sets) > 1:
+        ways = ("This one", f"All {len(sets)} loaded")
+        if s.get(f"bt_sendwho_{sid}") not in ways:
+            s[f"bt_sendwho_{sid}"] = ways[0]
+        st.radio("Which recording", ways, key=f"bt_sendwho_{sid}",
+                 horizontal=True,
+                 help="All of them: each into a slot of its own, in the "
+                      "order they were loaded, up to the six there.")
+    st.radio("What goes", BT_SEND_WHAT, key=f"bt_sendwhat_{sid}",
+             help="📈 The signal as the plot has it, with a ▲ ▼ on every "
+                  "peak marked here — the ones taken out by hand stay "
+                  "out. 🔺 Its beats as a table: when each peaked, how "
+                  "high, how deep, how long, its impulse and its energy, "
+                  "to plot one against another or over time.")
+    c1, c2 = st.columns(2)
+    c1.button("📚 Stack & compare", key=f"btb_send_stack_{sid}", **STRETCH,
+              type="primary", on_click=bt_send_on, args=(sid, got, False),
+              help="Recordings laid over each other, each with its own "
+                   "zero and colour.")
+    c2.button("🔗 Series", key=f"btb_send_series_{sid}", **STRETCH,
+              on_click=bt_send_on, args=(sid, got, True),
+              help="Recordings one after another, as one long run.")
+    note = str(s.get("_bt_sent_note") or "")
+    if note:
+        (st.success if "Sent" in note else st.warning)(note)
+    st.caption(("Only the stretch on the plot goes: "
+                f"{window}. ↔ All of it, by the 🔎 window, sends the whole "
+                "recording." if window else "The whole recording goes, as "
+                "the plot has it; set 📐 Show x from and to, by the 🔎 "
+                "window, to send one stretch.")
+               + (f" {len(beats)} beats with it."
+                  if beats is not None and len(beats) else ""))
+
+
 def bt_plot(sid, got):
     """The plot, what the mouse does on it, and a drag or click acted on.
     In the normal (zoom) mode a click on a ▲ ▼ removes that peak and a
@@ -38419,8 +38643,8 @@ def bt_plot(sid, got):
              "height the line should be.") or BT_ZOOM
     # the two things most wanted for a figure, in sight: a clean plot and
     # the y axis title; the rest under 🎨 Plot
-    mc, mt, m3, m4, m5, m6, m2 = st.columns(
-        [1.1, 1.7, 0.7, 0.95, 1.0, 0.85, 0.75],
+    mc, mt, m3, m4, m5, m6, m7, m2 = st.columns(
+        [1.1, 1.4, 0.7, 0.95, 1.0, 0.85, 0.8, 0.75],
         vertical_alignment="center")
     mc.toggle("🧼 Signal only", key="bt_clean", on_change=bt_clean_changed,
               help="On: every line, mark, shading and number hidden, the "
@@ -38444,6 +38668,8 @@ def bt_plot(sid, got):
                               "click one to put it back.")
     with m6.popover("📌 Figure", **STRETCH):
         bt_to_cell_box(sid, got)
+    with m7.popover("📤 Send", **STRETCH):
+        bt_send_box(sid, got)
     with m5.popover("🧹 Remove…", **STRETCH):
         bt_small_box(sid, got)
         st.divider()
@@ -38463,12 +38689,9 @@ def bt_plot(sid, got):
                             help="Empty: fitted to the signal.")
             y2.number_input("y to", key="bt_ymax", value=None,
                             format="%.6g")
-            x1, x2 = st.columns(2)
-            x1.number_input("x from", key="bt_xmin", value=None,
-                            format="%.6g",
-                            help="Empty: the whole recording.")
-            x2.number_input("x to", key="bt_xmax", value=None,
-                            format="%.6g")
+            st.caption("📐 x from and to are under the plot's 🔎 window, "
+                       "below, where what is shown can be set as it is "
+                       "sent.")
             st.text_input("x axis title", key="bt_xtitle",
                           placeholder=got["xcol"])
             st.caption("The y axis title is in the box above the plot.")
@@ -40468,6 +40691,7 @@ def bt_results(sid, got):
     app_fragment(bt_rhythm_box)(sid, got)
     bt_integration(sid, got)
     app_fragment(bt_one_beat_box)(sid, got)
+    app_fragment(bt_mean_beat_box)(sid, got)
     st.markdown("#### 💓 Each beat")  # (📋 Results above)
     # blank where a beat has no such peak (the CSV keeps them empty too);
     # untick Keep to remove a beat's peaks
@@ -40871,8 +41095,9 @@ def bt_show_beat(sid, lo, hi):
     s = st.session_state
     s["bt_pick"] = sid
     s["bt_xmin"], s["bt_xmax"] = float(lo), float(hi)
-    s["_bt_note_show"] = "Shown in the main plot above (📐 Axes: clear x " \
-                         "from and to for the whole recording)."
+    s["_bt_note_show"] = "Shown in the main plot above (📐 Show x from " \
+                         "and to, by the 🔎 window: ↔ All of it brings " \
+                         "the whole recording back)."
     # clicked in a section that reruns on its own: the whole tab, so the
     # main plot shows it
     app_rerun_fragment("bt_tab")
@@ -41488,6 +41713,10 @@ def xc_test(points, column, unit="cells"):
 BT_PEAK_MEASURES = (
     ("Height (positive peak)", "Positive peak", False),
     ("Depth (negative peak)", "Negative peak", True),
+    ("Impulse (whole beat)", "Total impulse", False),
+    ("Impulse (positive peak)", "Positive impulse", False),
+    ("Impulse (net, up − down)", "Net impulse", False),
+    ("Energy (whole beat)", "Spring energy, beat", False),
     ("Positive ÷ negative peak", "Positive ÷ negative peak", False),
     ("Positive peak recovery ÷ rise", "Positive peak recovery ÷ rise",
      False),
@@ -41504,6 +41733,17 @@ BT_PEAK_MEASURES = (
 )
 BT_PEAK_SAY = {
     "Height (positive peak)": "how far the peak rises above the baseline.",
+    "Impulse (whole beat)": "the force over the whole beat, both peaks "
+                            "counted the same way round: the area between "
+                            "the signal and the baseline, from where the "
+                            "beat rises to where it stops.",
+    "Impulse (positive peak)": "the area under the peak alone, above the "
+                               "baseline.",
+    "Impulse (net, up − down)": "the area above the baseline less the area "
+                                "below it: 0 when the two balance.",
+    "Energy (whole beat)": "the spring energy of both peaks, F² ÷ 2k, "
+                           "which needs the cantilever's k (💓 Beats → "
+                           "Spring constant k).",
     "Depth (negative peak)": "how far the trough falls below it, without "
                              "its sign.",
     "Positive ÷ negative peak": "the peak's height ÷ the trough's depth: 1 "
@@ -41535,7 +41775,9 @@ def bt_peak_col(table, start):
     for name in table.columns:
         if str(name).startswith(start):
             return name
-    return None
+    # a recording whose y is not a force calls the same column "area"
+    other = re.sub("impulse", "area", str(start), flags=re.I)
+    return bt_peak_col(table, other) if other != str(start) else None
 
 
 def bt_peak_frame(got, plot):
@@ -41742,14 +41984,8 @@ def bt_one_beat_box(sid, got):
         p3.button("▶", key=f"btb_one_next_{sid}", **STRETCH,
                   on_click=bt_one_beat_step, args=(sid, numbers, 1),
                   disabled=s[key] == numbers[-1], help="The next beat.")
-        s.setdefault(f"bt_onemir_{sid}", BT_ONE_MIRRORS[0])
-        p4.segmented_control("🪞", BT_ONE_MIRRORS, key=f"bt_onemir_{sid}",
-                             label_visibility="collapsed",
-                             help="🪞 Mirror lays the peak back to front "
-                                  "over itself (T); ↻ Half-turn lays the "
-                                  "beat turned half around over itself "
-                                  "(TS). Where the two lines sit on each "
-                                  "other, the beat is symmetric.")
+        p4.caption("◀ ▶ steps through the beats; the drawing and the "
+                   "numbers follow.")
         n = int(s[key])
         beat = next((b for b in beats if int(b["n"]) == n), beats[0])
         q1, q2 = st.columns([3, 2], vertical_alignment="bottom")
@@ -41759,27 +41995,35 @@ def bt_one_beat_box(sid, got):
                   help="One beat on a page-wide plot is a flat line: this "
                        "fits the drawing to the beat. 0 fits the page.")
         s.setdefault(f"bt_onemarks_{sid}", True)
-        q2.toggle("↔ Its length and ↕ its height", key=f"bt_onemarks_{sid}",
-                  help="Drawn on the beat itself: a line across its foot "
-                       "with how long it is, and one up its middle with "
-                       "how high.")
+        q2.toggle("📏 Its measurements on it", key=f"bt_onemarks_{sid}",
+                  help="Drawn on the beat itself: where it rises off the "
+                       "baseline and where it stops, back at it, with how "
+                       "long that lasts; ↕ from the baseline up to the "
+                       "top; and ↕ from the baseline down to the trough. "
+                       "Off leaves the beat bare.")
         wide = int(s.get(f"bt_onew_{sid}") or 0)
         st.plotly_chart(bt_one_beat_figure(
-            got, beat, str(s[f"bt_onemir_{sid}"]),
+            got, beat, BT_ONE_MIRRORS[0],
             marks=bool(s.get(f"bt_onemarks_{sid}")), wide=wide),
             **(HUG if wide else STRETCH), key=f"btf_one_{sid}_{n}",
             config={"displaylogo": False})
         mine = rows[pd.to_numeric(rows["Beat"], errors="coerce") == n]
         row = mine.iloc[0].to_dict() if not mine.empty else {}
-        shown = ("Height (positive peak)", "Depth (negative peak)",
-                 "Beat duration", "Half-turn symmetry",
-                 "Mirror symmetry (positive peak)")
+        shown = [m for m in ("Height (positive peak)",
+                             "Depth (negative peak)", "Beat duration",
+                             "Impulse (whole beat)", "Energy (whole beat)")
+                 if m in row and np.isfinite(
+                     float(row.get(m) if row.get(m) is not None
+                           else np.nan))] or ["Height (positive peak)",
+                                              "Depth (negative peak)",
+                                              "Beat duration"]
         cols = st.columns(len(shown))
         for col, name in zip(cols, shown):
             value = row.get(name)
             unit = units.get(name, "")
             col.metric(name.replace(" (positive peak)", " ↑")
                        .replace(" (negative peak)", " ↓")
+                       .replace(" (whole beat)", "")
                        .replace("Beat duration", "Duration"),
                        "–" if value is None or not np.isfinite(
                            float(value or np.nan))
@@ -41797,6 +42041,176 @@ def bt_one_beat_box(sid, got):
         z2.button("↔ The whole recording again", key=f"btb_one_all_{sid}",
                   **STRETCH, on_click=bt_one_beat_zoom, args=(got, None),
                   help="The window taken off.")
+
+
+def bt_sum_of(got, *starts):
+    """One line of the recording's own summary, by the start of its name:
+    (what it is, its number, its SD or None, its unit), or None."""
+    info = got.get("info") or {}
+    for start in starts:
+        for name, value in info.items():
+            if not str(name).lower().startswith(str(start).lower()):
+                continue
+            if isinstance(value, (list, tuple)):
+                if len(value) >= 3:
+                    return str(name), float(value[0]), float(value[1]), \
+                        str(value[2])
+                if len(value) == 2:
+                    return str(name), float(value[0]), None, str(value[1])
+            else:
+                with contextlib.suppress(TypeError, ValueError):
+                    return str(name), float(value), None, ""
+    return None
+
+
+def bt_sum_metric(col, title, got, *starts, help=None):
+    """One number of the recording's summary as a metric, mean ± SD where
+    it has one, "–" where the recording has no such number."""
+    found = bt_sum_of(got, *starts)
+    if found is None:
+        col.metric(title, "–", help=help)
+        return False
+    _name, value, sd, unit = found
+    said = bt_neat(value) + (f" ± {bt_neat(sd)}" if sd else "")
+    col.metric(title, f"{said} {unit}".strip(), help=help)
+    return True
+
+
+def bt_mean_beat_box(sid, got):
+    """
+    🫀 The average beat of this recording: every full beat laid on top of
+    itself at its own peak and averaged, with the spread around it, so
+    how the beat's shape holds over the recording is seen at once. Under
+    it, what one beat carries and what the whole recording does: the
+    impulse and, with the cantilever's k, the energy.
+    """
+    s = st.session_state
+    beats = [b for b in (got.get("beats") or [])
+             if b.get("kind") == bta.KINDS[0] and b.get("pos")]
+    with st.container(border=True):
+        st.markdown("#### 🫀 The average beat")
+        if len(beats) < 2:
+            st.caption("Two full beats at least are needed for an average "
+                       "beat shape; the numbers below are of what there "
+                       "is.")
+        else:
+            c1, c2, c3 = st.columns([1.4, 1.4, 2],
+                                    vertical_alignment="bottom")
+            s.setdefault(f"bt_mb_same_{sid}", False)
+            c1.toggle("Each beat ÷ its height", key=f"bt_mb_same_{sid}",
+                      help="On: every beat divided by its own peak, so "
+                           "the shapes are compared and not the sizes "
+                           "(the peak is 1). Off: the signal's own "
+                           "units.")
+            s.setdefault(f"bt_mb_each_{sid}", True)
+            c2.toggle("Every beat behind it", key=f"bt_mb_each_{sid}",
+                      help="The beats the average is of, faintly, behind "
+                           "the mean and its spread.")
+            s.setdefault(f"bt_mb_wide_{sid}", 620)
+            c3.slider("How wide it is drawn, in pixels", min_value=0,
+                      max_value=1600, step=20, key=f"bt_mb_wide_{sid}",
+                      help="0 fits the page.")
+            figure = bt_mean_beat_figure(
+                got, divide=bool(s.get(f"bt_mb_same_{sid}")),
+                each=bool(s.get(f"bt_mb_each_{sid}")),
+                wide=int(s.get(f"bt_mb_wide_{sid}") or 0))
+            if figure is None:
+                st.caption("These beats cannot be laid over each other.")
+            else:
+                st.plotly_chart(
+                    figure, **(HUG if int(s.get(f"bt_mb_wide_{sid}") or 0)
+                               else STRETCH), key=f"btf_mb_{sid}",
+                    config={"displaylogo": False})
+                st.caption(f"{len(beats)} full beats, each lined up at its "
+                           "own peak (x = 0) and averaged; the band is ± "
+                           "one SD, so where it is narrow the beat keeps "
+                           "its shape and where it is wide it changes.")
+        m1, m2, m3, m4 = st.columns(4)
+        w = bta.area_word(got.get("x_unit") or "",
+                          got.get("y_unit") or "").lower()
+        bt_sum_metric(m1, f"{w.capitalize()} per beat", got,
+                      f"Total {w} per full beat", "Total area per full beat",
+                      help="The force over a whole beat, both peaks "
+                           "counted the same way round, averaged over the "
+                           "full beats, ± SD.")
+        bt_sum_metric(m2, f"{w.capitalize()}, whole recording", got,
+                      f"Net {w}, total", "Net area, total",
+                      help="Every beat's added up, the area below the "
+                           "baseline taken off the area above it.")
+        got_energy = bt_sum_metric(
+            m3, "Energy per beat", got, "Spring energy per full beat",
+            help="Each full beat's spring energy, F²/2k for both its "
+                 "peaks, averaged over the full beats, ± SD. In joules, "
+                 "so every recording's energies add up and compare.")
+        bt_sum_metric(m4, "Energy, whole recording", got,
+                      "Spring energy, total",
+                      help="Every peak's spring energy added up.")
+        if not got_energy:
+            st.caption("⚡ No energy: type the cantilever's spring constant "
+                       "k under ⚡ Force and energy, on the left, and each "
+                       "beat's F²/2k and the recording's total fill in "
+                       "here, in joules.")
+
+
+def bt_mean_beat_figure(got, divide=False, each=True, wide=0, points=300):
+    """
+    The average beat drawn: every full beat lined up at its own peak,
+    the mean through them with ± one SD around it, and the beats
+    themselves behind it when asked for.
+    """
+    shape = bt_mean_shape(got, points=points)
+    if shape is None:
+        return None
+    grid, mean, sd, many = shape
+    base = float(np.mean(got["base"]))
+    x, y = np.asarray(got["x"], float), np.asarray(got["y"], float)
+    full = [b for b in got["beats"] if b["kind"] == bta.KINDS[0]
+            and b["pos"]["peak"]]
+    per = bta.seconds_per(got["x_unit"]) or 1.0
+    unit = str(got.get("y_unit") or "")
+    if divide:
+        middle, spread = mean, sd
+        tall = "The beat ÷ its own peak"
+    else:
+        # back into the signal's own units: the mean share × the mean peak
+        peak = float(np.mean([abs(b["pos"]["peak"]) for b in full]))
+        middle, spread = mean * peak, sd * peak
+        tall = bt_y_title(got)
+    figure = go.Figure()
+    if each:
+        for n, b in enumerate(full):
+            one = (np.interp(b["pos"]["peak_x"] + grid / per, x, y,
+                             left=np.nan, right=np.nan) - base)
+            one = one / abs(b["pos"]["peak"]) if divide else one
+            figure.add_trace(go.Scatter(
+                x=grid, y=one, mode="lines", name=f"beat {b['n']}",
+                line=dict(width=1, color="#bbbbbb"), opacity=0.55,
+                showlegend=False, hoverinfo="skip"))
+    figure.add_trace(go.Scatter(
+        x=np.concatenate([grid, grid[::-1]]),
+        y=np.concatenate([middle + spread, (middle - spread)[::-1]]),
+        fill="toself", mode="lines", name="± 1 SD",
+        line=dict(width=0), fillcolor="rgba(31,119,180,0.18)",
+        hoverinfo="skip"))
+    figure.add_trace(go.Scatter(
+        x=grid, y=middle, mode="lines", name=f"the average of {many} beats",
+        line=dict(width=2.6, color=st.session_state.get("bt_col")
+                  or CELL_COLORS[0]),
+        hovertemplate="%{x:.4g} s from the peak<br>%{y:.4g}<extra></extra>"))
+    figure.add_hline(y=0, line_width=1, line_dash="dash",
+                     line_color="#888888")
+    figure.add_vline(x=0, line_width=1, line_dash="dot",
+                     line_color="#888888")
+    figure.update_layout(
+        template="plotly_white", height=320,
+        margin=dict(l=10, r=10, t=10, b=30),
+        xaxis_title="From the beat's own peak (s)",
+        yaxis_title=str(tall),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02))
+    if wide:
+        figure.update_layout(width=int(wide))
+    bt_bold_axes(figure)
+    return figure
 
 
 def bt_one_beat_step(sid, numbers, step):
@@ -42026,16 +42440,11 @@ def bt_one_beat_words(beat, row, units):
     since = say("Since the previous beat")
     if since:
         parts.append(f"{since} after the beat before")
-    for name, how in (("Half-turn symmetry", "half-turn symmetric"),
-                      ("Mirror symmetry (positive peak)",
-                       "mirror symmetric about its peak")):
-        value = row.get(name)
-        try:
-            value = float(value)
-        except (TypeError, ValueError):
-            continue
-        if np.isfinite(value):
-            parts.append(f"{value:.2f} {how} ({bt_sym_word(value)})")
+    for name, how in (("Impulse (whole beat)", "carries"),
+                      ("Energy (whole beat)", "takes")):
+        value = say(name)
+        if value:
+            parts.append(f"{how} {value}")
     return ", ".join(parts) + "."
 
 
@@ -49007,7 +49416,9 @@ def tc_tab():
         return
     every = pd.concat([rows for _, frames in sides for _, rows in frames],
                       ignore_index=True)
-    measures = [m for m, _, _ in BT_PEAK_MEASURES]
+    measures = [m for m, _, _ in BT_PEAK_MEASURES
+                if m in every and every[m].notna().any()] \
+        or [m for m, _, _ in BT_PEAK_MEASURES]
     if s.get("tc_what") not in measures:
         s["tc_what"] = measures[0]
     w1, w2, w3 = st.columns([2, 1.5, 1.4], vertical_alignment="bottom")
