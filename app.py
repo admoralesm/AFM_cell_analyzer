@@ -46390,7 +46390,8 @@ def cells_delete_box(cell):
                   on_click=lambda: s.pop("_cells_del", None))
 
 
-CELLS_SEND_WHERE = ("🔗 Series", "📚 Stack & compare", "💓 Beat analysis")
+CELLS_SEND_WHERE = ("🔗 Series", "📚 Stack & compare", "💓 Beat analysis",
+                    "📈 Single force curve")
 CELLS_SEND_DATA = {"figure": ("shown.csv", "data.csv", "profiles.csv"),
                    "beats": ("data.csv",), "fourier": ("signal.csv",
                                                        "data.csv"),
@@ -46437,6 +46438,135 @@ def cells_item_tables(cell, kind, item, name):
     return out
 
 
+def cells_force_table(data, name, k=None):
+    """
+    One force file read the way 📈 Single force curve first reads it: its
+    own force or deflection channel, its own time, and deflection turned
+    into force with the file's spring constant (or the cell's), in µN —
+    so the curve drawn anywhere else is the curve that tab draws.
+    -> (table, in words, the cantilever it was read with) or None.
+    """
+    if fcv is None or sc is None:
+        return None
+    try:
+        item = fc_read(data, name)
+    except Exception:
+        return None
+    if item.get("kind") == "ibw":
+        names = list(item.get("channels") or {})
+        if not names:
+            return None
+        ch = next((n for n in names if fcv.is_force(n)),
+                  next((n for n in names if fcv.is_deflection(n)),
+                       names[0]))
+        values = np.asarray(item["channels"][ch], float)
+        if item.get("dt"):
+            when = (float(item.get("t0") or 0.0)
+                    + float(item["dt"]) * np.arange(values.size))
+            said = (f"{1 / float(item['dt']):,.6g} Hz, from "
+                    f"{item.get('time_from') or 'the file'}")
+            xname = "Time (s)"
+        else:
+            when, xname = np.arange(values.size, dtype=float), "Point"
+            said = "point by point (the file does not say how fast)"
+    else:
+        frame = item.get("frame")
+        if frame is None or not len(frame):
+            return None
+        cols = list(frame.columns)
+        tcol = fcv.guess_time(cols)
+        rest = [c for c in cols if c != tcol] or cols
+        ch = fcv.guess_force(cols, tcol) or rest[0]
+        values = pd.to_numeric(frame[ch], errors="coerce").to_numpy(float)
+        if tcol:
+            factor = {"ms": 1e-3, "min": 60.0, "µs": 1e-6}.get(
+                sc.unit_of(str(tcol)), 1.0)
+            when = pd.to_numeric(frame[tcol],
+                                 errors="coerce").to_numpy(float) * factor
+            said, xname = f"from the column {tcol}", "Time (s)"
+        else:
+            when, xname = np.arange(values.size, dtype=float), "Point"
+            said = "point by point"
+    unit = fc_unit_guess(ch, values)
+    spring = float(k or item.get("k") or 0.05)
+    try:
+        if unit in ("m", "µm", "nm", "V"):
+            y = fcv.to_nanonewton(values, unit, spring,
+                                  float(item.get("invols") or 50.0))
+            yname, used = "Force (µN)", spring
+        elif unit == "as stored":
+            y, yname, used = values, str(ch), None
+        else:
+            y, yname, used = (fcv.to_nanonewton(values, unit),
+                              "Force (µN)", item.get("k"))
+    except (ValueError, TypeError):
+        return None
+    y = np.asarray(y, float)
+    if yname == "Force (µN)":
+        y = y * FC_YUNITS["µN"]            # the tab's own unit, from nN
+    keep = np.isfinite(when) & np.isfinite(y)
+    if int(keep.sum()) < 10:
+        return None
+    order = np.argsort(when[keep], kind="stable")
+    table = pd.DataFrame({xname: when[keep][order], yname: y[keep][order]})
+    told = (f"{ch} · {len(table):,} points · {said}"
+            + (f" · k = {used:g} N/m" if used else ""))
+    meta = file_meta(file=str(name), k=used, channel=str(ch),
+                     k_from=("the file's note" if item.get("k")
+                             else "the cell's card" if k else ""),
+                     y_unit="µN" if yname.startswith("Force") else "")
+    return table, told, meta
+
+
+def cells_file_table(cell, name):
+    """
+    One raw file of a cell as numbers to draw: a table as it is read, an
+    AFM force file as 📈 Single force curve reads it, and an .ibw that
+    holds a recording or an image as 💓 Beat analysis reads it.
+    -> (table, in words, meta) or ("beats", why, None) for one that only
+    that tab can read.
+    """
+    store = cell_store()
+    data = store.cell_file(cell, name)
+    if not str(name).lower().endswith(".ibw"):
+        frame = sc_read(data, name)
+        cols = [str(c) for c in frame.columns]
+        ycol = sc.guess_y(cols, sc.guess_x(cols)) if sc else None
+        # a deflection drawn as it is would not be the curve 📈 Single
+        # force curve draws: it turns it into a force first
+        if ycol and fcv is not None and fcv.is_deflection(ycol) \
+                and not fcv.is_force(ycol):
+            got = cells_force_table(data, name, k=db_card(cell).get("k"))
+            if got is not None:
+                return got
+        return frame, "", {"file": str(name)}
+    kind = ""
+    with contextlib.suppress(Exception):
+        kind = str(bt_ibw_read(data, name).get("kind") or "")
+    if ai is not None and kind == ai.FILE_KINDS[2]:       # a force curve
+        got = cells_force_table(data, name, k=db_card(cell).get("k"))
+        if got is not None:
+            return got
+    return "beats", kind or "an AFM file", None
+
+
+def cells_to_force_tab(cell, name):
+    """📈 One of a cell's files opened on Single force curve, as if it had
+    been added there."""
+    s = st.session_state
+    store = cell_store()
+    try:
+        data = store.cell_file(cell, name)
+        fc_read(data, name)                 # it must be readable there
+    except Exception as exc:
+        s["_cells_sent_note"] = f"⚠️ {name}: {exc}"
+        return False
+    s["_fc_db_file"] = (str(name), data)
+    s["_fc_sig"] = f"{name}:{len(data)}"
+    s["db_cell"] = str(cell)
+    return True
+
+
 def cells_send_list(cell, rows, files):
     """
     Everything of a cell another tab can draw: each saved plot and
@@ -46474,24 +46604,49 @@ def cells_send_things(cell, things, where=None):
     which reads them, whichever was asked for.
     """
     s = st.session_state
-    store = cell_store()
     where = str(where or s.get("cells_sendto") or CELLS_SEND_WHERE[0])
     series, beats = where.startswith("🔗"), where.startswith("💓")
-    done, failed, images = [], [], []
+    curve = where.startswith("📈")
+    done, failed, images, curves = [], [], [], []
+    if curve:
+        # that tab holds one file: the first that it can read
+        for thing in things or ():
+            if thing["what"] in ("file", "ibw") \
+                    and cells_to_force_tab(cell, thing["name"]):
+                rest = [one["name"] for one in things
+                        if one["what"] in ("file", "ibw")
+                        and one["name"] != thing["name"]]
+                said = f"✅ 📈 Single force curve: {thing['name']}."
+                if rest:
+                    said += (" That tab holds one file at a time, so the "
+                             f"other {len(rest)} are still here: "
+                             + ", ".join(rest[:4])
+                             + ("…" if len(rest) > 4 else "") + ".")
+                s["_cells_sent_note"] = said
+                s["_app_toast"] = f"📈 {thing['name']} on Single force curve"
+                app_open_tab("📈 Single force curve")
+                return
+        s["_cells_sent_note"] = str(s.get("_cells_sent_note") or
+                                    "⚠️ None of those is a file that "
+                                    "📈 Single force curve can read.")
+        return
+    about = {}
     for thing in things or ():
         tables = []
-        if thing["what"] == "ibw":
-            images.append(thing["name"])
-            continue
-        if thing["what"] == "file":
+        if thing["what"] in ("file", "ibw"):
             try:
-                tables = [(re.sub(r"\.[^.]+$", "", thing["name"]),
-                           sc_read(store.cell_file(cell, thing["name"]),
-                                   thing["name"]))]
+                got = cells_file_table(cell, thing["name"])
             except Exception as exc:
                 failed.append(f"{thing['name']}: {exc}")
                 continue
-        else:
+            if isinstance(got[0], str):      # only 💓 Beat analysis reads it
+                images.append(thing["name"])
+                continue
+            frame, told, meta = got
+            name = re.sub(r"\.[^.]+$", "", thing["name"])
+            about[name] = (str(told or ""), meta)
+            tables = [(name, frame)]
+        elif thing["what"] == "item":
             tables = cells_item_tables(cell, thing["kind"], thing["item"],
                                        thing["name"])
             if not tables:
@@ -46499,7 +46654,12 @@ def cells_send_things(cell, things, where=None):
                               "numbers")
                 continue
         for label, frame in tables:
-            meta = {"file": str(label), "cell": str(cell)}
+            told_here, meta = about.get(label, ("", None))
+            # the file's own cantilever goes with it, so a force worked
+            # out there uses the k this curve was read with
+            meta = dict(meta or {}, file=str(label), cell=str(cell))
+            if told_here:
+                curves.append(f"{label}: {told_here}")
             if beats:
                 send_to_analysis(str(label), frame, source=f"🗂 {cell}",
                                  meta=meta)
@@ -46521,6 +46681,10 @@ def cells_send_things(cell, things, where=None):
         told.append(f"✅ {where}: " + ", ".join(done[:6])
                     + (f" and {len(done) - 6} more" if len(done) > 6
                        else ""))
+    if curves:
+        told.append("📈 Read as 📈 Single force curve reads them, so the "
+                    "curve is the same there — " + "; ".join(curves[:3])
+                    + ("…" if len(curves) > 3 else ""))
     if read:
         told.append(f"🔬 {len(read)} AFM .ibw "
                     + ("file" if len(read) == 1 else "files")
@@ -46564,7 +46728,10 @@ def cells_send_box(cell, rows, files):
                              help="🔗 Series: one after another along one "
                                   "time axis. 📚 Stack & compare: over or "
                                   "under each other. 💓 Beat analysis: "
-                                  "each read as a recording of its own.")
+                                  "each read as a recording of its own. "
+                                  "📈 Single force curve: one force file "
+                                  "opened there, as if it had been added "
+                                  "on that tab.")
         note = str(s.get("_cells_sent_note") or "")
         if not things:
             st.caption("Nothing to send yet: this cell holds no saved plot "
@@ -46581,9 +46748,11 @@ def cells_send_box(cell, rows, files):
                        list(labels), key=key,
                        format_func=lambda k: labels.get(k, k),
                        help="Saved plots and analyses go as their own "
-                            "numbers; files of numbers go as they are; AFM "
-                            ".ibw files go to 💓 Beat analysis, which reads "
-                            "them.")
+                            "numbers; files of numbers go as they are; a "
+                            "force file goes as the curve 📈 Single force "
+                            "curve draws, in µN with the file's own "
+                            "spring constant; an AFM image goes to 💓 Beat "
+                            "analysis, which reads it.")
         picked = [one for one in things if one["key"] in (s.get(key) or ())]
         b1, b2 = st.columns([1.5, 2.5], vertical_alignment="bottom")
         b1.button("📤 Send them", key=f"cellsb_send_{cell}", type="primary",
@@ -46595,9 +46764,11 @@ def cells_send_box(cell, rows, files):
         if note:
             st.caption(note)
         st.caption(f"{len(things)} to send. Each lands as a file of its "
-                   "own there, named as it is here, with this cell on it. "
-                   "Its x = 0 and its colour are set there, as for any "
-                   "file.")
+                   "own there, named as it is here, with this cell and "
+                   "its cantilever on it; its x = 0 and its colour are "
+                   "set there, as for any file. A force file is read as "
+                   "📈 Single force curve reads it, so the curve is the "
+                   "same wherever it goes.")
 
 
 def cells_send_one(cell, thing, where):
@@ -46608,8 +46779,9 @@ def cells_send_one(cell, thing, where):
 def cells_send_popover(cell, thing, key):
     """📤 One thing's own send: to 🔗 Series or 📚 Stack & compare."""
     with st.popover("📤", **STRETCH,
-                    help="Send its numbers to 🔗 Series or 📚 Stack & "
-                         "compare."):
+                    help="Send it on: 🔗 Series, 📚 Stack & compare, 💓 "
+                         "Beat analysis, or 📈 Single force curve for a "
+                         "force file."):
         st.markdown(f"**{thing['label']}**")
         for n, place in enumerate(CELLS_SEND_WHERE):
             st.button(place, key=f"{key}_{n}", **STRETCH,
