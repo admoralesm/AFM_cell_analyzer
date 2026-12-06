@@ -30275,7 +30275,9 @@ FC_DRAWS = tuple(FC_DRAW_ROLE) + tuple(f"━ {label} bar"
 # what a line drawn stands for: its colour is that of the approach (the
 # retract) when it marks one, the same colour as that bar
 FC_ROLES = {"Line": None, "Approach": "app", "Retract": "ret"}
-FC_DEFAULTS = {"fc_base": True, "fc_corr": "None", "fc_shape": "Sloped",
+FC_DEFAULTS = {"fc_base": True, "fc_corr": FC_CORRECT[1],
+               "fc_shape": "Sloped", "fc_apex": False, "fc_apex_lo": 0.25,
+               "fc_apex_hi": 0.9, "fc_apex_flat": 0.02,
                "fc_dir": "Either way", "fc_ksd": 3.0, "fc_run": 5,
                "fc_findstart": False, "fc_lw": 1.5, "fc_height": 440,
                "fc_zero": "As recorded", "fc_pad0": 0.0, "fc_pad1": 0.0,
@@ -30283,7 +30285,33 @@ FC_DEFAULTS = {"fc_base": True, "fc_corr": "None", "fc_shape": "Sloped",
                "fc_mvb": 0.0, "fc_rtb": 0.0, "fc_mva": 0.0, "fc_rta": 0.0,
                "fc_yunit": "µN", "fc_snap": True, "fc_level": True,
                "fc_bars": False, "fc_bar_w": 4.0, "fc_draws": FC_DRAWS[0],
-               "fc_bar_labels": True, "fc_new_col": "#444444"}
+               "fc_bar_labels": True, "fc_new_col": "#444444",
+               # the look of the plot, and the picture the camera saves
+               "fc_axw": 1.2, "fc_fs": 13, "fc_grid": True,
+               "fc_wfull": True, "fc_width": 700, "fc_col": FC_CURVE_COLOUR,
+               "fc_title": "", "fc_xtitle": "", "fc_ytitle": "",
+               "fc_scale": 3, "fc_fmt": "png"}
+# every marking the plot draws, each switched under 🎨 Plot → 👁 Show. The
+# dashed baseline and the dotted zero line are in here too, so the curve
+# can be left on its own for a figure.
+FC_SHOW_PARTS = {
+    "fc_under": "┄ Baseline under the curve (dashed)",
+    "fc_show_zero": "┄ Zero line across the plot (dotted)",
+    "fc_show_sides": "━ The lines before and after the curve",
+    "fc_show_bridge": "┄ The bridge joining them under the curve",
+    "fc_show_wins": "▒ The windows the baselines are read from (shaded)",
+    "fc_show_meet": "○ Where each line meets the curve",
+    "fc_show_ends": "▼ The start and the end, and ↔ the duration",
+    "fc_show_segs": "┊ Where the file's segments meet (dotted)",
+    "fc_show_bars": "━ The bars along the top",
+    "fc_show_drawn": "✏ The lines drawn by hand",
+    "fc_show_legend": "🏷 The legend",
+}
+FC_DEFAULTS.update({name: True for name in FC_SHOW_PARTS})
+# 📄 Figure style: lines as thick as the axes, black axes boxed with ticks
+# outside, no grid, a large font — what a journal figure wants
+FC_FIGURE_LOOK = {"fc_lw": 2.0, "fc_axw": 2.0, "fc_fs": 16,
+                  "fc_grid": False, "fc_height": 440, "fc_wfull": True}
 
 
 @st.cache_data(max_entries=6, show_spinner=False)
@@ -30317,7 +30345,9 @@ def fc_reset(sig):
                 "_fc_redraw", "_fc_draw_note", "fc_bar_y", "fc_yr",
                 "fc_bar_t_app",
                 "fc_bar_t_dwell", "fc_bar_t_ret",
-                "fc_mvb", "fc_rtb", "fc_mva", "fc_rta"):
+                "fc_mvb", "fc_rtb", "fc_mva", "fc_rta",
+                # the figure's own name, note and tag belong to one curve
+                "fc_title", "fc_figname", "fc_fignote", "_fc_figtag_mine"):
         s.pop(key, None)
     s["_fc_sig"] = sig
 
@@ -30536,6 +30566,285 @@ def fc_line_card(side, fit, y, t, unit):
     return readout
 
 
+def fc_run_longest(flags):
+    """The longest run of True in a row: (first, last), or None."""
+    runs, start = [], None
+    for n, here in enumerate(np.asarray(flags, bool)):
+        if here and start is None:
+            start = n
+        elif not here and start is not None:
+            runs.append((start, n - 1))
+            start = None
+    if start is not None:
+        runs.append((start, len(flags) - 1))
+    return max(runs, key=lambda r: r[1] - r[0]) if runs else None
+
+
+def fc_r2(x, y, coeffs):
+    """How well a straight line holds: 1 is every point on it."""
+    y = np.asarray(y, float)
+    spread = float(np.sum((y - y.mean()) ** 2))
+    if spread <= 0:
+        return 1.0
+    left = float(np.sum((y - np.polyval(coeffs, np.asarray(x, float))) ** 2))
+    return float(max(0.0, 1.0 - left / spread))
+
+
+def fc_saturated_peak(t, y, low=0.25, high=0.9, flat=0.02):
+    """
+    △ How high the peak would have gone when its top is clipped — the
+    triangle drawn by hand, worked out instead: the rise fitted on its
+    straight part, the fall on its straight part, and the apex where the
+    two lines cross.
+
+    The top counts as clipped where points sit within ``flat`` of the
+    highest one; each flank is fitted between ``low`` and ``high`` of the
+    way from the baseline up to that top, which keeps the bend at the
+    bottom and the clipping at the top out of the fit. -> what was
+    found, or why it could not be.
+    """
+    t = np.asarray(t, float)
+    y = np.asarray(y, float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    if t.size < 30:
+        return {"why": "too few points"}
+    edge = max(5, y.size // 20)
+    floor = float(np.median(np.concatenate([y[:edge], y[-edge:]])))
+    top = float(np.max(y))
+    tall = top - floor
+    if tall <= 0:
+        return {"why": "it never rises above its own baseline"}
+    run = fc_run_longest(y >= top - flat * tall)
+    if run is None:
+        return {"why": "no top to speak of"}
+    a, b = run
+    out = {"floor": floor, "top": top, "tall": tall,
+           "clipped": (float(t[a]), float(t[b])), "points": int(b - a + 1),
+           "share": float(b - a + 1) / float(y.size)}
+    order = np.arange(y.size)
+    band = (y >= floor + low * tall) & (y <= floor + high * tall)
+    rise, fall = band & (order < a), band & (order > b)
+    if int(rise.sum()) < 4 or int(fall.sum()) < 4:
+        return dict(out, why="not enough of a straight run on both sides "
+                             "of the top")
+    up = np.polyfit(t[rise], y[rise], 1)
+    down = np.polyfit(t[fall], y[fall], 1)
+    if up[0] <= 0 or down[0] >= 0:
+        return dict(out, why="the two sides do not rise and fall")
+    where = float((down[1] - up[1]) / (up[0] - down[0]))
+    apex = float(np.polyval(up, where))
+    out.update(up=up, down=down, apex=(where, apex), height=apex - floor,
+               over=(apex - top) / tall if tall else 0.0,
+               r2=(fc_r2(t[rise], y[rise], up), fc_r2(t[fall], y[fall], down)),
+               rise_at=(float(t[rise][0]), float(t[rise][-1])),
+               fall_at=(float(t[fall][0]), float(t[fall][-1])))
+    wide = float(t[b] - t[a]) or (float(t[-1] - t[0]) / 100.0)
+    if apex < top or not (t[a] - 3 * wide <= where <= t[b] + 3 * wide):
+        out["why"] = ("the two lines cross away from the top, so the "
+                      "triangle does not hold here")
+    return out
+
+
+def fc_apex_lines(got, ylab):
+    """✏ The two fitted flanks put on the plot as lines drawn, meeting at
+    the apex: the triangle, as it would have been drawn by hand."""
+    s = st.session_state
+    if not got or "apex" not in got or got.get("why"):
+        return
+    fc_lines_push()
+    lines = copy.deepcopy(s.get("_fc_lines") or [])
+    where, apex = got["apex"]
+    for role, side, fit in (("app", "rise_at", got["up"]),
+                            ("ret", "fall_at", got["down"])):
+        end = got[side][0] if role == "app" else got[side][1]
+        start = (float(end), float(np.polyval(fit, end)))
+        s["_fc_n"] = int(s.get("_fc_n", 0)) + 1
+        lines.append({"id": s["_fc_n"],
+                      "pts": [start, (where, apex)] if role == "app"
+                      else [(where, apex), start],
+                      "dash": s.get("fc_line_style", "Dashed"),
+                      "colour": s.get("fc_new_col") or FC_LINE_COLOUR,
+                      "role": role})
+    s["_fc_lines"] = lines
+    s["_fc_lines_ver"] = int(s.get("_fc_lines_ver", 0)) + 1
+    s["_fc_draw_note"] = (f"✅ The two flanks drawn, meeting at "
+                          f"{bta.pretty(apex, 4)} at {where:.4g} s. Drag "
+                          "either one to change it.")
+
+
+def fc_apex_box(t, m, ylab):
+    """
+    △ The clipped peak: where the two flanks would meet. The top of a
+    curve that saturates says nothing about how hard the cell pushed;
+    the straight part of the rise and of the fall still does, and where
+    they cross is how high it would have gone.
+    """
+    s = st.session_state
+    y = np.asarray(m["shown"] if m.get("corrected") else m["raw"], float)
+    with st.container(border=True):
+        h1, h2 = st.columns([2.4, 1.4], vertical_alignment="bottom")
+        h1.markdown("**△ The clipped peak: where the two flanks meet**")
+        s.setdefault("fc_apex", False)
+        h2.toggle("Work it out", key="fc_apex",
+                  help="For a curve whose top is flat because the "
+                       "detector saturated: each flank fitted on its own "
+                       "straight part, and the apex where the two lines "
+                       "cross — the height the peak would have reached.")
+        if not s.get("fc_apex"):
+            st.caption("The top of a saturated curve is as high as the "
+                       "detector goes, not as high as the push went. The "
+                       "flanks are still straight, so where they cross "
+                       "says how high it would have gone.")
+            return
+        with st.expander("⚙ How the flanks are chosen", expanded=False):
+            c1, c2, c3 = st.columns(3)
+            c1.slider("From (× the height)", 0.05, 0.6, step=0.05,
+                      key="fc_apex_lo",
+                      help="The fit starts this far up from the baseline, "
+                           "clear of the bend where the curve leaves it.")
+            c2.slider("To (× the height)", 0.6, 0.99, step=0.01,
+                      key="fc_apex_hi",
+                      help="And stops this far up, clear of the clipping.")
+            c3.slider("The top counts as flat within", 0.002, 0.1,
+                      step=0.002, key="fc_apex_flat", format="%.3f",
+                      help="How near the highest point counts as part of "
+                           "the clipped top.")
+        got = fc_saturated_peak(t, y, float(s.get("fc_apex_lo") or 0.25),
+                                float(s.get("fc_apex_hi") or 0.9),
+                                float(s.get("fc_apex_flat") or 0.02))
+        unit = fc_force_unit(ylab) or bta_unit(ylab)
+        if got.get("why"):
+            st.warning(f"It cannot be worked out here: {got['why']}.",
+                       icon="⚠️")
+            if got.get("clipped"):
+                st.caption(f"The flat top runs {got['clipped'][0]:.4g} to "
+                           f"{got['clipped'][1]:.4g} s "
+                           f"({got['points']} points).")
+            return
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("How high it would have gone",
+                  f"{bta.pretty(got['height'], 4)} {unit}".strip(),
+                  delta=f"{got['over'] * 100:.0f}% over the flat top",
+                  delta_color="off")
+        m2.metric("The flat top reaches",
+                  f"{bta.pretty(got['top'] - got['floor'], 4)} "
+                  f"{unit}".strip())
+        m3.metric("Its apex at", f"{got['apex'][0]:.4g} s")
+        m4.metric("How straight the flanks are",
+                  f"{min(got['r2']):.4f}",
+                  help="The lower of the two R²: 1 is every point on the "
+                       "line. Below about 0.98 the flank is bending, and "
+                       "the apex is a guess.")
+        st.caption(f"The top is flat from {got['clipped'][0]:.4g} to "
+                   f"{got['clipped'][1]:.4g} s "
+                   f"({got['share'] * 100:.1f}% of the recording, "
+                   f"{got['points']} points). The rise is fitted over "
+                   f"{got['rise_at'][0]:.4g}–{got['rise_at'][1]:.4g} s and "
+                   f"the fall over {got['fall_at'][0]:.4g}–"
+                   f"{got['fall_at'][1]:.4g} s.")
+        b1, b2 = st.columns([1.6, 3])
+        b1.button("✏ Draw the triangle", key="fc_apex_draw", **STRETCH,
+                  type="primary", on_click=fc_apex_lines, args=(got, ylab),
+                  help="The two flanks put on the plot as lines drawn, "
+                       "meeting at the apex — the same lines as by hand, "
+                       "and each can be dragged from there.")
+        b2.caption("Worth checking: the flanks are straight only while "
+                   "the cell answers in the same way. Where R² falls, "
+                   "narrow the window above, or read the apex as a "
+                   "lower bound.")
+
+
+def fc_quiet_window(t, y, after=True):
+    """
+    ✨ The quietest stretch on one side of the recording: of the windows
+    tried, the one whose points wobble least about a straight line
+    through them — where a baseline reads best — as wide as that allows
+    and as near the recording's own end as it allows. The approach's
+    flat part and the retract's are found this way, the curve itself
+    never being quiet. -> (from, to) in the recording's own time.
+    """
+    t = np.asarray(t, float)
+    y = np.asarray(y, float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    if t.size < 40 or float(t[-1]) - float(t[0]) <= 0:
+        return tuple(fcv.default_window(
+            t if t.size else np.asarray([0.0, 1.0]), after=after))
+    lo, hi = float(t[0]), float(t[-1])
+    span = hi - lo
+    half = span / 2.0
+    first, last = (hi - half, hi) if after else (lo, lo + half)
+    tried = []
+    for part in (0.2, 0.12, 0.06):
+        width = part * span
+        step = max(width / 4.0, span / 400.0)
+        start = first
+        while start + width <= last + 1e-12:
+            a, b = start, start + width
+            inside = (t >= a) & (t <= b)
+            if int(inside.sum()) >= 12:
+                xs, ys = t[inside], y[inside]
+                middle = xs - xs.mean()
+                with contextlib.suppress(Exception):
+                    line = np.polyval(np.polyfit(middle, ys, 1), middle)
+                    tried.append((float(np.std(ys - line)), width,
+                                  (hi - b) if after else (a - lo), a, b))
+            start += step
+    if not tried:
+        return tuple(fcv.default_window(t, after=after))
+    quiet = min(one[0] for one in tried)
+    # as quiet as the quietest (near enough), then as wide as that
+    # allows, then as close to the end of the recording as that allows
+    near = [one for one in tried if one[0] <= quiet * 1.3 + 1e-12]
+    best = max(near, key=lambda one: (one[1], -one[2]))
+    return (round(float(best[3]), 9), round(float(best[4]), 9))
+
+
+def fc_find_windows():
+    """✨ Both windows found again, from the signal on the plot."""
+    s = st.session_state
+    held = s.get("_fc_tw") or ()
+    if len(held) != 2:
+        return
+    t, y = held
+    s["fc_win0"] = fc_quiet_window(t, y, after=False)
+    s["fc_win"] = fc_quiet_window(t, y, after=True)
+    s["_fc_note_win"] = "✨ Both windows set on the quietest stretch of " \
+                        "each side."
+
+
+def fc_window_row(t, y):
+    """
+    The two windows a baseline is read from, next to the plot: the quiet
+    stretch of the approach, before the curve, and of the retract, after
+    it — found by ✨, dragged by hand, or left as they are.
+    """
+    s = st.session_state
+    lo, hi = float(t[0]), float(t[-1])
+    step = max((hi - lo) / 2000.0, 1e-9)
+    s["_fc_tw"] = (np.asarray(t, float), np.asarray(y, float))
+    on = bool(s.get("fc_base"))
+    w1, w2, w3 = st.columns([2, 2, 0.9], vertical_alignment="bottom")
+    w1.slider("〰 Window before the curve (approach), s", lo, hi,
+              key="fc_win0", step=step, format="%.4g", disabled=not on,
+              help="The quiet stretch before the curve, shaded on the "
+                   "plot: the baseline the approach is read from, and "
+                   "where the curve starts.")
+    w2.slider("〰 Window after the curve (retract), s", lo, hi,
+              key="fc_win", step=step, format="%.4g", disabled=not on,
+              help="The quiet stretch after the curve, shaded on the "
+                   "plot: the baseline the retract is read from, and "
+                   "where the curve ends.")
+    w3.button("✨ Find them", key="fc_findwin", **STRETCH, disabled=not on,
+              on_click=fc_find_windows,
+              help="Both set again on the quietest stretch of each side — "
+                   "where the line through the points wobbles least.")
+    note = str(s.pop("_fc_note_win", "") or "")
+    if note:
+        st.caption(note)
+
+
 def fc_baseline_controls(t, y, unit=""):
     """The 〰 baseline card: how it is taken off, its windows, a card per
     side line, the view and the dashed baseline under the curve. Returns
@@ -30553,13 +30862,13 @@ def fc_baseline_controls(t, y, unit=""):
             s.pop(key, None)
         s["_fc_span"] = span
     if s.get("fc_corr") not in FC_CORRECT:
-        s["fc_corr"] = FC_CORRECT[0]
+        s["fc_corr"] = FC_CORRECT[1]      # before and after, bridged
     for key in ("fc_mvb", "fc_rtb", "fc_mva", "fc_rta"):
         s.setdefault(key, 0.0)
     if "fc_win" not in s:
-        s["fc_win"] = tuple(fcv.default_window(t, after=True))
+        s["fc_win"] = fc_quiet_window(t, y, after=True)
     if "fc_win0" not in s:
-        s["fc_win0"] = tuple(fcv.default_window(t, after=False))
+        s["fc_win0"] = fc_quiet_window(t, y, after=False)
     mode = s["fc_corr"]
     uses = FC_USES.get(mode, ())
     opts = {"readout": {}, "fits": (None, None)}
@@ -30600,15 +30909,12 @@ def fc_baseline_controls(t, y, unit=""):
             st.number_input("For at least (points in a row)", 1, 1000,
                             key="fc_run")
         if on:
-            w1, w2 = st.columns(2)
-            w1.slider("Window before the curve (s)", lo, hi, key="fc_win0",
-                      step=step, format="%.4g",
-                      help="Drag both ends onto a quiet stretch before the "
-                           "curve.")
-            w2.slider("Window after the curve (s)", lo, hi, key="fc_win",
-                      step=step, format="%.4g",
-                      help="Drag both ends onto a quiet stretch after the "
-                           "curve.")
+            # the two windows themselves are by the plot, where their
+            # shading can be seen while they are moved
+            st.caption("〰 The windows the two baselines are read from "
+                       "are by the plot, where they are shaded: ✨ finds "
+                       "the quietest stretch of each side, and either can "
+                       "be dragged.")
             sloped = s.get("fc_shape") == "Sloped"
             fits = (fcv.side_fit(t, y, s["fc_win0"], sloped),
                     fcv.side_fit(t, y, s["fc_win"], sloped))
@@ -30638,11 +30944,9 @@ def fc_baseline_controls(t, y, unit=""):
                                           "baseline. Raw with baseline: the "
                                           "force as read, with the lines "
                                           "drawn on it.")
-                v2.toggle("┄ Baseline under the curve (dashed)",
-                          key="fc_under",
-                          help="A dashed line under the curve from where it "
-                               "starts to where it ends: the baseline it is "
-                               "measured from. Sent to the stack with it.")
+                v2.caption("┄ The dashed baseline under the curve, the "
+                           "dotted zero line and every other marking are "
+                           "switched under 🎨 Plot → 👁 Show, by the plot.")
     opts.update({
         "on": on, "order": 1 if s.get("fc_shape") == "Sloped" else 0,
         "direction": FC_DIRECTIONS.get(s.get("fc_dir"), "either"),
@@ -30926,6 +31230,8 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
     they meet the curve)."""
     s = st.session_state
     lw = float(s.get("fc_lw", 1.5))
+    fs = int(s.get("fc_fs", 13))
+    shows = lambda name: bool(s.get(name, True))
     raw_view = (not m["corrected"]) or view == FC_VIEWS[1]
     y = m["raw"] if raw_view else m["shown"]
     keep = sc.thin_index(y) if sc else np.arange(y.size)
@@ -30933,27 +31239,31 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
     fig.add_trace(go.Scatter(
         x=t[keep], y=y[keep], mode="lines+markers" if clickable else "lines",
         name=ylab if raw_view else fc_less_label(ylab),
-        line=dict(color=FC_CURVE_COLOUR, width=lw),
+        line=dict(color=s.get("fc_col") or FC_CURVE_COLOUR, width=lw),
         # small: the nearest point takes a click, not the first of a tie
         marker=dict(size=6, opacity=0) if clickable else None,
         selected=dict(marker=dict(opacity=0)),
         unselected=dict(marker=dict(opacity=0)),
         hovertemplate="%{x:.5g} s<br>%{y:.4g}<extra></extra>"))
-    for i in segments or ():
-        if 0 <= i < t.size:
-            fig.add_vline(x=float(t[i]), line=dict(color="#B0B0B0", width=1,
-                                                   dash="dot"))
+    if shows("fc_show_segs"):
+        for i in segments or ():
+            if 0 <= i < t.size:
+                fig.add_vline(x=float(t[i]),
+                              line=dict(color="#B0B0B0", width=1, dash="dot"))
     end, start = m["end"], m["start"]
     shade = dict(fillcolor="#8C8C8C", opacity=0.10, line_width=0)
     if m["corrected"] and raw_view:
         # the windows, each side line where it is fitted and carried on,
         # the bridge under the curve and the points where they meet it
-        for side, window in (("before", s.get("fc_win0")),
-                             ("after", s.get("fc_win"))):
-            if window and (side in FC_USES.get(m["mode"], ())
-                           or m["incline"] is not None):
-                fig.add_vrect(x0=window[0], x1=window[1], **shade)
+        if shows("fc_show_wins"):
+            for side, window in (("before", s.get("fc_win0")),
+                                 ("after", s.get("fc_win"))):
+                if window and (side in FC_USES.get(m["mode"], ())
+                               or m["incline"] is not None):
+                    fig.add_vrect(x0=window[0], x1=window[1], **shade)
         lb, la = m["before"], m["after"]
+        if not shows("fc_show_sides"):
+            lb = la = None
         if lb is not None:
             xs = np.array([t[0], lb["t"]])
             fig.add_trace(go.Scatter(
@@ -30980,21 +31290,22 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
                     showlegend=False, hoverinfo="skip",
                     line=dict(color=FC_SIDE_COLOUR["after"], width=lw,
                               dash="dot")))
-        if lb is not None and la is not None and la["t"] > lb["t"]:
+        if shows("fc_show_bridge") and lb is not None and la is not None \
+                and la["t"] > lb["t"]:
             fig.add_trace(go.Scatter(
                 x=[lb["t"], la["t"]], y=[lb["level"], la["level"]],
                 mode="lines", name="Bridge under the curve",
                 hoverinfo="skip",
                 line=dict(color=FC_BRIDGE_COLOUR, width=lw + 0.5,
                           dash="dash")))
-        if m["incline"] is not None:
+        if m["incline"] is not None and shows("fc_show_bridge"):
             fig.add_trace(go.Scatter(
                 x=t[[0, -1]], y=m["base"][[0, -1]], mode="lines",
                 name="Baseline (one straight line)", hoverinfo="skip",
                 line=dict(color=FC_BRIDGE_COLOUR, width=lw + 1,
                           dash="dash")))
         for side, line in (("before", lb), ("after", la)):
-            if line is not None:
+            if line is not None and shows("fc_show_meet"):
                 fig.add_trace(go.Scatter(
                     x=[line["t"]], y=[line["level"]], mode="markers",
                     showlegend=False, name=f"line {side} meets the curve",
@@ -31005,8 +31316,9 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
                                           width=2.5))))
     elif m["corrected"]:
         # corrected: the zero line, and the dashed baseline closing the
-        # curve from its start to its end
-        fig.add_hline(y=0, line=dict(color="#555", width=1, dash="dot"))
+        # curve from its start to its end (both can be switched off)
+        if shows("fc_show_zero"):
+            fig.add_hline(y=0, line=dict(color="#555", width=1, dash="dot"))
         if m["under"]:
             fig.add_trace(go.Scatter(
                 x=[m["ts"], m["te"]], y=[0.0, 0.0], mode="lines",
@@ -31017,23 +31329,30 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
         # nothing taken off: the baseline after the end (and before the
         # start) as fitted, on the force as read
         a, b = end["window"]
-        fig.add_vrect(x0=a, x1=b, **shade)
+        if shows("fc_show_wins"):
+            fig.add_vrect(x0=a, x1=b, **shade)
         from_t = end["end"] if end.get("end") is not None else a
         xs = np.linspace(from_t, t[-1], 50)
-        fig.add_trace(go.Scatter(
-            x=xs, y=np.polyval(end["coeffs"], xs), mode="lines",
-            name="Baseline after the end", hoverinfo="skip",
-            line=dict(color=FC_SIDE_COLOUR["after"], width=lw + 1.5)))
+        if shows("fc_show_sides"):
+            fig.add_trace(go.Scatter(
+                x=xs, y=np.polyval(end["coeffs"], xs), mode="lines",
+                name="Baseline after the end", hoverinfo="skip",
+                line=dict(color=FC_SIDE_COLOUR["after"], width=lw + 1.5)))
         if start and start.get("coeffs") is not None:
             a, b = start["window"]
-            fig.add_vrect(x0=a, x1=b, **shade)
+            if shows("fc_show_wins"):
+                fig.add_vrect(x0=a, x1=b, **shade)
             to_t = start["start"] if start.get("start") is not None else b
             xs = np.linspace(t[0], to_t, 50)
-            fig.add_trace(go.Scatter(
-                x=xs, y=np.polyval(start["coeffs"], xs), mode="lines",
-                name="Baseline before the start", hoverinfo="skip",
-                line=dict(color=FC_SIDE_COLOUR["before"], width=lw + 1.5)))
+            if shows("fc_show_sides"):
+                fig.add_trace(go.Scatter(
+                    x=xs, y=np.polyval(start["coeffs"], xs), mode="lines",
+                    name="Baseline before the start", hoverinfo="skip",
+                    line=dict(color=FC_SIDE_COLOUR["before"],
+                              width=lw + 1.5)))
     # where the curve starts and ends, and how long it lasts
+    if not shows("fc_show_ends"):
+        end = start = None
     if end and end.get("end") is not None:
         fc_marker(fig, end["end"], FC_SIDE_COLOUR["after"], "End",
                   end.get("by_hand"))
@@ -31042,15 +31361,18 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
                   start.get("by_hand"))
         if end and end.get("end") is not None \
                 and end["end"] > start["start"]:
-            # under the bars' labels when there are bars along the top
+            # under the bars' labels when there are bars along the top; on
+            # its own patch of white, so a tall peak does not run into it
             fig.add_annotation(
                 x=0.5 * (start["start"] + end["end"]),
                 y=0.03 if bars else 0.95, yref="paper",
                 yanchor="bottom" if bars else "middle",
-                showarrow=False, font=dict(size=13, color="#333"),
+                showarrow=False, font=dict(size=max(11, fs - 2),
+                                           color="#333"),
+                bgcolor="rgba(255,255,255,0.8)", borderpad=2,
                 text=f"↔ {end['end'] - start['start']:.4g} s")
     # the bars along the top: approach, dwell, retract
-    for bar in bars or ():
+    for bar in (bars or ()) if shows("fc_show_bars") else ():
         for trace in sc.hand_line_traces(bar, bar["colour"],
                                          name=f"bar {bar['key']}",
                                          room=bar.get("room")):
@@ -31058,7 +31380,8 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
     # the lines drawn by hand (numbered while lines are being drawn, so
     # each one's row below the plot is easy to find)
     marks = []
-    for n, ln in enumerate(s.get("_fc_lines") or (), 1):
+    drawn_lines = (s.get("_fc_lines") or ()) if shows("fc_show_drawn") else ()
+    for n, ln in enumerate(drawn_lines, 1):
         fig.add_trace(go.Scatter(
             x=[p[0] for p in ln["pts"]], y=[p[1] for p in ln["pts"]],
             mode="lines", showlegend=False, hoverinfo="skip",
@@ -31076,18 +31399,37 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
             name="line numbers",
             textfont=dict(size=13, color=[k[3] for k in marks])))
     xr = s.get("fc_xr")
-    axis = dict(showline=True, linecolor="black", linewidth=1.2, mirror=True,
-                ticks="outside", ticklen=5, tickwidth=1.2, showgrid=True,
+    # the look, from 🎨 Plot: axis thickness, font size, grid or none, and
+    # the axis titles when they are typed in
+    axw = float(s.get("fc_axw", 1.2))
+    axis = dict(showline=True, linecolor="black", linewidth=axw, mirror=True,
+                ticks="outside", ticklen=int(round(4 + 2 * axw)),
+                tickwidth=axw, tickcolor="black",
+                showgrid=bool(s.get("fc_grid", True)),
                 gridcolor="#ECECEC", zeroline=False,
-                title_font=dict(size=15), tickfont=dict(size=13))
+                title_font=dict(size=fs + 2, color="black"),
+                tickfont=dict(size=fs, color="black"))
+    legend_on = shows("fc_show_legend")
+    title = str(s.get("fc_title") or "").strip()
+    x_title = str(s.get("fc_xtitle") or "").strip() or "Time (s)"
+    y_title = (str(s.get("fc_ytitle") or "").strip()
+               or (ylab if raw_view else fc_less_label(ylab)))
     fig.update_layout(
         height=int(s.get("fc_height", 440)), template="plotly_white",
-        margin=dict(l=75, r=20, t=64, b=58), showlegend=True,
+        font=dict(family="Arial, Helvetica, sans-serif", size=fs,
+                  color="black"),
+        paper_bgcolor="white", plot_bgcolor="white",
+        margin=dict(l=int(34 + 3.0 * fs), r=20,
+                    t=(64 if legend_on else 30) + (14 if title else 0),
+                    b=int(22 + 2.6 * fs)),
+        showlegend=legend_on,
         legend=dict(orientation="h", yanchor="bottom", y=1.09, x=0,
-                    font=dict(size=12)),
-        xaxis=dict(title="Time (s)", range=list(xr) if xr else None, **axis),
-        yaxis=dict(title=(ylab if raw_view else fc_less_label(ylab)),
-                   range=list(yr) if yr else None, **axis),
+                    font=dict(size=max(9, fs - 1))),
+        title=(dict(text=title, x=0.5, xanchor="center",
+                    font=dict(size=fs + 3, color="black"))
+               if title else None),
+        xaxis=dict(title=x_title, range=list(xr) if xr else None, **axis),
+        yaxis=dict(title=y_title, range=list(yr) if yr else None, **axis),
         hovermode="closest", dragmode="zoom",
         # a zoom survives other changes; moving the view resets it
         uirevision=f"fc-{xr}-{yr}")
@@ -31553,6 +31895,225 @@ def fc_view_buttons():
                         "curve, lines and bars.")
 
 
+def fc_figure_style():
+    """📄 The look a figure wants: lines as thick as the axes, black axes
+    boxed with ticks outside, no grid, a large font."""
+    s = st.session_state
+    for name, value in FC_FIGURE_LOOK.items():
+        s[name] = value
+
+
+def fc_show_set(on=True):
+    """Every marking on the plot on, or all of them off at once: off
+    leaves the curve and its axes alone, for a figure."""
+    s = st.session_state
+    for name in FC_SHOW_PARTS:
+        s[name] = bool(on)
+
+
+def fc_chart_width(figure):
+    """
+    How wide the plot is drawn: the page's width, or the width set under
+    🎨 Plot → 🖌 Look (narrower, for a one-column figure). Sets that width
+    on the figure too, so the camera icon saves the same shape, and
+    returns what st.plotly_chart needs to keep it.
+    """
+    s = st.session_state
+    if s.get("fc_wfull", True):
+        return STRETCH
+    figure.update_layout(width=int(s.get("fc_width") or 700))
+    return ({"width": "content"} if "width" in STRETCH
+            else {"use_container_width": False})
+
+
+def fc_plot_box(t):
+    """🎨 Plot: the look of the plot (📄 one click for a figure), its axes,
+    and a switch for every marking drawn on it."""
+    s = st.session_state
+    st.button("📄 Figure style", key="fcb_pub", on_click=fc_figure_style,
+              **STRETCH,
+              help="The look a figure wants: lines as thick as the axes, "
+                   "black axes boxed with ticks outside, no grid, a large "
+                   "font. 👁 Show, beside it, takes the markings off.")
+    p_look, p_axes, p_show = st.tabs(["🖌 Look", "📐 Axes", "👁 Show"])
+    with p_look:
+        st.slider("Line thickness", 0.5, 6.0, step=0.25, key="fc_lw")
+        st.slider("Axis thickness", 0.5, 6.0, step=0.25, key="fc_axw")
+        st.slider("Font size", 9, 30, key="fc_fs")
+        st.toggle("Grid lines", key="fc_grid")
+        st.color_picker("The curve", key="fc_col")
+        st.toggle("Fit the page width", key="fc_wfull",
+                  help="Off: the plot is as wide as set below, for a "
+                       "one-column figure. The camera icon saves it at "
+                       "that size.")
+        st.slider("↔ Width (px)", 300, 1600, step=10, key="fc_width",
+                  disabled=bool(s.get("fc_wfull", True)))
+        st.slider("↕ Height (px)", 250, 900, step=10, key="fc_height")
+        c1, c2 = st.columns(2)
+        c1.selectbox("📷 Camera saves", ("png", "svg", "jpeg", "webp"),
+                     key="fc_fmt",
+                     help="The format of the picture the 📷 icon in the "
+                          "plot's corner saves. SVG stays sharp at any "
+                          "size and opens in Illustrator or Inkscape; PNG "
+                          "for slides.")
+        c2.number_input("Resolution ×", 1, 8, key="fc_scale",
+                        help="PNG only: 3 × 700 px is about 300 dpi at "
+                             "7 inches.")
+    with p_axes:
+        lo, hi = float(t[0]), float(t[-1])
+        if "fc_xr" not in s:
+            s["fc_xr"] = (lo, hi)
+        st.slider("Time shown (s)", lo, hi, key="fc_xr",
+                  step=max((hi - lo) / 2000.0, 1e-9), format="%.4g")
+        st.caption("The force axis is moved and zoomed with 🧭 View, above "
+                   "the plot.")
+        st.text_input("x axis title", key="fc_xtitle", placeholder="Time (s)")
+        st.text_input("y axis title", key="fc_ytitle",
+                      placeholder="the force, with its unit")
+        st.text_input("Title above the plot", key="fc_title",
+                      placeholder="none")
+        st.caption("Drag on the plot to zoom; double-click to reset. "
+                   "While drawing lines, the mouse wheel zooms.")
+    with p_show:
+        st.caption("Every marking drawn on the curve. Off leaves the curve "
+                   "and its axes alone.")
+        for name, label in FC_SHOW_PARTS.items():
+            st.toggle(label, key=name)
+        b1, b2 = st.columns(2)
+        b1.button("Show all", key="fcb_showall", on_click=fc_show_set,
+                  args=(True,), **STRETCH)
+        b2.button("✨ Curve alone", key="fcb_shownone", on_click=fc_show_set,
+                  args=(False,), **STRETCH,
+                  help="Every marking off at once: the curve, its axes and "
+                       "nothing else.")
+
+
+FC_FIG_TAGS = ("📈 The whole curve", "🔎 Zoomed in", "△ The clipped peak",
+               "🏷 Before", "🏷 After", "⚡ An example", "✍️ My own tag…")
+
+
+def fc_shown_part(t, m, ylab):
+    """What the plot shows as a table: the time and the force, over the
+    time window on the screen, corrected and as read. (table, window)."""
+    s = st.session_state
+    view = s.get("fc_view") or FC_VIEWS[0]
+    raw_view = (not m["corrected"]) or view == FC_VIEWS[1]
+    xr = s.get("fc_xr")
+    lo, hi = (sorted(map(float, xr)) if xr
+              else (float(t[0]), float(t[-1])))
+    inside = (t >= lo) & (t <= hi)
+    if inside.sum() < 2:
+        inside = np.ones(t.size, bool)
+    table = pd.DataFrame({"Time (s)": t[inside]})
+    if m["corrected"]:
+        table[fc_less_label(ylab)] = np.asarray(m["shown"], float)[inside]
+    table[ylab] = np.asarray(m["raw"], float)[inside]
+    whole = (lo <= float(t[0]) + 1e-12) and (hi >= float(t[-1]) - 1e-12)
+    window = "" if whole else f"{lo:.4g} to {hi:.4g} s"
+    return table, window, raw_view
+
+
+def fc_fig_box(figure, t, m, ylab, stem):
+    """📌 This plot kept in a cell as a figure, ready for a paper: on the
+    cell's page in 🗂 Cells and a panel in 🖼 Figure for publication, with
+    the curve behind it as a table."""
+    s = st.session_state
+    st.markdown("**📌 This plot as a figure**")
+    st.caption("As it is drawn now: the look, the zoom and whichever "
+               "markings are left on. 📄 Figure style and 👁 Show (under "
+               "🎨 Plot) first, if you have not already.")
+    if cell_store() is None:
+        st.caption("Connect OneDrive (☁️ Database, bottom right) to keep "
+                   "it in a cell.")
+        return
+    here = str(s.get("db_cell") or "")
+    cells = ([here] if here else []) + [c for c in db_cells() if c != here]
+    if not cells:
+        st.caption("Name a cell first (🗂 Cells, or ☁️ Database at the "
+                   "bottom right).")
+        return
+    if s.get("fc_figcell") not in cells:
+        s["fc_figcell"] = cells[0]
+    st.selectbox("Into which cell", cells, key="fc_figcell",
+                 help="Any cell, not only the one this tab is saving in.")
+    cell = str(s["fc_figcell"])
+    table, window, raw_view = fc_shown_part(t, m, ylab)
+    st.text_input("Name", key="fc_figname", placeholder=f"{stem}, force curve")
+    # the tag follows the plot (zoomed in, or all of it) until it is
+    # chosen by hand, and then stays as chosen
+    if s.get("fc_figtag") not in FC_FIG_TAGS or not s.get("_fc_figtag_mine"):
+        s["fc_figtag"] = FC_FIG_TAGS[1] if window else FC_FIG_TAGS[0]
+    g1, g2 = st.columns(2)
+    g1.selectbox("Tag", FC_FIG_TAGS, key="fc_figtag",
+                 on_change=lambda: s.update({"_fc_figtag_mine": True}),
+                 help="What this picture shows. 🖼 Figure for publication "
+                      "lists the figures by tag, so a zoomed-in peak is "
+                      "one click away there.")
+    tag = str(s["fc_figtag"])
+    if tag == FC_FIG_TAGS[-1]:
+        g2.text_input("Your tag", key="fc_figtagown",
+                      placeholder="e.g. the clipped peak")
+        tag = str(s.get("fc_figtagown") or "").strip()
+    st.text_input("Note", key="fc_fignote", placeholder="what it shows…")
+    st.caption(f"🔎 Showing {window}." if window
+               else "Showing the whole curve.")
+    if st.button(f"📌 Send it to {cell}", key="fcb_tocell", type="primary",
+                 **STRETCH):
+        title = str(s.get("fc_figname") or "").strip() \
+            or f"{stem}, force curve"
+        note = str(s.get("fc_fignote") or "")
+        unit = fc_force_unit(ylab)
+        try:
+            said, nums = fcv.curve_stats(t, m["shown"], m["end"] or {},
+                                         m["start"], unit=unit)
+        except Exception:
+            said, nums = [], {}
+        files = {"figure.json": figure.to_json(),
+                 "plot.html": figure.to_html(include_plotlyjs="cdn"),
+                 "shown.csv": table.to_csv(index=False)}
+        if said:
+            files["curve.txt"] = "\n".join(f"{a}: {b}" for a, b in said)
+        saved = s.get("_fc_db_file")
+        extra = {"source": "📈 Single force curve", "what": "A figure",
+                 "tag": tag, "window": window,
+                 "file": str(saved[0]) if saved else stem,
+                 "signal": stem, "y_unit": unit,
+                 "shown": "the force as read" if raw_view
+                          else "the force less the baseline",
+                 "results": {k: float(v) for k, v in (nums or {}).items()
+                             if isinstance(v, (int, float))
+                             and not isinstance(v, bool)
+                             and np.isfinite(float(v))}}
+        if window:
+            extra["window_x"] = [float(v) for v in
+                                 sorted(map(float, s.get("fc_xr")))]
+        try:
+            db_save_item("figure", lambda n, nt: (extra, files), cell, title,
+                         note, str(s.get("db_analyst") or ""))
+            st.success(f"✅ “{title}”" + (f" ({tag})" if tag else "")
+                       + f" is on {cell}'s page (🗂 Cells), and can be a "
+                         "panel in 🖼 Figure for publication.")
+        except Exception as exc:
+            st.error(f"Could not send it: {exc}")
+    st.divider()
+    tc_figures_box(figure, f"{stem}, force curve", "fc", cell)
+
+
+def fc_fig_row(figure, t, m, ylab, stem):
+    """Under the plot: 📌 keep it as a figure, and what the camera saves."""
+    s = st.session_state
+    c1, c2 = st.columns([3.0, 1.2], vertical_alignment="center")
+    c1.caption("📷 The camera icon in the plot's corner saves it as "
+               + str(s.get("fc_fmt") or "png").upper()
+               + (f" at {int(s.get('fc_scale') or 3)} ×"
+                  if str(s.get("fc_fmt") or "png") in ("png", "jpeg", "webp")
+                  else "")
+               + " · 🎨 Plot → 📄 Figure style for the look a figure wants, "
+                 "👁 Show to take the markings off.")
+    with c2.popover("📌 Figure", **STRETCH):
+        fc_fig_box(figure, t, m, ylab, stem)
+
+
 def fc_plot(t, m, ylab, stem, segments):
     """The plot, with a click setting the end (or start) or placing a side
     line at a point, or a drag drawing a line."""
@@ -31587,15 +32148,7 @@ def fc_plot(t, m, ylab, stem, segments):
               help="The start and end found from the baselines again, not "
                    "the clicked ones.")
     with p3.popover("🎨 Plot", **STRETCH):
-        st.slider("Line thickness", 0.5, 6.0, step=0.25, key="fc_lw")
-        st.slider("Plot height", 250, 900, step=10, key="fc_height")
-        lo, hi = float(t[0]), float(t[-1])
-        if "fc_xr" not in s:
-            s["fc_xr"] = (lo, hi)
-        st.slider("Time shown (s)", lo, hi, key="fc_xr",
-                  step=max((hi - lo) / 2000.0, 1e-9), format="%.4g")
-        st.caption("Drag on the plot to zoom; double-click to reset. "
-                   "While drawing lines, the mouse wheel zooms.")
+        fc_plot_box(t)
     click_do = s.get("fc_clickdo")
     drawing = click_do == FC_CLICK_DRAW
     if not drawing:
@@ -31614,16 +32167,22 @@ def fc_plot(t, m, ylab, stem, segments):
     s["_fc_yr_for"] = shown_as
     s["_fc_yauto"] = fc_y_auto(t, y_view, bars, s.get("fc_xr"))
     fc_view_buttons()
+    fc_window_row(t, m["raw"])          # the windows, right by the plot
     fig = fc_figure(t, m, ylab, segments, bool(click_do), drawing=drawing,
                     view=view, bars=bars,
                     yr=s.get("fc_yr") or s["_fc_yauto"])
     config = {"scrollZoom": True, "doubleClick": "reset",
-              "toImageButtonOptions": {"filename": f"{stem}_force_vs_time"}}
+              "displaylogo": False,
+              "toImageButtonOptions": {
+                  "filename": f"{stem}_force_vs_time",
+                  "format": str(s.get("fc_fmt") or "png"),
+                  "scale": int(s.get("fc_scale") or 3)}}
+    wide = fc_chart_width(fig)
     version = int(s.get("_fc_chart_ver", 0))
     if drawing:
         event = st.plotly_chart(fig, key=f"fc_chart_v{version}_draw",
                                 config=config, on_select="rerun",
-                                selection_mode=("lasso",), **STRETCH)
+                                selection_mode=("lasso",), **wide)
         strokes = lasso_strokes(event)
         if strokes:
             # a fresh chart next run: the stroke drawn is not kept on it
@@ -31634,7 +32193,7 @@ def fc_plot(t, m, ylab, stem, segments):
     elif click_do:
         event = st.plotly_chart(fig, key=f"fc_chart_v{version}",
                                 config=config, on_select="rerun",
-                                selection_mode="points", **STRETCH)
+                                selection_mode="points", **wide)
         points = []
         try:
             points = list(event.selection.points or [])
@@ -31664,7 +32223,8 @@ def fc_plot(t, m, ylab, stem, segments):
             st.caption("Point at the moment and click; the crosshair snaps "
                        "to the point a click takes. ↺ Automatic undoes it.")
     else:
-        st.plotly_chart(fig, key="fc_chart", config=config, **STRETCH)
+        st.plotly_chart(fig, key="fc_chart", config=config, **wide)
+    fc_fig_row(fig, t, m, ylab, stem)
     if drawing or s.get("_fc_lines"):
         fc_lines_panel(drawing, ylab)
     fc_bars_panel(t)
@@ -31892,6 +32452,7 @@ def force_curve_tab():
     model = fc_model(t, y, opts)
     segments = item.get("segments") if item["kind"] == "ibw" else []
     fc_plot(t, model, ylab, stem, segments)
+    fc_apex_box(t, model, ylab)
     if segments:
         st.caption("Dotted grey lines: where the file's segments (approach, "
                    "dwell, retract) meet.")
@@ -31900,7 +32461,7 @@ def force_curve_tab():
 
 
 FC_DB_SKIP = re.compile(
-    r"^fc_(auto|bars_reset|chart.*|csv|file|fit_.*|line_del_.*|"
+    r"^fc_(auto|bars_reset|chart.*|csv|file|fig.*|fit_.*|line_del_.*|"
     r"line_redo_.*|line_undo|send|send_bt|send_ft|send_sr|v_.*|"
     r"close_saved)$")
 
@@ -46593,6 +47154,12 @@ def cells_send_list(cell, rows, files):
         elif low.endswith((".csv", ".txt", ".tsv", ".dat", ".xlsx", ".xls")):
             things.append({"key": f"file:{name}", "label": f"📎 {name}",
                            "what": "file", "name": name})
+    tags = cells_tags(cell)
+    for one in things:                     # 🏷 what each file is, if said
+        tag = str(tags.get(str(one.get("name") or "")) or "").strip()
+        if tag:
+            one["label"] = f"{one['label']} · 🏷 {tag}"
+            one["tag"] = tag
     return things
 
 
@@ -46644,6 +47211,8 @@ def cells_send_things(cell, things, where=None):
                 continue
             frame, told, meta = got
             name = re.sub(r"\.[^.]+$", "", thing["name"])
+            if thing.get("tag"):
+                name = f"{name} · {thing['tag']}"
             about[name] = (str(told or ""), meta)
             tables = [(name, frame)]
         elif thing["what"] == "item":
@@ -46839,6 +47408,90 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
                    "📂 Browse).")
 
 
+CELLS_TAGS_FILE = "file_tags.json"
+CELLS_TAG_NONE = "— no tag —"
+CELLS_FILE_TAGS = ("Surface", "Pre", "Post", "Control", "Treated",
+                   "Force curve", "Image", "Beating", "Calibration")
+
+
+def cells_tags(cell, refresh=False):
+    """🏷 What each of a cell's raw files is, {file: tag}: kept with the
+    cell itself, beside its card, so it is the same for everyone who
+    opens it."""
+    s = st.session_state
+    key = f"_cells_tags_{cell}"
+    if refresh or key not in s:
+        store, got = cell_store(), {}
+        if store is not None:
+            with contextlib.suppress(Exception):
+                got = json.loads(store.cell_file(
+                    cell, CELLS_TAGS_FILE, folder="").decode("utf-8"))
+        s[key] = {str(k): str(v) for k, v in (got or {}).items()
+                  if str(v).strip()}
+    return dict(s[key])
+
+
+def cells_tag_set(cell, name, n):
+    """🏷 One raw file's tag written with the cell (an empty one taken
+    off)."""
+    s = st.session_state
+    tag = str(s.get(f"cellstag_{cell}_{n}") or "").strip()
+    if tag == CELLS_TAG_NONE:
+        tag = ""
+    tags = cells_tags(cell)
+    if tag:
+        tags[str(name)] = tag
+    else:
+        tags.pop(str(name), None)
+    store = cell_store()
+    if store is None:
+        s["_cells_note"] = "⚠️ OneDrive is not connected: the tag is not "\
+                           "kept."
+        return
+    try:
+        store.upload(store.cell_folder(cell), CELLS_TAGS_FILE,
+                     json.dumps(tags, indent=2, ensure_ascii=False))
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not keep the tag: {exc}"
+        return
+    s[f"_cells_tags_{cell}"] = tags
+
+
+def cells_tag_pick(where, cell, name, n, used=()):
+    """The tag box of one file: the usual ones, the ones this cell
+    already uses, and any other typed in."""
+    tags = cells_tags(cell)
+    now = str(tags.get(str(name)) or "")
+    options = list(dict.fromkeys([CELLS_TAG_NONE] + list(CELLS_FILE_TAGS)
+                                 + [u for u in used if u]
+                                 + ([now] if now else [])))
+    key = f"cellstag_{cell}_{n}"
+    if key not in st.session_state:
+        st.session_state[key] = now or CELLS_TAG_NONE
+    try:
+        where.selectbox(
+            "Tag", options, key=key, label_visibility="collapsed",
+            placeholder="🏷 tag", accept_new_options=True,
+            on_change=cells_tag_set, args=(cell, name, n),
+            help="What this file is: surface, pre, post, a control… Pick "
+                 "one or type your own. It is kept with the cell.")
+    except TypeError:            # an older Streamlit: no typing of its own
+        where.selectbox("Tag", options, key=key,
+                        label_visibility="collapsed",
+                        on_change=cells_tag_set, args=(cell, name, n),
+                        help="What this file is. It is kept with the cell.")
+
+
+def cells_tag_chip(tag):
+    """A file's tag, drawn beside its name."""
+    if not str(tag or "").strip():
+        return ""
+    return ("<span style='background:#6C3BAA1f;color:#6C3BAA;"
+            "border-radius:4px;padding:0 .35rem;font-size:0.68rem;"
+            "font-weight:700;margin-left:.3rem'>🏷 "
+            f"{html.escape(str(tag))}</span>")
+
+
 def cells_files_panel(cell, files):
     """📎 A cell's raw files: each opened in 💓 Beat analysis, or all of
     them at once; more added."""
@@ -46847,6 +47500,10 @@ def cells_files_panel(cell, files):
                 if str(f["name"]).lower().endswith(CELLS_READABLE)]
     h1, h2 = st.columns([1.4, 1], vertical_alignment="center")
     h1.markdown(f"**📎 Raw files, as recorded ({len(files)})**")
+    if files:
+        h1.caption("🏷 Tag each one — surface, pre, post, a control — so "
+                   "what it is can be seen at a glance; type your own if "
+                   "none of them fits.")
     h2.button("▶️ Load all", key="cellsl_files", on_click=cells_files_to_beats,
               args=(cell, readable), disabled=not readable, **STRETCH,
               help="Every AFM .ibw, CSV and TXT file in 💓 Beat analysis, "
@@ -46855,11 +47512,15 @@ def cells_files_panel(cell, files):
     if not files:
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
+    tags = cells_tags(cell)
+    used = sorted({str(v) for v in tags.values() if str(v).strip()})
     for n, f in enumerate(files[:40]):
-        i1, i2, i4, i3 = st.columns([4, 1, 1, 1],
-                                    vertical_alignment="center")
-        i1.markdown(file_label(f["name"], f.get("url"), f.get("size")),
+        i1, i5, i2, i4, i3 = st.columns([3.4, 1.6, 0.8, 0.8, 0.8],
+                                        vertical_alignment="center")
+        i1.markdown(file_label(f["name"], f.get("url"), f.get("size"))
+                    + cells_tag_chip(tags.get(f["name"])),
                     unsafe_allow_html=True)
+        cells_tag_pick(i5, cell, f["name"], n, used)
         if f["name"] in readable:
             i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
                       args=(cell, [f["name"]]),
