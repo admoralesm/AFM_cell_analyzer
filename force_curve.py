@@ -572,3 +572,342 @@ def pad_zero(table, before=0.0, after=0.0, points=50):
     if after > 0:
         parts.append(rows(times(t1 + min(dt, after), t1 + after), "after"))
     return pd.concat(parts, ignore_index=True)
+
+
+# ===================================== the quiet stretch, and a clipped top ==
+#
+# Two jobs that both come down to telling a flat stretch of a recording
+# from a sloping one, and both of which the tab above needs before it can
+# draw anything: where the baseline may be read from, and how high a peak
+# would have gone when the detector saturated and clipped its top off.
+
+
+def longest_run(flags):
+    """The longest run of True in a row: (first, last), or None."""
+    runs, start = [], None
+    for n, here in enumerate(np.asarray(flags, bool)):
+        if here and start is None:
+            start = n
+        elif not here and start is not None:
+            runs.append((start, n - 1))
+            start = None
+    if start is not None:
+        runs.append((start, len(flags) - 1))
+    return max(runs, key=lambda r: r[1] - r[0]) if runs else None
+
+
+def r_squared(x, y, coeffs):
+    """How well a straight line holds: 1 is every point on it."""
+    y = np.asarray(y, float)
+    spread = float(np.sum((y - y.mean()) ** 2))
+    if spread <= 0:
+        return 1.0
+    left = float(np.sum((y - np.polyval(coeffs, np.asarray(x, float))) ** 2))
+    return float(max(0.0, 1.0 - left / spread))
+
+
+def moving_median(y, n):
+    """A short moving median: one noisy point above or below its
+    neighbours is gone, while a step or a flat stretch stays put."""
+    y = np.asarray(y, float)
+    n = int(n)
+    n = n + 1 if n % 2 == 0 else n
+    if n < 3 or y.size < n:
+        return y.copy()
+    wide = np.pad(y, n // 2, mode="edge")
+    return np.median(np.lib.stride_tricks.sliding_window_view(wide, n),
+                     axis=-1)
+
+
+def rest_part(y, after=True):
+    """
+    The stretch at one end of the recording where the force still sits
+    where it sits at that end: the flat part of the approach, or of the
+    retract. A clipped top is flatter than either of them, so a baseline
+    is only ever looked for in here, never on the saturation.
+    -> (first, last) indices.
+    """
+    y = np.asarray(y, float)
+    n = y.size
+    if n < 20:
+        return 0, n - 1
+    sm = moving_median(y, max(3, n // 200))
+    edge = max(5, n // 50)
+    level = float(np.median(sm[-edge:] if after else sm[:edge]))
+    span = float(np.max(sm) - np.min(sm)) or 1.0
+    near = np.abs(sm - level) <= 0.05 * span
+    allow = max(3, n // 500)
+    step = -1 if after else 1
+    i = (n - 1) if after else 0
+    last, away = i, 0
+    while 0 <= i < n:
+        if near[i]:
+            last, away = i, 0
+        else:
+            away += 1
+            if away > allow:
+                break
+        i += step
+    return (int(last), n - 1) if after else (0, int(last))
+
+
+def quiet_window(t, y, after=True):
+    """
+    The quietest stretch on one side of the recording: of the windows
+    tried, the one whose points wobble least about a straight line
+    through them — where a baseline reads best — as wide as that allows
+    and as near the recording's own end as it allows. Only the flat part
+    at that end of the recording is looked at, so a saturated top (which
+    is flatter than any baseline) is never taken for one.
+    -> (from, to) in the recording's own time.
+    """
+    t = np.asarray(t, float)
+    y = np.asarray(y, float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    if t.size < 40 or float(t[-1]) - float(t[0]) <= 0:
+        return tuple(default_window(
+            t if t.size else np.asarray([0.0, 1.0]), after=after))
+    lo, hi = float(t[0]), float(t[-1])
+    span = hi - lo
+    half = span / 2.0
+    first_i, last_i = rest_part(y, after)
+    first, last = float(t[first_i]), float(t[last_i])
+    if last - first < span / 50.0:
+        # no flat part to speak of at that end: half the recording, as
+        # it used to be
+        first, last = (hi - half, hi) if after else (lo, lo + half)
+    room = last - first
+    tried = []
+    for part in (0.6, 0.35, 0.18):
+        width = part * room
+        step = max(width / 6.0, span / 400.0)
+        start = first
+        while start + width <= last + 1e-12:
+            a, b = start, start + width
+            inside = (t >= a) & (t <= b)
+            if int(inside.sum()) >= 12:
+                xs, ys = t[inside], y[inside]
+                middle = xs - xs.mean()
+                try:
+                    line = np.polyval(np.polyfit(middle, ys, 1), middle)
+                except Exception:       # pragma: no cover - a flat window
+                    start += step
+                    continue
+                tried.append((float(np.std(ys - line)), width,
+                              (hi - b) if after else (a - lo), a, b))
+            start += step
+    if not tried:
+        return tuple(default_window(t, after=after))
+    quiet = min(one[0] for one in tried)
+    # as quiet as the quietest (near enough), then as wide as that
+    # allows, then as close to the end of the recording as that allows
+    near = [one for one in tried if one[0] <= quiet * 1.3 + 1e-12]
+    best = max(near, key=lambda one: (one[1], -one[2]))
+    return (round(float(best[3]), 9), round(float(best[4]), 9))
+
+
+def flat_top_level(sm, floor, flat):
+    """
+    The flat line on top: where the curve stops rising because the
+    detector has run out. Read off a short moving median, so a single
+    point above the rest is not taken for the top, and taken as the
+    level of that whole stretch rather than its highest point — the
+    level is found again from the stretch it finds, two or three times,
+    so a top that drifts a little is still caught whole.
+    -> (level, first, last), or None.
+    """
+    level = float(np.max(sm))
+    found = None
+    for _ in range(4):
+        tall = level - floor
+        if tall <= 0:
+            return None
+        run = longest_run(sm >= level - flat * tall)
+        if run is None:
+            return None
+        found = run
+        again = float(np.median(sm[run[0]:run[1] + 1]))
+        if abs(again - level) <= 1e-9 * max(1.0, abs(level)):
+            break
+        level = again
+    return (level, found[0], found[1]) if found else None
+
+
+def flank_band(sm, start, step, hi_v, lo_v):
+    """Walking out from the flat top, the stretch of one flank between
+    two levels: it ends where the curve drops to the lower one, or turns
+    back up into the top. -> (first, last) indices, or None."""
+    n, i, inside = sm.size, int(start), []
+    while 0 <= i < n:
+        v = float(sm[i])
+        if v > hi_v:
+            if inside:
+                break                 # back up into the flat top
+        elif v < lo_v:
+            break                     # down into the baseline
+        else:
+            inside.append(i)
+        i += step
+    return (min(inside), max(inside)) if len(inside) >= 4 else None
+
+
+def straight_run(t, y, idx, noise, least=5):
+    """
+    The straight part of a flank. A line is fitted to a stretch that
+    grows along ``idx`` and gives up its far end whenever the points stop
+    sitting within the recording's own noise of that line, so what comes
+    back is the longest stretch anywhere along the flank that a straight
+    line still fits — the part before the rise turns non-linear, wherever
+    on the flank that happens to be. -> the indices to fit.
+    """
+    idx = np.asarray(idx, int)
+    if idx.size <= least:
+        return np.sort(idx)
+    xs = np.asarray(t, float)[idx]
+    ys = np.asarray(y, float)[idx]
+    limit = max(1.8 * float(noise), 1e-15)
+    best = (0, min(least, idx.size))
+    n = sx = sy = sxx = sxy = syy = 0.0
+    left = 0
+    for right in range(idx.size):
+        x, v = float(xs[right]), float(ys[right])
+        n += 1.0
+        sx += x
+        sy += v
+        sxx += x * x
+        sxy += x * v
+        syy += v * v
+        while n >= least:
+            under = n * sxx - sx * sx
+            if under <= 0:
+                break
+            slope = (n * sxy - sx * sy) / under
+            level = (sy - slope * sx) / n
+            off = max(syy - level * sy - slope * sxy, 0.0)
+            if (off / n) ** 0.5 <= limit:
+                break
+            # too bent: let the far end of the stretch go
+            x0, v0 = float(xs[left]), float(ys[left])
+            n -= 1.0
+            sx -= x0
+            sy -= v0
+            sxx -= x0 * x0
+            sxy -= x0 * v0
+            syy -= v0 * v0
+            left += 1
+        if n >= least and (right - left + 1) > (best[1] - best[0]):
+            best = (left, right + 1)
+    return np.sort(idx[best[0]:best[1]])
+
+
+def saturated_peak(t, y, low=0.25, high=0.9, flat=0.02, middle=True):
+    """
+    How high a peak would have gone when its top is clipped — the
+    triangle drawn by hand over the saturation, worked out instead.
+
+    The flat line on top is where the saturation begins, so it is found
+    first (on a moving median, proof against single noisy points) and
+    read as a level, not as the highest point. From each of its two ends
+    the flank is followed out between ``high`` and ``low`` of the way
+    down to the baseline, and the line is fitted to the straight part of
+    what is found.
+
+    Where the tip goes then depends on what is assumed. ``middle``: the
+    peak was symmetric, so the clipping began and ended the same time
+    either side of it and the tip stands over the middle of the flat
+    top, as high as the two flanks average there. Otherwise the tip is
+    where the two fitted flanks cross, which is where the force turned
+    round if the press and the retract ran at their own speeds.
+    -> what was found, or why it could not be.
+    """
+    t = np.asarray(t, float)
+    y = np.asarray(y, float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    if t.size < 30:
+        return {"why": "too few points"}
+    sm = moving_median(y, max(3, y.size // 200))
+    edge = max(5, y.size // 20)
+    rest = np.concatenate([y[:edge], y[-edge:]])
+    floor = float(np.median(rest))
+    noise = max(float(np.median(np.abs(rest - floor))) * 1.4826, 1e-15)
+    if float(np.max(sm)) - floor <= 0:
+        return {"why": "it never rises above its own baseline"}
+    found = flat_top_level(sm, floor, flat)
+    if found is None:
+        return {"why": "no top to speak of"}
+    level, a, b = found
+    tall = level - floor
+    out = {"floor": floor, "top": level, "tall": tall, "noise": noise,
+           "clipped": (float(t[a]), float(t[b])), "points": int(b - a + 1),
+           "share": float(b - a + 1) / float(y.size)}
+    if b - a + 1 < 5:
+        return dict(out, why="the top is not flat enough to be clipped "
+                             "(only a point or two sit at the highest "
+                             "level)")
+    hi_v, lo_v = floor + high * tall, floor + low * tall
+    up_band = flank_band(sm, a, -1, hi_v, lo_v)
+    down_band = flank_band(sm, b, 1, hi_v, lo_v)
+    if up_band is None or down_band is None:
+        return dict(out, why="not enough of a flank on both sides of the "
+                             "top, between the two levels set below")
+    # each flank followed out from the top, and cut where it bends
+    rise = straight_run(t, y, np.arange(up_band[1], up_band[0] - 1, -1),
+                        noise)
+    fall = straight_run(t, y, np.arange(down_band[0], down_band[1] + 1),
+                        noise)
+    if rise.size < 4 or fall.size < 4:
+        return dict(out, why="not enough of a straight run on both sides "
+                             "of the top")
+    up = np.polyfit(t[rise], y[rise], 1)
+    down = np.polyfit(t[fall], y[fall], 1)
+    if up[0] <= 0 or down[0] >= 0:
+        return dict(out, why="the two sides do not rise and fall")
+    crossed = float((down[1] - up[1]) / (up[0] - down[0]))
+    # the two corners of the triangle: where each flank's own line meets
+    # the flat top, which is where the saturation begins and ends
+    corners = (float((level - up[1]) / up[0]),
+               float((level - down[1]) / down[0]))
+    mid_t = 0.5 * (corners[0] + corners[1])
+    mid_y = 0.5 * (float(np.polyval(up, mid_t))
+                   + float(np.polyval(down, mid_t)))
+    cross_y = float(np.polyval(up, crossed))
+    # the reading not chosen, so the two can be compared at a glance:
+    # they agree on a peak the same shape either side, and part company
+    # as the press and the retract run at different speeds
+    where, apex, other = ((mid_t, mid_y, (crossed, cross_y)) if middle
+                          else (crossed, cross_y, (mid_t, mid_y)))
+    # how far from straight each flank is over its whole length, and
+    # which way it leans: a curve fitted through the whole of it and
+    # carried up to the tip says whether a straight line falls short of
+    # where the flank was heading or overshoots it
+    bend, lean = 1.0, 0.0
+    for first, last, line in ((up_band[0], up_band[1], up),
+                              (down_band[0], down_band[1], down)):
+        part = np.arange(first, last + 1)
+        straight = np.polyval(line, t[part])
+        bend = max(bend, float(np.std(y[part] - straight)) / noise)
+        if part.size >= 8:
+            try:
+                bent = np.polyfit(t[part], y[part], 2)
+            except Exception:           # pragma: no cover - a flat flank
+                continue
+            lean += float(np.polyval(bent, where)
+                          - np.polyval(line, where)) / (2.0 * tall)
+    out.update(up=up, down=down, apex=(where, apex), height=apex - floor,
+               corners=corners, crossed=crossed, middle=bool(middle),
+               other=other, other_height=other[1] - floor,
+               over=(apex - level) / tall if tall else 0.0,
+               bend=bend, lean=lean,
+               r2=(r_squared(t[rise], y[rise], up),
+                   r_squared(t[fall], y[fall], down)),
+               rise_at=(float(t[rise[0]]), float(t[rise[-1]])),
+               fall_at=(float(t[fall[0]]), float(t[fall[-1]])),
+               used=(int(rise.size), int(fall.size)),
+               band=(int(up_band[1] - up_band[0] + 1),
+                     int(down_band[1] - down_band[0] + 1)))
+    if apex <= level:
+        out["why"] = ("the two lines cross at or below the flat top, so "
+                      "the top is not a clipped peak")
+    return out
