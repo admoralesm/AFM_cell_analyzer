@@ -1579,3 +1579,117 @@ def mean_shape(beats, x, y, base, points=300, how=ALIGN_PEAK, divide=True):
         sd = np.nanstd(stack, axis=0)
         counted = np.sum(np.isfinite(stack), axis=0)
     return grid, mean, sd, len(pinned), counted
+
+
+# =========================== every moment of the beat, not just one of them ==
+#
+# Lining beats up on one moment leaves every other moment of them free to
+# wander. If the trough comes 0.2 s after the peak in one beat and 0.4 s
+# in the next, an average taken on the peak shows two shallow troughs
+# where each beat has one deep one — the average has invented a shape
+# that no beat has. Below: measuring how far each moment wanders, and
+# stretching the beats so that none of them does.
+
+# the five moments every full beat has, in the order they happen
+MARKS = ("Where it starts", "Its peak", "Zero, coming down", "Its trough",
+         "Where it ends")
+MARK_OF = {ALIGN_START: 0, ALIGN_PEAK: 1, ALIGN_ZERO: 2, ALIGN_TROUGH: 3}
+
+
+def beat_marks(beat, x, y, base):
+    """The five moments of one beat: where it starts, its peak, where it
+    crosses the baseline coming down, its trough, and where it ends.
+    -> the five times, or None where the beat has not got all five in
+    that order."""
+    pos, neg = beat.get("pos"), beat.get("neg")
+    if not pos or not neg:
+        return None
+    start, end = beat_span(beat)
+    marks = [start, float(pos["peak_x"]),
+             crossing_down(x, y, base, pos["peak_x"], neg["peak_x"]),
+             float(neg["peak_x"]), end]
+    if any(m is None or not np.isfinite(m) for m in marks):
+        return None
+    if any(later <= earlier for earlier, later in zip(marks, marks[1:])):
+        return None
+    return [float(m) for m in marks]
+
+
+def beat_timings(beats, x, y, base, how=ALIGN_PEAK):
+    """
+    How steadily each moment of the beat arrives, from one beat to the
+    next: for each of the five, its time from whichever moment the beats
+    are lined up on, as (name, mean, SD, how many). A moment whose SD is
+    a good share of the beat is one an average taken this way will
+    smear, and the one to look at when the average grows a shape no beat
+    has.
+    """
+    rows = [m for m in (beat_marks(b, x, y, base) for b in beats or ())
+            if m is not None]
+    if not rows:
+        return []
+    table = np.array(rows, float)
+    pinned = table[:, MARK_OF.get(how, 1)]
+    from_it = table - pinned[:, None]
+    return [(MARKS[i], float(np.mean(from_it[:, i])),
+             float(np.std(from_it[:, i])) if len(rows) > 1 else 0.0,
+             len(rows)) for i in range(table.shape[1])]
+
+
+def worst_timing(beats, x, y, base, how=ALIGN_PEAK):
+    """The moment of the beat that wanders most under this way of lining
+    them up, as a share of the whole beat: (name, SD, share), or None.
+    Above about a tenth, the average starts showing that moment twice
+    instead of once."""
+    rows = beat_timings(beats, x, y, base, how)
+    if not rows:
+        return None
+    whole = rows[-1][1] - rows[0][1]
+    if not np.isfinite(whole) or whole <= 0:
+        return None
+    name, _mean, sd, _n = max(rows, key=lambda r: r[2])
+    return name, sd, sd / whole
+
+
+def stretched_shape(beats, x, y, base, points=300, divide=True,
+                    how=ALIGN_PEAK):
+    """
+    The average beat with every beat stretched onto the same timebase:
+    each one's five moments are moved onto the median of those moments
+    across the beats, and the stretch between any two of them is taken
+    evenly. Every beat then has its peak, its crossing and its trough in
+    the same place, so what is averaged is the shape of the beat alone.
+    The timing it leaves out is not lost: ``beat_timings`` reports it,
+    beat by beat, as what it is.
+    -> (grid, mean, sd, how many, how many at each point, the five
+    moments on that grid), or None.
+    """
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    base = float(base)
+    rows = []
+    for beat in beats or ():
+        marks = beat_marks(beat, x, y, base)
+        peak = (beat.get("pos") or {}).get("peak")
+        if marks is None or (divide and not peak):
+            continue
+        rows.append((marks, abs(float(peak)) if peak else 1.0))
+    if not rows:
+        return None
+    want = np.median(np.array([m for m, _tall in rows], float), axis=0)
+    if any(later <= earlier for earlier, later in zip(want, want[1:])):
+        return None
+    grid = np.linspace(want[0], want[-1], int(points))
+    stack = []
+    for marks, tall in rows:
+        # a time on the shared base read back as a time in this beat
+        own = np.interp(grid, want, marks)
+        stack.append((np.interp(own, x, y, left=np.nan, right=np.nan) - base)
+                     / (tall if divide else 1.0))
+    stack = np.array(stack, float)
+    with np.errstate(all="ignore"):
+        mean = np.nanmean(stack, axis=0)
+        sd = np.nanstd(stack, axis=0)
+        counted = np.sum(np.isfinite(stack), axis=0)
+    zero = float(want[MARK_OF.get(how, 1)])
+    return grid - zero, mean, sd, len(rows), counted, want - zero
