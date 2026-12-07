@@ -698,6 +698,7 @@ COMPANION_NEEDS = {
                          "symmetry_share", "beat_span", "beat_z", "peak_z",
                          "stretched_shape", "beat_timings", "worst_timing",
                          "beat_marks", "MARKS", "MARK_OF",
+                         "beat_segments", "SEGMENTS", "busy_part",
                          "classify_rhythm", "rhythm_numbers", "RHYTHMS",
                          "RHYTHM_COLOURS", "RHYTHM_DEFAULTS", "beat_time",
                          "usual_interval", "mean_shape", "align_at",
@@ -42959,6 +42960,31 @@ def bt_timing_box(got, beats, how, warped, sid):
                    "the average will show it smeared or doubled. This is "
                    "the timing an average cannot carry, so it is kept "
                    "here instead.")
+        parts = bta.beat_segments(beats, x, y, base)
+        if parts:
+            st.markdown("**How long each stretch of the beat takes**")
+            st.dataframe(pd.DataFrame([{
+                "Stretch": name, f"Lasts ({unit})": mean,
+                f"± SD ({unit})": sd,
+                "Varies by": (sd / mean if mean else 0.0)}
+                for name, mean, sd, n in parts]),
+                hide_index=True, **STRETCH,
+                column_config={
+                    f"Lasts ({unit})":
+                        st.column_config.NumberColumn(format="%.4g"),
+                    f"± SD ({unit})":
+                        st.column_config.NumberColumn(format="%.3g"),
+                    "Varies by":
+                        st.column_config.NumberColumn(format="percent")})
+            worst_part = max(parts, key=lambda r: r[2] / (r[1] or 1e-30))
+            st.caption(
+                "The four stretches between those moments, which is what "
+                "makes one beat differ from another in time. Here "
+                f"**{worst_part[0].lower()}** varies most: "
+                f"{bt_neat(worst_part[1])} ± {bt_neat(worst_part[2])} "
+                f"{unit}. Stretching evens these four out — each beat's "
+                "four are pulled onto the middle ones — so this is the "
+                "table that says what stretching is doing.")
 
 
 def bt_mean_how(got, many, how, divide, warped=False):
@@ -43143,9 +43169,13 @@ def bt_mean_beat_figure(got, beats, how=None, divide=False, each=True,
                              annotation_yshift=10)
     figure.add_vline(x=0, line_width=1, line_dash="dot",
                      line_color="#888888")
+    # beats far apart leave a long flat tail on the grid: the plot opens
+    # on the part that is doing something, and zooming out shows the rest
+    busy = bta.busy_part(grid, middle)
     figure.update_layout(
         template="plotly_white", height=320,
         margin=dict(l=10, r=10, t=10, b=30),
+        xaxis=dict(range=list(busy) if busy else None),
         xaxis_title=(f"Stretched, from {pinned} of each beat "
                      if marks is not None else
                      f"From {pinned} of each beat ")
