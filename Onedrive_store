@@ -279,10 +279,38 @@ def _missing(exc):
     return "404" in text or "not found" in text or "itemnotfound" in text
 
 
+# Graph answers 429 while it is throttling, and 500, 502, 503 or 504
+# when something at its own end went wrong or timed out. None of them
+# says the call was wrong, and they come and go on their own, so a call
+# that meets one waits and goes again instead of being handed to the
+# person as a failure. Folder creation asks for "replace" and every
+# upload writes to a known path, so going again cannot leave two of
+# anything behind.
+RETRY_ON = (429, 500, 502, 503, 504)
+RETRY_TIMES = 4
+RETRY_GAP = 1.5
+RETRY_GAP_MOST = 30.0
+# a network that cannot be reached at all is tried fewer times: each go
+# has a whole timeout to sit through first
+RETRY_UNREACHABLE = 2
+
+
+def _retry_gap(attempt, exc=None):
+    """How long to wait before going again: what Graph asks for if it
+    asked, and otherwise a gap that doubles each time."""
+    asked = 0.0
+    try:
+        asked = float(getattr(exc, "headers", {}).get("Retry-After") or 0)
+    except (AttributeError, TypeError, ValueError):
+        asked = 0.0
+    return max(min(asked, RETRY_GAP_MOST), RETRY_GAP * (2 ** attempt))
+
+
 def _request(method, url, token=None, data=None, headers=None, timeout=60,
-             raw=False):
+             raw=False, tries=None):
     """
-    One Graph call, with errors turned into something readable.
+    One Graph call, with errors turned into something readable, and a
+    passing fault at Microsoft's end waited out rather than raised.
 
     ``raw`` returns the bytes untouched. Downloads must use it: a stored
     record.json is valid JSON, so parsing by content would hand back a dict
@@ -291,32 +319,48 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            body = response.read()
-            if raw:
-                return body
-            if not body:
-                return {}
-            try:
-                return json.loads(body.decode("utf-8"))
-            except ValueError:
-                return {"_raw": body}
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
+    most = RETRY_TIMES if tries is None else max(0, int(tries))
+    for attempt in range(most + 1):
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method=method)
         try:
-            parsed = json.loads(detail)
-            message = parsed.get("error", {})
-            if isinstance(message, dict):
-                detail = message.get("message", detail)
-            else:
-                detail = parsed.get("error_description", detail)
-        except ValueError:
-            pass
-        raise OneDriveError(f"OneDrive said {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise OneDriveError(f"Could not reach OneDrive: {exc.reason}") from exc
+            with _OPENER.open(request, timeout=timeout) as response:
+                body = response.read()
+                if raw:
+                    return body
+                if not body:
+                    return {}
+                try:
+                    return json.loads(body.decode("utf-8"))
+                except ValueError:
+                    return {"_raw": body}
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_ON and attempt < most:
+                time.sleep(_retry_gap(attempt, exc))
+                continue
+            detail = exc.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(detail)
+                message = parsed.get("error", {})
+                if isinstance(message, dict):
+                    detail = message.get("message", detail)
+                else:
+                    detail = parsed.get("error_description", detail)
+            except ValueError:
+                pass
+            if exc.code in RETRY_ON:
+                detail = (f"{detail} — OneDrive was busy or out of sorts, "
+                          f"and {most + 1} goes over "
+                          f"{int(sum(_retry_gap(n) for n in range(most)))}s "
+                          "all met the same answer. Nothing is wrong with "
+                          "what you saved: try it again in a minute.")
+            raise OneDriveError(f"OneDrive said {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < min(most, RETRY_UNREACHABLE):
+                time.sleep(_retry_gap(attempt))
+                continue
+            raise OneDriveError(
+                f"Could not reach OneDrive: {exc.reason}") from exc
 
 
 # --------------------------------------------------------- device sign-in ---
