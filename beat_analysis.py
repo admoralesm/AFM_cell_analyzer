@@ -1437,3 +1437,145 @@ def beat_figure(x, y, base, up, down, events, beats, left_out=(),
     if peak_click:
         fig.update_layout(dragmode="zoom", clickmode="event+select")
     return fig
+
+
+# ================================ lining beats up, and how long each lasts ==
+#
+# What the average beat is made of: which beats go into it, the moment of
+# each one that the others are lined up against, and how long each part
+# of a beat lasts.
+
+# where a beat is pinned when it is laid over the others
+ALIGN_PEAK = "Its peak"
+ALIGN_ZERO = "Zero, coming down"
+ALIGN_START = "Its start"
+ALIGN_TROUGH = "Its trough"
+ALIGNMENTS = (ALIGN_PEAK, ALIGN_ZERO, ALIGN_START, ALIGN_TROUGH)
+
+
+def crossing_down(x, y, base, after, before):
+    """
+    The moment a beat hands over from its positive peak to its negative
+    one: where the signal, falling, last sits above the baseline and
+    next sits below it, read between the two by straight line so that it
+    is not rounded to the nearest sample. -> the time, or None.
+    """
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    inside = np.flatnonzero((x >= float(after)) & (x <= float(before)))
+    if inside.size < 2:
+        return None
+    xs, ys = x[inside], y[inside] - float(base)
+    down = np.flatnonzero((ys[:-1] > 0) & (ys[1:] <= 0))
+    if down.size == 0:
+        return None
+    i = int(down[0])
+    gap = ys[i] - ys[i + 1]
+    if not np.isfinite(gap) or gap == 0:
+        return float(xs[i])
+    return float(xs[i] + (xs[i + 1] - xs[i]) * ys[i] / gap)
+
+
+def align_at(beat, x, y, base, how=ALIGN_PEAK):
+    """The moment of one beat that the others are lined up against, by
+    the rule chosen. -> the time, or None where that beat has no such
+    moment."""
+    pos, neg = beat.get("pos"), beat.get("neg")
+    if how == ALIGN_TROUGH:
+        return None if not neg else float(neg["peak_x"])
+    if how == ALIGN_START:
+        start, _end = beat_span(beat)
+        return start
+    if how == ALIGN_ZERO and pos and neg:
+        return crossing_down(x, y, base, pos["peak_x"], neg["peak_x"])
+    return None if not pos else float(pos["peak_x"])
+
+
+def beats_within(beats, lo=None, hi=None):
+    """The beats lying inside a window of the recording: a beat counts
+    when the whole of it is in there, so half a beat never goes into an
+    average. All of them when no window is given."""
+    kept = []
+    for beat in beats or ():
+        start, end = beat_span(beat)
+        if start is None or end is None:
+            continue
+        if lo is not None and start < float(lo):
+            continue
+        if hi is not None and end > float(hi):
+            continue
+        kept.append(beat)
+    return kept
+
+
+def beat_durations(beats):
+    """
+    How long each beat lasts and how long each half of it does: the
+    whole beat from its first peak leaving the baseline to its last
+    coming back, the positive part on its own, and the negative part on
+    its own, all by the timing rule where one has been applied.
+    -> {"whole": [...], "positive": [...], "negative": [...]}, in the
+    recording's own x unit.
+    """
+    out = {"whole": [], "positive": [], "negative": []}
+    for beat in beats or ():
+        start, end = beat_span(beat)
+        if start is not None and end is not None and end > start:
+            out["whole"].append(float(end - start))
+        for part, name in ((beat.get("pos"), "positive"),
+                           (beat.get("neg"), "negative")):
+            if part:
+                held = peak_duration(part)
+                if np.isfinite(held) and held > 0:
+                    out[name].append(float(held))
+    return out
+
+
+def mean_shape(beats, x, y, base, points=300, how=ALIGN_PEAK, divide=True):
+    """
+    The average beat of a set of beats: each one lined up at the moment
+    the rule picks out, read off on one grid of times shared by all of
+    them, and averaged point by point. ``divide`` first divides each
+    beat by its own positive peak, so what is averaged is the shape and
+    not the size.
+
+    A beat that does not reach some part of the grid is left out of the
+    average just there rather than counted as zero, so the ends of the
+    average are made of fewer beats than its middle — which is what the
+    spread around it shows.
+    -> (grid, mean, sd, how many, how many at each point), or None.
+    """
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    base = float(base)
+    pinned = []
+    for beat in beats or ():
+        at = align_at(beat, x, y, base, how)
+        peak = (beat.get("pos") or {}).get("peak")
+        if at is None or not np.isfinite(at):
+            continue
+        if divide and not peak:
+            continue
+        pinned.append((beat, float(at), abs(float(peak)) if peak else 1.0))
+    if not pinned:
+        return None
+    before, after = [], []
+    for beat, at, _tall in pinned:
+        start, end = beat_span(beat)
+        if start is None or end is None:
+            continue
+        before.append(at - start)
+        after.append(end - at)
+    if not before or not after:
+        return None
+    grid = np.linspace(-1.5 * float(np.median(before)),
+                       1.25 * float(np.median(after)), int(points))
+    stack = np.array([(np.interp(at + grid, x, y, left=np.nan,
+                                 right=np.nan) - base)
+                      / (tall if divide else 1.0)
+                      for _beat, at, tall in pinned])
+    with np.errstate(all="ignore"):
+        mean = np.nanmean(stack, axis=0)
+        sd = np.nanstd(stack, axis=0)
+        counted = np.sum(np.isfinite(stack), axis=0)
+    return grid, mean, sd, len(pinned), counted
