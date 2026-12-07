@@ -1693,3 +1693,52 @@ def stretched_shape(beats, x, y, base, points=300, divide=True,
         counted = np.sum(np.isfinite(stack), axis=0)
     zero = float(want[MARK_OF.get(how, 1)])
     return grid - zero, mean, sd, len(rows), counted, want - zero
+
+
+# the four stretches between those five moments, in order
+SEGMENTS = ("Start → peak", "Peak → zero", "Zero → trough", "Trough → end")
+
+
+def beat_segments(beats, x, y, base):
+    """
+    How long each stretch between two moments of a beat lasts, beat by
+    beat: (name, mean, SD, how many). This is the part of the beat that
+    stretching evens out, so a stretch whose SD is large is the one
+    doing the smearing, and the one stretching is working hardest on.
+    """
+    rows = [m for m in (beat_marks(b, x, y, base) for b in beats or ())
+            if m is not None]
+    if not rows:
+        return []
+    table = np.array(rows, float)
+    parts = np.diff(table, axis=1)
+    return [(SEGMENTS[i], float(np.mean(parts[:, i])),
+             float(np.std(parts[:, i])) if len(rows) > 1 else 0.0,
+             len(rows)) for i in range(parts.shape[1])]
+
+
+def busy_part(grid, mean, quiet=0.02, pad=0.12):
+    """
+    The stretch of an average beat that is actually doing something:
+    from where it first rises clear of the flat to where it last falls
+    back, with a little room either side. A recording whose beats are
+    far apart leaves a long flat tail that is nothing to look at, and
+    this is what to show instead. -> (from, to), or None when the whole
+    of it is busy.
+    """
+    grid = np.asarray(grid, float)
+    mean = np.asarray(mean, float)
+    tall = float(np.nanmax(np.abs(mean))) if mean.size else 0.0
+    if not np.isfinite(tall) or tall <= 0:
+        return None
+    busy = np.abs(mean) > quiet * tall
+    if not busy.any():
+        return None
+    first, last = int(np.argmax(busy)), int(busy.size - 1
+                                            - np.argmax(busy[::-1]))
+    lo, hi = float(grid[first]), float(grid[last])
+    whole = float(grid[-1] - grid[0])
+    if whole <= 0 or (hi - lo) >= 0.8 * whole:
+        return None                       # nearly all of it is busy
+    room = pad * max(hi - lo, whole / 100.0)
+    return max(lo - room, float(grid[0])), min(hi + room, float(grid[-1]))
