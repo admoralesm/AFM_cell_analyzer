@@ -633,9 +633,15 @@ def rest_part(y, after=True):
         return 0, n - 1
     sm = moving_median(y, max(3, n // 200))
     edge = max(5, n // 50)
+    rest = y[-edge:] if after else y[:edge]
     level = float(np.median(sm[-edge:] if after else sm[:edge]))
     span = float(np.max(sm) - np.min(sm)) or 1.0
-    near = np.abs(sm - level) <= 0.05 * span
+    # the force has left this level once it is clear of the noise it sits
+    # in, which on the approach is where the probe meets the cell. A
+    # share of the span is the floor, for a recording quiet enough that
+    # its noise is almost nothing
+    noise = float(np.median(np.abs(rest - np.median(rest)))) * 1.4826
+    near = np.abs(sm - level) <= max(4.0 * noise, 0.01 * span)
     allow = max(3, n // 500)
     step = -1 if after else 1
     i = (n - 1) if after else 0
@@ -677,6 +683,11 @@ def quiet_window(t, y, after=True):
         # no flat part to speak of at that end: half the recording, as
         # it used to be
         first, last = (hi - half, hi) if after else (lo, lo + half)
+    if not after:
+        # the approach's baseline begins where the recording begins:
+        # everything from the first point up to the contact is baseline,
+        # and starting later only throws part of it away
+        return (round(lo, 9), round(last, 9))
     room = last - first
     tried = []
     for part in (0.6, 0.35, 0.18):
@@ -801,7 +812,8 @@ def straight_run(t, y, idx, noise, least=5):
     return np.sort(idx[best[0]:best[1]])
 
 
-def saturated_peak(t, y, low=0.25, high=0.9, flat=0.02, middle=True):
+def saturated_peak(t, y, low=0.25, high=0.9, flat=0.02, middle=True,
+                   at=None):
     """
     How high a peak would have gone when its top is clipped — the
     triangle drawn by hand over the saturation, worked out instead.
@@ -813,13 +825,16 @@ def saturated_peak(t, y, low=0.25, high=0.9, flat=0.02, middle=True):
     down to the baseline, and the line is fitted to the straight part of
     what is found.
 
-    Where the tip goes then depends on what is assumed. ``middle``: the
-    peak was symmetric, so the clipping began and ended the same time
-    either side of it and the tip stands over the middle of the flat
-    top, as high as the two flanks average there. Otherwise the tip is
-    where the two fitted flanks cross, which is where the force turned
-    round if the press and the retract ran at their own speeds.
-    -> what was found, or why it could not be.
+    Where the tip goes then depends on what is known. ``at``: a time
+    given from outside — the turnaround the instrument itself recorded,
+    where the approach segment ends and the retract begins — which
+    settles it without any assumption at all, the tip standing there as
+    high as the two flanks reach. Failing that, ``middle``: the peak was
+    symmetric, so the clipping began and ended the same time either side
+    of it and the tip stands over the middle of the flat top. Failing
+    both, the tip is where the two fitted flanks cross, which is where
+    the force turned round if the press and the retract ran at their own
+    speeds. -> what was found, or why it could not be.
     """
     t = np.asarray(t, float)
     y = np.asarray(y, float)
@@ -870,14 +885,24 @@ def saturated_peak(t, y, low=0.25, high=0.9, flat=0.02, middle=True):
     corners = (float((level - up[1]) / up[0]),
                float((level - down[1]) / down[0]))
     mid_t = 0.5 * (corners[0] + corners[1])
-    mid_y = 0.5 * (float(np.polyval(up, mid_t))
-                   + float(np.polyval(down, mid_t)))
+
+    def both_at(when):
+        """As high as the two flanks reach at a given moment."""
+        return 0.5 * (float(np.polyval(up, when))
+                      + float(np.polyval(down, when)))
+
     cross_y = float(np.polyval(up, crossed))
     # the reading not chosen, so the two can be compared at a glance:
     # they agree on a peak the same shape either side, and part company
     # as the press and the retract run at different speeds
-    where, apex, other = ((mid_t, mid_y, (crossed, cross_y)) if middle
-                          else (crossed, cross_y, (mid_t, mid_y)))
+    if at is not None and np.isfinite(float(at)):
+        where = float(at)
+        apex = both_at(where)
+        other = (crossed, cross_y)
+    elif middle:
+        where, apex, other = mid_t, both_at(mid_t), (crossed, cross_y)
+    else:
+        where, apex, other = crossed, cross_y, (mid_t, both_at(mid_t))
     # how far from straight each flank is over its whole length, and
     # which way it leans: a curve fitted through the whole of it and
     # carried up to the tip says whether a straight line falls short of
