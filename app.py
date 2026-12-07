@@ -30279,12 +30279,14 @@ FC_DRAWS = tuple(FC_DRAW_ROLE) + tuple(f"━ {label} bar"
 # retract) when it marks one, the same colour as that bar
 FC_ROLES = {"Line": None, "Approach": "app", "Retract": "ret"}
 # △ where the tip of the triangle goes over a clipped top
-FC_APEX_TIPS = ("⌂ Over the middle of the flat top",
+FC_APEX_SEGS = "⌛ Where the file's segments meet"
+FC_APEX_TIPS = (FC_APEX_SEGS, "⌂ Over the middle of the flat top",
                 "╳ Where the two flanks cross")
 FC_DEFAULTS = {"fc_base": True, "fc_corr": FC_CORRECT[1],
                "fc_shape": "Sloped", "fc_apex": False, "fc_apex_lo": 0.25,
                "fc_apex_hi": 0.9, "fc_apex_flat": 0.02,
                "fc_apex_long": False, "fc_apex_tip": FC_APEX_TIPS[0],
+               "fc_bold": False,
                "fc_dir": "Either way", "fc_ksd": 3.0, "fc_run": 5,
                "fc_findstart": False, "fc_lw": 1.5, "fc_height": 440,
                "fc_zero": "As recorded", "fc_pad0": 0.0, "fc_pad1": 0.0,
@@ -30345,7 +30347,8 @@ def fc_reset(sig):
     s = st.session_state
     if s.get("_fc_sig") == sig:
         return
-    for key in ("fc_win", "fc_win0", "fc_end_hand", "fc_start_hand",
+    for key in ("fc_win", "fc_win0", "fc_contact", "fc_end_hand",
+                "fc_start_hand",
                 "fc_ch", "fc_tcol", "fc_fcol", "fc_unit", "fc_xr",
                 "fc_clickdo", "fc_kspring", "fc_invols", "fc_rate",
                 "_fc_lines", "_fc_draft", "_fc_pin_next", "_fc_lines_hist",
@@ -30612,7 +30615,22 @@ def fc_apex_lines(got, ylab):
                           "either one to change it.")
 
 
-def fc_apex_box(t, m, ylab):
+def fc_turnaround(t, segments):
+    """
+    When the probe turned round, as the file itself recorded it: the
+    moment between the approach segment ending and the retract segment
+    beginning (the middle of the dwell, where there is one). That is the
+    instant of deepest indentation, so it is where a clipped peak's tip
+    belongs — known, not worked out. -> the time, or None.
+    """
+    cut = sorted(float(t[i]) for i in (segments or ())
+                 if 0 < int(i) < np.asarray(t).size)
+    if not cut:
+        return None
+    return 0.5 * (cut[0] + cut[-1])
+
+
+def fc_apex_box(t, m, ylab, segments=()):
     """
     △ The clipped peak: where the two flanks would meet. The top of a
     curve that saturates says nothing about how hard the cell pushed;
@@ -30659,25 +30677,31 @@ def fc_apex_box(t, m, ylab):
                            "from the whole flat stretch, not from the "
                            "highest point, so one noisy point above the "
                            "rest does not move it.")
-        if s.get("fc_apex_tip") not in FC_APEX_TIPS:
-            s["fc_apex_tip"] = FC_APEX_TIPS[0]
+        # the file's own turnaround, where it recorded one: the best
+        # answer of the three, since it is known rather than assumed
+        turn = fc_turnaround(t, segments)
+        tips = FC_APEX_TIPS if turn is not None else FC_APEX_TIPS[1:]
+        if s.get("fc_apex_tip") not in tips:
+            s["fc_apex_tip"] = tips[0]
         st.segmented_control(
-            "Where the tip goes", FC_APEX_TIPS, key="fc_apex_tip",
+            "Where the tip goes", tips, key="fc_apex_tip",
             label_visibility="collapsed",
-            help="⌂ Over the middle of the flat top: the peak was the "
-                 "same shape either side of its tip, so the clipping "
-                 "began and ended the same time either side of it and "
-                 "the tip stands over the middle, as high as the two "
-                 "flanks reach there. ╳ Where the two flanks cross: no "
-                 "such assumption — the tip is where the force turned "
-                 "round if the press and the retract ran at their own "
-                 "speeds, which puts it off centre when one flank is "
-                 "steeper than the other.")
+            help="⌛ Where the file's segments meet: the moment the probe "
+                 "turned round, as the instrument itself recorded it — "
+                 "the deepest the tip went, so the peak is there. Nothing "
+                 "is assumed, which is why it is offered first. ⌂ Over "
+                 "the middle of the flat top: for a file with no "
+                 "segments — the peak was the same shape either side of "
+                 "its tip, so the clipping began and ended the same time "
+                 "either side of it. ╳ Where the two flanks cross: no "
+                 "assumption about the shape either, but it puts the tip "
+                 "off centre when one flank is steeper than the other.")
+        picked = str(s.get("fc_apex_tip"))
         got = fcv.saturated_peak(t, y, float(s.get("fc_apex_lo") or 0.25),
                                  float(s.get("fc_apex_hi") or 0.9),
                                  float(s.get("fc_apex_flat") or 0.02),
-                                 middle=s.get("fc_apex_tip")
-                                 == FC_APEX_TIPS[0])
+                                 middle=picked == FC_APEX_TIPS[1],
+                                 at=turn if picked == FC_APEX_SEGS else None)
         unit = fc_force_unit(ylab) or bta_unit(ylab)
         if got.get("why"):
             st.warning(f"It cannot be worked out here: {got['why']}.",
@@ -30725,8 +30749,9 @@ def fc_apex_box(t, m, ylab):
             apart = abs(got["other_height"] - got["height"])
             st.caption(
                 f"The other reading, "
-                + ("╳ where the two flanks cross" if got.get("middle")
-                   else "⌂ over the middle of the flat top")
+                + ("⌂ over the middle of the flat top"
+                   if picked == FC_APEX_TIPS[2]
+                   else "╳ where the two flanks cross")
                 + f", puts the tip at {got['other'][0]:.4g} s and "
                 + f"{bta.pretty(got['other_height'], 4)} {unit}".strip()
                 + (" — the same, near enough, so the peak is much the "
@@ -30783,28 +30808,57 @@ def fc_find_windows():
     t, y = held
     s["fc_win0"] = fcv.quiet_window(t, y, after=False)
     s["fc_win"] = fcv.quiet_window(t, y, after=True)
-    s["_fc_note_win"] = ("✨ Both windows set on the quietest stretch of "
-                         "the flat part at each end — never on a flat top "
-                         "in the middle, however quiet it is.")
+    # the contact box follows: it is the far end of that first window
+    s["fc_contact"] = float(s["fc_win0"][1])
+    s["_fc_note_win"] = ("✨ The contact set where the approach leaves the "
+                         "flat, and the window after the curve on the "
+                         "quietest stretch of the retract — never on a "
+                         "flat top in the middle, however quiet it is.")
+
+
+def fc_contact_set():
+    """📍 The contact typed in: the baseline before the curve runs from
+    the recording's first point up to it, and no less of it."""
+    s = st.session_state
+    lo = float(s.get("_fc_first", 0.0))
+    now = s.get("fc_contact")
+    if now is None or not np.isfinite(float(now)):
+        return
+    s["fc_win0"] = (round(lo, 9), round(float(now), 9))
 
 
 def fc_window_row(t, y):
     """
-    The two windows a baseline is read from, next to the plot: the quiet
-    stretch of the approach, before the curve, and of the retract, after
-    it — found by ✨, dragged by hand, or left as they are.
+    The two windows a baseline is read from, next to the plot: the whole
+    of the approach up to where the probe meets the cell, and the quiet
+    stretch of the retract after the curve — found by ✨, typed or
+    dragged by hand, or left as they are.
     """
     s = st.session_state
     lo, hi = float(t[0]), float(t[-1])
     step = max((hi - lo) / 2000.0, 1e-9)
     s["_fc_tw"] = (np.asarray(t, float), np.asarray(y, float))
+    s["_fc_first"] = lo
     on = bool(s.get("fc_base"))
     w1, w2, w3 = st.columns([2, 2, 0.9], vertical_alignment="bottom")
-    w1.slider("〰 Window before the curve (approach), s", lo, hi,
-              key="fc_win0", step=step, format="%.4g", disabled=not on,
-              help="The quiet stretch before the curve, shaded on the "
-                   "plot: the baseline the approach is read from, and "
-                   "where the curve starts.")
+    # the approach's baseline always begins where the recording begins,
+    # so only its far end is asked for: where the probe meets the cell
+    win0 = s.get("fc_win0") or (lo, lo + (hi - lo) / 5.0)
+    if s.get("fc_contact") is None \
+            or not np.isfinite(float(s.get("fc_contact") or np.nan)) \
+            or not lo <= float(s["fc_contact"]) <= hi:
+        s["fc_contact"] = float(min(max(float(win0[1]), lo), hi))
+    w1.number_input("📍 The probe meets the cell at (s)", min_value=lo,
+                    max_value=hi, key="fc_contact", step=step,
+                    format="%.4g", disabled=not on,
+                    on_change=fc_contact_set,
+                    help="Where the approach ends and the cell starts "
+                         "pushing back. The baseline before the curve is "
+                         "everything from the first point of the "
+                         "recording up to here, shaded on the plot — the "
+                         "beginning is always the beginning. ✨ Find them "
+                         "sets it on the first point that leaves the "
+                         "flat.")
     w2.slider("〰 Window after the curve (retract), s", lo, hi,
               key="fc_win", step=step, format="%.4g", disabled=not on,
               help="The quiet stretch after the curve, shaded on the "
@@ -30832,6 +30886,7 @@ def fc_baseline_controls(t, y, unit=""):
     if s.get("_fc_span") != span:
         for key in ("fc_win", "fc_win0", "fc_xr", "fc_end_hand",
                     "fc_start_hand", "fc_mvb", "fc_rtb", "fc_mva", "fc_rta",
+                    "fc_contact",
                     "fc_bar_t_app", "fc_bar_t_dwell", "fc_bar_t_ret"):
             s.pop(key, None)
         s["_fc_span"] = span
@@ -31376,13 +31431,14 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
     # the look, from 🎨 Plot: axis thickness, font size, grid or none, and
     # the axis titles when they are typed in
     axw = float(s.get("fc_axw", 1.2))
+    heavy = "bold" if s.get("fc_bold") else "normal"
     axis = dict(showline=True, linecolor="black", linewidth=axw, mirror=True,
                 ticks="outside", ticklen=int(round(4 + 2 * axw)),
                 tickwidth=axw, tickcolor="black",
                 showgrid=bool(s.get("fc_grid", True)),
                 gridcolor="#ECECEC", zeroline=False,
-                title_font=dict(size=fs + 2, color="black"),
-                tickfont=dict(size=fs, color="black"))
+                title_font=dict(size=fs + 2, color="black", weight=heavy),
+                tickfont=dict(size=fs, color="black", weight=heavy))
     legend_on = shows("fc_show_legend")
     title = str(s.get("fc_title") or "").strip()
     x_title = str(s.get("fc_xtitle") or "").strip() or "Time (s)"
@@ -31400,7 +31456,7 @@ def fc_figure(t, m, ylab, segments, clickable, drawing=False, view=None,
         legend=dict(orientation="h", yanchor="bottom", y=1.09, x=0,
                     font=dict(size=max(9, fs - 1))),
         title=(dict(text=title, x=0.5, xanchor="center",
-                    font=dict(size=fs + 3, color="black"))
+                    font=dict(size=fs + 3, color="black", weight=heavy))
                if title else None),
         xaxis=dict(title=x_title, range=list(xr) if xr else None, **axis),
         yaxis=dict(title=y_title, range=list(yr) if yr else None, **axis),
@@ -31915,6 +31971,10 @@ def fc_plot_box(t):
         st.slider("Axis thickness", 0.5, 6.0, step=0.25, key="fc_axw")
         st.slider("Font size", 9, 30, key="fc_fs")
         st.toggle("Grid lines", key="fc_grid")
+        st.toggle("𝐁 Bold the axes", key="fc_bold",
+                  help="The axis titles, the numbers along them and the "
+                       "title above the plot in bold, for a figure that "
+                       "will be printed small.")
         st.color_picker("The curve", key="fc_col")
         st.toggle("Fit the page width", key="fc_wfull",
                   help="Off: the plot is as wide as set below, for a "
@@ -32453,7 +32513,7 @@ def force_curve_tab():
     model = fc_model(t, y, opts)
     segments = item.get("segments") if item["kind"] == "ibw" else []
     fc_plot(t, model, ylab, stem, segments)
-    fc_apex_box(t, model, ylab)
+    fc_apex_box(t, model, ylab, segments)
     if segments:
         st.caption("Dotted grey lines: where the file's segments (approach, "
                    "dwell, retract) meet.")
