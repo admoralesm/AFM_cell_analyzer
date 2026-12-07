@@ -232,3 +232,137 @@ def correlation(x, y):
     if ok.sum() < 3 or np.std(x[ok]) == 0 or np.std(y[ok]) == 0:
         return float("nan"), int(ok.sum())
     return float(np.corrcoef(x[ok], y[ok])[0, 1]), int(ok.sum())
+
+
+# ============================== before, during and after the compression ==
+#
+# A compression recording has three parts: the cell at rest while the
+# probe comes down, the stretch while it is held pressed, and the cell at
+# rest again once the probe lifts. The video's length trace shows all
+# three plainly — flat, away, flat — so they are read off that and then
+# carried onto the force's clock through the offset already found, which
+# is what puts the two recordings side by side part for part.
+
+PHASES = ("Before compression", "Compression", "After compression")
+
+
+def smooth(y, n):
+    """A short moving median: one noisy frame is gone, a step stays."""
+    y = np.asarray(y, float)
+    n = int(n)
+    n = n + 1 if n % 2 == 0 else n
+    if n < 3 or y.size < n:
+        return y.copy()
+    wide = np.pad(y, n // 2, mode="edge")
+    return np.median(np.lib.stride_tricks.sliding_window_view(wide, n),
+                     axis=-1)
+
+
+def resting_level(sm, edge=None):
+    """Where the length sits while nothing is pressing it: the middle of
+    the quiet frames at each end of the recording, which is what the
+    compression is measured against."""
+    sm = np.asarray(sm, float)
+    edge = int(edge or max(3, sm.size // 12))
+    edge = min(edge, max(1, sm.size // 2))
+    return float(np.median(np.concatenate([sm[:edge], sm[-edge:]])))
+
+
+def compression_phases(tm, m, least=0.2, shortest=0.05):
+    """
+    The three parts of a compression, read off the video's length trace.
+
+    The resting level is taken from the quiet frames at the two ends. The
+    compression is then the longest stretch where the length stays clear
+    of that level — clear by ``least`` of the whole excursion, or by four
+    times the frame-to-frame noise, whichever is the larger, so a trace
+    that never really leaves its rest is not carved up into phases.
+    ``shortest`` is the least of the recording a compression may take up
+    before it is called noise instead.
+
+    -> {"before", "during", "after": (from, to) in the video's own time;
+    "rest": the resting level; "held": the mean length while pressed;
+    "moved": how far from rest that is; "noise"}, or None.
+    """
+    tm = np.asarray(tm, float)
+    m = np.asarray(m, float)
+    keep = np.isfinite(tm) & np.isfinite(m)
+    tm, m = tm[keep], m[keep]
+    if tm.size < 12 or float(tm[-1] - tm[0]) <= 0:
+        return None
+    sm = smooth(m, max(3, m.size // 80))
+    rest = resting_level(sm)
+    away = sm - rest
+    noise = float(np.median(np.abs(np.diff(sm)))) * 1.4826 or 0.0
+    reach = float(np.max(np.abs(away)))
+    if reach <= 0:
+        return None
+    level = max(least * reach, 4.0 * noise)
+    out = np.abs(away) > level
+    runs, start = [], None
+    for n, here in enumerate(out):
+        if here and start is None:
+            start = n
+        elif not here and start is not None:
+            runs.append((start, n - 1))
+            start = None
+    if start is not None:
+        runs.append((start, out.size - 1))
+    if not runs:
+        return None
+    first, last = max(runs, key=lambda r: tm[r[1]] - tm[r[0]])
+    held_for = float(tm[last] - tm[first])
+    if held_for < shortest * float(tm[-1] - tm[0]):
+        return None
+    held = float(np.median(m[first:last + 1]))
+    return {"before": (float(tm[0]), float(tm[first])),
+            "during": (float(tm[first]), float(tm[last])),
+            "after": (float(tm[last]), float(tm[-1])),
+            "rest": rest, "held": held, "moved": held - rest,
+            "noise": noise, "level": level,
+            "frames": (int(first), int(last))}
+
+
+def phase_on_force(phases, offset):
+    """The three parts as they fall on the force's clock: the video's
+    times plus the offset already found between the two recordings."""
+    if not phases:
+        return None
+    return {name: (phases[name][0] + float(offset),
+                   phases[name][1] + float(offset))
+            for name in ("before", "during", "after")}
+
+
+def phase_summary(phases, offset, tf, f, tm, m):
+    """
+    What the force and the length were doing in each of the three parts.
+    The parts are found on the video's clock and read on the force's, so
+    this is the two recordings matched part for part.
+    -> [{"phase", "from", "to", "lasts", "force_mean", "force_peak",
+    "force_sd", "length_mean", "length_change", "points"}].
+    """
+    on_force = phase_on_force(phases, offset)
+    if not on_force:
+        return []
+    tf = np.asarray(tf, float)
+    f = np.asarray(f, float)
+    tm = np.asarray(tm, float)
+    m = np.asarray(m, float)
+    rows = []
+    for name, key in zip(PHASES, ("before", "during", "after")):
+        lo, hi = on_force[key]
+        inside = (tf >= lo) & (tf <= hi)
+        here = f[inside]
+        was = (tm >= lo - float(offset)) & (tm <= hi - float(offset))
+        length = m[was]
+        row = {"phase": name, "from": lo, "to": hi, "lasts": hi - lo,
+               "points": int(inside.sum())}
+        if here.size:
+            row.update(force_mean=float(np.mean(here)),
+                       force_sd=float(np.std(here)),
+                       force_peak=float(here[np.argmax(np.abs(here))]))
+        if length.size:
+            row.update(length_mean=float(np.mean(length)),
+                       length_change=float(length[-1] - length[0]))
+        rows.append(row)
+    return rows
