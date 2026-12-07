@@ -756,5 +756,33 @@ check("no beats at all gives nothing back",
       ba.stretched_shape([], _t2, _y2, 0.0) is None)
 
 print()
+print("the stretches between the moments, and the empty tail")
+_parts = ba.beat_segments(_b2, _t2, _y2, 0.0)
+check("there is a row for each of the four stretches",
+      len(_parts) == 4 and [r[0] for r in _parts] == list(ba.SEGMENTS))
+check("the stretches add up to the whole beat",
+      abs(sum(r[1] for r in _parts)
+          - (_timed[-1][1] - _timed[0][1])) < 1e-9,
+      f"{sum(r[1] for r in _parts):.4f}")
+check("zero → trough is the stretch that varies here",
+      max(_parts, key=lambda r: r[2])[0] == "Zero → trough",
+      max(_parts, key=lambda r: r[2])[0])
+check("the push itself hardly varies",
+      _parts[0][2] < 0.02, f"{_parts[0][2]:.4f}")
+check("no beats, no stretches", ba.beat_segments([], _t2, _y2, 0.0) == [])
+
+_g = np.linspace(-1.0, 3.0, 400)
+_m = np.exp(-((_g - 0.0) / 0.12) ** 2) - 0.4 * np.exp(-((_g - 0.3) / 0.12) ** 2)
+_busy = ba.busy_part(_g, _m)
+check("a long flat tail is trimmed off the view",
+      _busy is not None and _busy[0] > -1.0 and _busy[1] < 3.0, str(_busy))
+check("and what is doing something is kept, with room either side",
+      _busy[0] < -0.25 and _busy[1] > 0.5, str(_busy))
+check("a plot that is busy throughout is left alone",
+      ba.busy_part(_g, np.sin(_g * 3.0)) is None)
+check("a flat line asks for no trimming",
+      ba.busy_part(_g, np.zeros_like(_g)) is None)
+
+print()
 print("all passing" if not FAILED else f"{len(FAILED)} failing")
 sys.exit(1 if FAILED else 0)
