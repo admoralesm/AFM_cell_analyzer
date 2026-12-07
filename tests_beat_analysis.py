@@ -678,5 +678,83 @@ check("a beat with no trough has no negative part",
                           "neg": None}])["negative"] == [])
 
 print()
+print("beats that relax at different speeds, and stretching them")
+_t2 = np.arange(0, 40, 0.002)
+_y2 = np.zeros_like(_t2)
+for _n, _c in enumerate(np.arange(2.0, 39.0, 2.0)):
+    _slow = 0.18 if _n % 2 else 0.42       # the trough early, then late
+    _y2 += 0.07 * np.clip(1 - np.abs(_t2 - _c) / 0.14, 0, None)
+    _y2 -= 0.025 * np.clip(1 - np.abs(_t2 - _c - _slow) / 0.16, 0, None)
+_y2 += np.random.default_rng(7).normal(0, 0.0008, _t2.size)
+_b2 = [b for b in ba.pair_beats(ba.excursions(_t2, _y2, 0.0, 0.008, 0.008),
+                                max_gap=1.0) if b["kind"] == ba.KINDS[0]]
+check("the ragged recording has beats to average", len(_b2) >= 10,
+      str(len(_b2)))
+
+_marks = ba.beat_marks(_b2[0], _t2, _y2, 0.0)
+check("a beat gives its five moments in order",
+      _marks is not None and len(_marks) == 5
+      and all(b > a for a, b in zip(_marks, _marks[1:])), str(_marks))
+check("a beat with no trough gives none back",
+      ba.beat_marks({"kind": ba.KINDS[1], "pos": _b2[0]["pos"],
+                     "neg": None}, _t2, _y2, 0.0) is None)
+
+_timed = ba.beat_timings(_b2, _t2, _y2, 0.0, ba.ALIGN_PEAK)
+check("the timing table has a row for each of the five moments",
+      len(_timed) == 5 and [r[0] for r in _timed] == list(ba.MARKS))
+check("the moment lined up on has no spread at all",
+      abs(_timed[1][1]) < 1e-12 and _timed[1][2] < 1e-12, str(_timed[1]))
+check("the trough is the one that wanders here",
+      _timed[3][2] > 0.08, f"{_timed[3][2]:.4f}")
+check("the peak itself hardly wanders", _timed[0][2] < 0.02,
+      f"{_timed[0][2]:.4f}")
+
+_worst = ba.worst_timing(_b2, _t2, _y2, 0.0, ba.ALIGN_PEAK)
+check("the worst-timed moment is named, with its share of the beat",
+      _worst is not None and _worst[2] > 0.1, str(_worst))
+check("lined up on the trough instead, the trough is steady",
+      ba.beat_timings(_b2, _t2, _y2, 0.0, ba.ALIGN_TROUGH)[3][2] < 1e-12)
+
+
+def _dips(v):
+    """How many separate dips a curve's negative part shows."""
+    low = v < -0.1 * float(np.max(np.abs(v)))
+    n, was = 0, False
+    for one in low:
+        if one and not was:
+            n += 1
+        was = one
+    return n
+
+
+_plain = ba.mean_shape(_b2, _t2, _y2, 0.0, points=400, how=ba.ALIGN_PEAK)
+check("lined up on the peak, the average shows the trough twice",
+      _dips(_plain[1]) == 2, str(_dips(_plain[1])))
+
+_warped = ba.stretched_shape(_b2, _t2, _y2, 0.0, points=400)
+check("stretched, it shows the one trough each beat has",
+      _warped is not None and _dips(_warped[1]) == 1,
+      str(_dips(_warped[1]) if _warped else "none"))
+_grid, _mean, _sd, _many, _counted, _mid = _warped
+check("every beat goes into the stretched average", _many == len(_b2))
+check("the five moments come back on the grid",
+      len(_mid) == 5 and all(b > a for a, b in zip(_mid, _mid[1:])),
+      str([round(float(v), 3) for v in _mid]))
+check("the moment lined up on is at zero", abs(float(_mid[1])) < 1e-12)
+check("the deepest point of the average lands on the trough mark",
+      abs(float(_grid[int(np.argmin(_mean))]) - float(_mid[3])) < 0.01,
+      f"{float(_grid[int(np.argmin(_mean))]):.3f} vs {float(_mid[3]):.3f}")
+check("stretched, the spread about the average is smaller than before",
+      float(np.mean(_sd)) < float(np.mean(_plain[2])),
+      f"{float(np.mean(_sd)):.4f} < {float(np.mean(_plain[2])):.4f}")
+check("the whole grid rests on every beat",
+      int(np.min(_counted)) == len(_b2), str(int(np.min(_counted))))
+check("zero can be put on another of the moments",
+      abs(float(ba.stretched_shape(_b2, _t2, _y2, 0.0,
+                                   how=ba.ALIGN_TROUGH)[5][3])) < 1e-12)
+check("no beats at all gives nothing back",
+      ba.stretched_shape([], _t2, _y2, 0.0) is None)
+
+print()
 print("all passing" if not FAILED else f"{len(FAILED)} failing")
 sys.exit(1 if FAILED else 0)
