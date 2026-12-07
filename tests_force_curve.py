@@ -187,8 +187,10 @@ def main():
     yq[flat] = 1.75 + rng.normal(0, 0.0006, int(flat.sum()))
     before = fc.quiet_window(tq, yq, after=False)
     after = fc.quiet_window(tq, yq, after=True)
-    check("the window before the curve is on the flat approach",
-          before[1] <= 7.0 and before[0] >= 0.0, str(before))
+    check("the window before the curve starts where the recording does",
+          abs(before[0] - 0.0) < 1e-9, str(before))
+    check("and ends where the probe meets the cell, near 7 s",
+          7.0 <= before[1] <= 7.4, str(before))
     check("the window after the curve is on the flat retract",
           after[0] >= 16.0 and after[1] <= 23.0, str(after))
     check("neither window touches the saturated top (9.4 to 13 s)",
@@ -274,6 +276,18 @@ def main():
     flatline = np.random.default_rng(5).normal(0, 0.004, tc.size)
     check("a recording with no peak is turned down",
           bool(fc.saturated_peak(tc, flatline).get("why")))
+
+    print("the tip put where the instrument says the probe turned round")
+    tc, yc = clipped()
+    known = fc.saturated_peak(tc, yc, at=2.87)
+    check("the tip stands at the moment given, not where the flanks cross",
+          abs(known["apex"][0] - 2.87) < 1e-9
+          and abs(known["apex"][0] - known["crossed"]) > 1e-3,
+          f"{known['apex'][0]:.4f} vs {known['crossed']:.4f}")
+    check("and it is as high as the two flanks reach there",
+          known["apex"][1] > known["top"], f"{known['apex'][1]:.4f}")
+    check("a time that is not a number is ignored",
+          not np.isnan(fc.saturated_peak(tc, yc, at=float("nan"))["apex"][0]))
 
     print("the straight part of a flank")
     xs = np.arange(200.0)
