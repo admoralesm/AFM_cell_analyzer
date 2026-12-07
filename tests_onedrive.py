@@ -5,6 +5,9 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import onedrive_store as od
 
+# the real Graph call, kept before any of the fakes below replace it
+REAL_REQUEST = od._request
+
 FAILURES = []
 def check(name, cond, detail=""):
     print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else f" {detail}"))
@@ -39,6 +42,35 @@ class FakeGraph:
                 return body if raw else json.loads(body)
         if ":/createLink" in url:
             return {"link": {"webUrl": "https://onedrive/x"}}
+        if method in ("PATCH", "DELETE") and "root:/" in url:
+            from urllib.parse import unquote
+            path = unquote(url.split("root:/")[1])
+            if path not in self.files and path not in self.folders:
+                raise od.OneDriveError("OneDrive said 404: not found")
+            inside = [f for f in list(self.files)
+                      if f == path or f.startswith(path + "/")]
+            holds = [d for d in list(self.folders)
+                     if d == path or d.startswith(path + "/")]
+            if method == "DELETE":
+                for f in inside:
+                    del self.files[f]
+                for d in holds:
+                    self.folders.discard(d)
+                return {}
+            body = json.loads(data.decode() if isinstance(data, bytes)
+                              else data)
+            into = str(body.get("parentReference", {}).get("id")
+                       or "").strip("/")
+            name = body.get("name") or path.rsplit("/", 1)[-1]
+            dest = f"{into}/{name}".strip("/")
+            for f in inside:
+                self.files[dest + f[len(path):]] = self.files.pop(f)
+            for d in holds:
+                self.folders.discard(d)
+                self.folders.add(dest + d[len(path):])
+            for n in range(1, len(dest.split("/"))):
+                self.folders.add("/".join(dest.split("/")[:n]))
+            return {"id": dest, "name": name}
         if url.endswith("/children") and method == "POST":
             name = json.loads(data)["name"]
             base = ""
@@ -340,7 +372,441 @@ check("a real id it does not know: check it, then the account types",
       "personal Microsoft accounts" in od.explain(said.replace(
           "the ID from step 2", "1a2b3c4d-1111-2222-3333-444455556666")))
 
+expired = ("OneDrive said 400: AADSTS700082: The refresh token has expired "
+           "due to inactivity. The token was issued on 2026-07-01 and was "
+           "inactive for 90.00:00:00.")
+check("a sign-in that ran out: sign in again and replace it in Secrets",
+      "Sign in again" in od.explain(expired)
+      and "Secrets" in od.explain(expired), od.explain(expired))
+revoked = ("OneDrive said 400: AADSTS50173: The provided grant has expired "
+           "due to it being revoked, a fresh auth token is needed.")
+check("a sign-in ended by a password change: the same fix",
+      "Sign in again" in od.explain(revoked), od.explain(revoked))
+torn = ("OneDrive said 400: AADSTS9002313: Invalid request. Request is "
+        "malformed or invalid.")
+check("a token pasted in pieces: paste the new block in one piece",
+      "in one piece" in od.explain(torn), od.explain(torn))
+check("no network: nothing to change, try again",
+      "Nothing needs changing" in od.explain(
+          "Could not reach OneDrive: [Errno -3] Temporary failure"))
+
+
+# the sign-in code not used yet: Microsoft's description alone (its
+# error field, authorization_pending, does not reach the message)
+_request_was = od._request
+
+
+def _pending(*args, **kwargs):
+    raise od.OneDriveError(
+        "OneDrive said 400: AADSTS70016: The provided request has not yet "
+        "been authorized by the user. The user must input their code. "
+        "Trace ID: x Correlation ID: y Timestamp: 2026-11-28 06:20:09Z")
+
+
+def _ran_out(*args, **kwargs):
+    raise od.OneDriveError("OneDrive said 400: AADSTS70019: The "
+                           "verification code expired.")
+
+
+try:
+    od._request = _pending
+    check("a code not typed yet is still waiting (None), not a failure",
+          od.poll_device_login("cid", "code") is None)
+    od._request = _ran_out
+    try:
+        od.poll_device_login("cid", "code")
+        ran_out = ""
+    except od.OneDriveError as exc:
+        ran_out = str(exc)
+    check("a code that ran out says to start again",
+          "expired" in ran_out and "Start again" in ran_out, ran_out)
+finally:
+    od._request = _request_was
+
+
+# ---- a cell's card, its ID and its pictures ----
+import pandas as pd  # noqa: E402
+
+check("pictures and videos told by their extension",
+      [od.picture_kind(n) for n in ("a.JPG", "b.tif", "v.MP4", "c.mov",
+                                    "x.ibw", "")]
+      == ["image", "image", "video", "video", None, None])
+check("the date an ID holds, however it is written",
+      [od.date_in_id(n) for n in ("2026-11-27_03", "20261127_3",
+                                  "cell 2026.11.27 #3", "dish 2 cell 3",
+                                  "2026-13-40_1")]
+      == ["2026-11-27", "2026-11-27", "2026-11-27", "", ""])
+check("the next ID: the date and the next free number",
+      od.next_cell_id(["2026-11-27_01", "2026-11-27_02", "20261127-05",
+                       "2026-11-26_09", "other"], "2026-11-27")
+      == "2026-11-27_06"
+      and od.next_cell_id([], "2026-11-28") == "2026-11-28_01"
+      and od.next_cell_id(["2026-11-28 cell 2"], "2026-11-28")
+      == "2026-11-28_03", od.next_cell_id([], "2026-11-28"))
+
+
+class _Memory(od.OneDriveStore):
+    """The store with OneDrive in a dict: uploads kept, downloads read."""
+
+    def __init__(self):
+        super().__init__(client_id="c", refresh_token="r", root_folder="AFM")
+        self.files, self.asked = {}, []
+
+    def token(self):
+        return "t"
+
+    def ensure_folder(self, name, parent_path=""):
+        return f"{parent_path.strip('/')}/{name}".strip("/")
+
+    def upload(self, folder_path, name, content):
+        data = content.encode() if isinstance(content, str) else content
+        self.files[f"{folder_path}/{name}"] = data
+
+    def _download(self, path):
+        if path not in self.files:
+            raise od.OneDriveError("404")
+        return self.files[path]
+
+
+mem = _Memory()
+mem.save_cell_info({"cell": "2026-11-27_01", "date": "2026-11-27",
+                    "cantilever": "MLCT-C", "k": 0.01})
+mem.save_cell_info({"cell": "2026-11-27_02", "cantilever": "PFQNM"})
+mem.save_cell_info({"cell": "2026-11-27_01", "date": "2026-11-27",
+                    "cantilever": "MLCT-D", "k": "0.03", "notes": "after"})
+cards = mem.load_cells_index()
+first = mem.load_cell_info("2026-11-27_01")
+check("cards: written, read back, and saved again in place of the old",
+      list(cards["cell"]) == ["2026-11-27_02", "2026-11-27_01"]
+      and cards.set_index("cell").loc["2026-11-27_01", "cantilever"]
+      == "MLCT-D" and first["k"] == "0.03" and first["notes"] == "after"
+      and "updated_at" in first, cards.to_dict("records"))
+mem.load_items_index = lambda: pd.DataFrame()
+mem.load_index = lambda: pd.DataFrame()
+check("a cell with a card and nothing saved yet is listed",
+      mem.cell_names() == ["2026-11-27_01", "2026-11-27_02"],
+      mem.cell_names())
+
+
+_BATCH_CALLS = []
+
+
+def _batch(method, url, token=None, data=None, headers=None, **kwargs):
+    _BATCH_CALLS.append((method, url))
+    asked = json.loads(data.decode())["requests"]
+    replies = []
+    for ask in asked:
+        if ask["url"].split(":/children")[0].endswith("/Files"):
+            value = [
+                {"name": "dish.jpg", "file": {}, "size": 2000,
+                 "webUrl": "https://onedrive/dish.jpg",
+                 "thumbnails": [{"medium": {"url": "https://t/m.jpg"},
+                                 "large": {"url": "https://t/l.jpg"}}]},
+                {"name": "cell.mp4", "file": {}, "size": 9e6,
+                 "webUrl": "https://onedrive/cell.mp4", "thumbnails": []},
+                {"name": "curve.ibw", "file": {}, "size": 10},
+                {"name": "sub", "folder": {}}]
+            replies.append({"id": ask["id"], "status": 200,
+                            "body": {"value": value}})
+        else:
+            replies.append({"id": ask["id"], "status": 404, "body": {}})
+    return {"responses": replies}
+
+
+_request_was = od._request
+try:
+    od._request = _batch
+    pics = _Memory().cell_pictures([f"c{n}" for n in range(9)])
+finally:
+    od._request = _request_was
+check("pictures of 9 cells in 2 requests of 20: images and videos only, "
+      "with their thumbnails",
+      _BATCH_CALLS == [("POST", f"{od.GRAPH}/$batch")] * 2
+      and len(pics) == 9 and all(len(v) == 2 for v in pics.values())
+      and pics["c0"][0]["thumb"] == "https://t/m.jpg"
+      and pics["c0"][0]["large"] == "https://t/l.jpg"
+      and pics["c0"][1]["kind"] == "video" and pics["c0"][1]["thumb"] == ""
+      and pics["c0"][0]["folder"] == "Files", pics["c0"])
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} failing: {FAILURES}"); sys.exit(1)
 print("all passing")
+
+
+# ---- a folder inside a folder is made at root:/a/b:/children (Graph
+# answers 400, Invalid request, to root:/a/b/children)
+_MADE = []
+
+
+def _folders(method, url, token=None, data=None, headers=None, **kwargs):
+    if "oauth2/v2.0/token" in url:
+        return {"access_token": "t", "expires_in": 3600}
+    if method == "GET" and "root:/" in url:
+        raise od.OneDriveError("OneDrive said 404: not found")
+    if method == "POST":
+        _MADE.append(url)
+        if "root:/" in url and ":/children" not in url:
+            raise od.OneDriveError("OneDrive said 400: Invalid request")
+        return {}
+    if method == "PUT":
+        raise od.OneDriveError("OneDrive said 507: Insufficient storage")
+    return {"access_token": "t", "expires_in": 3600}
+
+
+_saved_request = od._request
+od._request = _folders
+try:
+    _st = od.OneDriveStore(client_id="c", refresh_token="r", root_folder="AFM")
+    made = _st.ensure_folder("Beat analysis", "AFM/cells/20250922_6")
+    check("a folder inside folders is made at its parent's :/children",
+          made == "AFM/cells/20250922_6/Beat analysis"
+          and _MADE[-1].endswith("/root:/AFM/cells/20250922_6:/children"))
+    _st.ensure_folder("AFM")
+    check("a folder at the top at root/children",
+          _MADE[-1].endswith("/root/children"))
+    try:
+        _st.upload("AFM/x", "beats (before).csv", b"1,2")
+        named = ""
+    except od.OneDriveError as exc:
+        named = str(exc)
+    check("a refused upload says which file", "AFM/x/beats (before).csv" in named
+          and "507" in named)
+finally:
+    od._request = _saved_request
+
+print("\na passing fault at Microsoft's end")
+import io as _io
+import urllib.error as _ue
+
+
+class _Answer:
+    """What a Graph call gives back when it works."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *rest):
+        return False
+
+    def read(self):
+        return b'{"ok": true}'
+
+
+def _busy(code, retry_after=None):
+    return _ue.HTTPError("https://graph/x", code, "busy",
+                         {"Retry-After": retry_after} if retry_after else {},
+                         _io.BytesIO(b'{"error":{"message":"busy"}}'))
+
+
+_real_open, _real_sleep = od._OPENER.open, od.time.sleep
+_waited, _went = [], []
+od.time.sleep = lambda n: _waited.append(round(float(n), 2))
+try:
+    def _flaky(request, timeout=None):
+        _went.append(1)
+        if len(_went) <= 2:
+            raise _busy(504)
+        return _Answer()
+
+    od._OPENER.open = _flaky
+    got = REAL_REQUEST("GET", "https://graph/x")
+    check("a 504 is waited out and the call goes again",
+          got == {"ok": True} and len(_went) == 3, f"{_went} {got}")
+    check("each wait is longer than the one before",
+          _waited == [1.5, 3.0], str(_waited))
+
+    _went.clear()
+    _waited.clear()
+
+    def _always(request, timeout=None):
+        _went.append(1)
+        raise _busy(503)
+
+    od._OPENER.open = _always
+    try:
+        REAL_REQUEST("GET", "https://graph/x")
+        check("a fault that will not pass is raised in the end", False)
+    except od.OneDriveError as exc:
+        check("a fault that will not pass is raised in the end",
+              "503" in str(exc) and "try it again" in str(exc),
+              str(exc)[:90])
+    check("it gave up after five goes", len(_went) == 5, str(len(_went)))
+
+    _went.clear()
+    _waited.clear()
+
+    def _throttled(request, timeout=None):
+        _went.append(1)
+        raise _busy(429, "7")
+
+    od._OPENER.open = _throttled
+    try:
+        REAL_REQUEST("GET", "https://graph/x", tries=1)
+    except od.OneDriveError:
+        pass
+    check("when Graph asks for a wait, that wait is kept",
+          _waited == [7.0], str(_waited))
+
+    _went.clear()
+    _waited.clear()
+
+    def _refused(request, timeout=None):
+        _went.append(1)
+        raise _ue.URLError("no route to host")
+
+    od._OPENER.open = _refused
+    try:
+        REAL_REQUEST("GET", "https://graph/x")
+        check("a network that cannot be reached is raised", False)
+    except od.OneDriveError as exc:
+        check("a network that cannot be reached is raised",
+              "Could not reach" in str(exc), str(exc)[:60])
+    check("and it is tried fewer times than a busy server",
+          len(_went) == 3, str(len(_went)))
+
+    _went.clear()
+
+    def _works(request, timeout=None):
+        _went.append(1)
+        return _Answer()
+
+    od._OPENER.open = _works
+    REAL_REQUEST("GET", "https://graph/x")
+    check("a call that works is made once and no more", len(_went) == 1)
+
+    _went.clear()
+
+    def _wrong(request, timeout=None):
+        _went.append(1)
+        raise _busy(404)
+
+    od._OPENER.open = _wrong
+    try:
+        REAL_REQUEST("GET", "https://graph/x")
+    except od.OneDriveError as exc:
+        check("a call that was simply wrong is not tried again",
+              len(_went) == 1 and "404" in str(exc), str(len(_went)))
+finally:
+    od._OPENER.open, od.time.sleep = _real_open, _real_sleep
+
+print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
+
+
+# ---- an analysis named with brackets is saved in a plain folder
+_saved_request = od._request
+_g = FakeGraph()
+od._request = _g
+try:
+    _st = od.OneDriveStore(client_id="c", refresh_token="r", root_folder="AFM")
+    rec = _st.save_item({"cell": "20290922_7", "kind": "beats",
+                         "item_id": "2026-11-28 174800 X2025 (before)",
+                         "name": "X2025 (before)", "results": {}},
+                        {"beats.csv": "a,b"})
+    check("brackets kept out of the analysis's folder, its name kept",
+          rec["item_id"] == "2026-11-28 174800 X2025 _before"
+          and rec["name"] == "X2025 (before)"
+          and "(" not in rec["onedrive_path"])
+    check("and it opens again", _st.load_item("20290922_7", "beats",
+                                              rec["item_id"]) is not None)
+finally:
+    od._request = _saved_request
+print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
+
+
+# ---- a file's content is fetched from Graph's download address without
+# the sign-in token (a redirect to another host)
+import http.server
+import threading
+
+_SEEN = {}
+
+
+class _Content(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/graph":
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{_B.server_port}/file")
+            self.end_headers()
+            return
+        _SEEN["auth"] = self.headers.get("Authorization")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"cell,kind\n")
+
+
+_A = http.server.HTTPServer(("localhost", 0), _Content)
+_B = http.server.HTTPServer(("127.0.0.1", 0), _Content)
+for _srv in (_A, _B):
+    threading.Thread(target=_srv.serve_forever, daemon=True).start()
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("_od_fresh", od.__file__)
+_fresh = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_fresh)
+_body = _fresh._request("GET", f"http://localhost:{_A.server_port}/graph",
+                    token="secret", raw=True)
+check("redirected to the download address: the file, without the token",
+      _body == b"cell,kind\n" and _SEEN.get("auth") is None)
+for _srv in (_A, _B):
+    _srv.shutdown()
+# ------------------------------------------------ two cells merged into one
+fake3 = FakeGraph()
+od._request = fake3
+m = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
+m.save_cell_info({"cell": "2026-11-27_03", "name": "", "cantilever": "C",
+                  "notes": "the good one"})
+m.save_cell_info({"cell": "2026-11-27_3", "name": "twin",
+                  "date": "2026-11-27", "cell_type": "hiPSC-CM",
+                  "notes": "typed the ID wrong"})
+m.save_item({"cell": "2026-11-27_03", "kind": "beats", "item_id": "a1",
+             "name": "first"}, {"data.csv": "x\n1\n"})
+m.save_item({"cell": "2026-11-27_3", "kind": "beats", "item_id": "b1",
+             "name": "second"}, {"data.csv": "x\n2\n"})
+m.save_item({"cell": "2026-11-27_3", "kind": "figure", "item_id": "b2",
+             "name": "a figure"}, {"figure.json": "{}"})
+m.add_cell_files("2026-11-27_03", {"rec.csv": b"x\n1\n"})
+m.add_cell_files("2026-11-27_3", {"rec.csv": b"x\n9\n", "other.ibw": b"\0"})
+m.append_to_index({"cell_id": "2026-11-27_3", "Em_MPa": 0.5})
+moved = m.merge_cells("2026-11-27_3", "2026-11-27_03")
+rows = m.load_items_index()
+kept = rows[rows["cell"].astype(str) == "2026-11-27_03"]
+check("every analysis is in the one cell now",
+      len(rows) == 3 and len(kept) == 3, list(rows.get("cell", [])))
+check("each analysis's own record says so", moved["items"] == 2, moved)
+files = sorted(f["name"] for f in m.cell_files("2026-11-27_03"))
+check("both cells' raw files, the clash renamed",
+      files == ["other.ibw", "rec (from 2026-11-27_3).csv", "rec.csv"], files)
+card = m.load_cell_info("2026-11-27_03")
+check("the card takes what it had not got",
+      (card.get("cantilever"), card.get("cell_type"), card.get("name"),
+       card.get("date")) == ("C", "hiPSC-CM", "twin", "2026-11-27"), card)
+check("both notes are kept",
+      "the good one" in card.get("notes", "")
+      and "typed the ID wrong" in card.get("notes", ""), card.get("notes"))
+check("the emptied cell is gone from the list of cells",
+      list(m.load_cells_index()["cell"]) == ["2026-11-27_03"],
+      list(m.load_cells_index()["cell"]))
+check("its folder went to the recycle bin",
+      not [f for f in fake3.files if "/2026-11-27_3/" in f],
+      [f for f in fake3.files if "/2026-11-27_3/" in f][:3])
+check("the fitted moduli follow the cell",
+      list(m.load_index()["cell_id"]) == ["2026-11-27_03"],
+      list(m.load_index()["cell_id"]))
+check("nothing was downloaded to move it: whole folders moved where they "
+      "were free",
+      [c[0] for c in fake3.calls].count("PATCH") == 4,
+      [c[0] for c in fake3.calls].count("PATCH"))
+try:
+    m.merge_cells("2026-11-27_03", "2026-11-27_03")
+    check("a cell cannot be merged into itself", False)
+except od.OneDriveError as exc:
+    check("a cell cannot be merged into itself", "same cell" in str(exc))
+try:
+    m.merge_cells("no such cell", "2026-11-27_03")
+    check("a cell that is not there is said so", False)
+except od.OneDriveError as exc:
+    check("a cell that is not there is said so", "no folder" in str(exc))
+print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
