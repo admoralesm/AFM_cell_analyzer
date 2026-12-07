@@ -712,7 +712,10 @@ COMPANION_NEEDS = {
     "fourier.py": ("spectrum", "find_peaks", "harmonic_of", "spectrogram",
                    "bandpass", "seconds_per"),
     "force_motion.py": ("best_offset", "beat_motion", "correlation", "SIGNS",
-                        "clean", "step_of", "motion_peaks"),
+                        "clean", "step_of", "motion_peaks",
+                        "compression_phases", "phase_on_force",
+                        "phase_summary", "PHASES", "smooth",
+                        "resting_level"),
 }
 aa = _current(aa, *COMPANION_NEEDS["auto_analysis.py"])
 sc = _current(sc, *COMPANION_NEEDS["stack_compare.py"])
@@ -44633,7 +44636,7 @@ def fm_overlap(tf, tm, offset):
 
 
 def fm_3d_figure(tf, f, tm, m, offset, rows, yu, mu, mode=FM_3D[0],
-                 pad=0.3, span=None):
+                 pad=0.3, span=None, phases=None):
     """
     Time, length change and force in 3D, the force at its own times and
     the video's length change read at the same moments on the force's
@@ -44676,12 +44679,32 @@ def fm_3d_figure(tf, f, tm, m, offset, rows, yu, mu, mode=FM_3D[0],
         if t3.size > 6000:
             step = int(np.ceil(t3.size / 6000))
             t3, f3 = t3[::step], f3[::step]
-        figure.add_trace(go.Scatter3d(
-            x=t3, y=np.interp(t3 - offset, tm, m), z=f3, mode="lines",
-            name="recording", line=dict(width=4, color=t3, colorscale=[
-                [0, "#9ecae1"], [1, "#08306b"]]),
-            hovertemplate="t %{x:.3f} s<br>length %{y:.3g}<br>force "
-                          "%{z:.3g}<extra></extra>"))
+        m3 = np.interp(t3 - offset, tm, m)
+        on_force = fmo.phase_on_force(phases, offset) if phases else None
+        if on_force:
+            # each part of the compression its own colour, so the path
+            # can be followed from rest, through the press, and back
+            for (key, name), colour in zip(zip(("before", "during",
+                                                "after"), fmo.PHASES),
+                                           FM_PHASE_COLOURS):
+                a, b = on_force[key]
+                part = (t3 >= a) & (t3 <= b)
+                if int(part.sum()) < 2:
+                    continue
+                figure.add_trace(go.Scatter3d(
+                    x=t3[part], y=m3[part], z=f3[part], mode="lines",
+                    name=name, line=dict(width=4, color=colour),
+                    hovertemplate=f"{name}<br>t %{{x:.3f}} s<br>length "
+                                  "%{y:.3g}<br>force %{z:.3g}<extra>"
+                                  "</extra>"))
+            overlaid = True              # the legend names the three parts
+        else:
+            figure.add_trace(go.Scatter3d(
+                x=t3, y=m3, z=f3, mode="lines",
+                name="recording", line=dict(width=4, color=t3, colorscale=[
+                    [0, "#9ecae1"], [1, "#08306b"]]),
+                hovertemplate="t %{x:.3f} s<br>length %{y:.3g}<br>force "
+                              "%{z:.3g}<extra></extra>"))
         xtitle, ratio = "Time on the force's clock (s)", 2.2
     figure.update_layout(
         height=560, margin=dict(l=0, r=0, t=10, b=0), paper_bgcolor="white",
@@ -44693,6 +44716,123 @@ def fm_3d_figure(tf, f, tm, m, offset, rows, yu, mu, mode=FM_3D[0],
             aspectmode="manual", aspectratio=dict(x=ratio, y=1, z=1),
             camera=dict(eye=dict(x=1.55, y=-2.15, z=0.85))))
     return figure
+
+
+def fm_phase_box(tf, f, tm, m, offset, yu, mu):
+    """
+    🫸 Before, during and after the compression: the three parts read off
+    the video's length trace, carried onto the force's clock through the
+    offset already found, and what each recording was doing in each.
+    -> the phases, for the plots, or None.
+    """
+    s = st.session_state
+    with st.container(border=True):
+        st.markdown("#### 🫸 Before, during and after the compression")
+        c1, c2, c3 = st.columns([1.3, 1.3, 2.2],
+                                vertical_alignment="center")
+        s.setdefault("fm_ph_on", True)
+        c1.toggle("Find the three parts", key="fm_ph_on",
+                  help="The video's length trace is flat while the cell "
+                       "rests, away from flat while the probe holds it "
+                       "pressed, and flat again after. The parts are read "
+                       "off that and then shown on the force's clock, "
+                       "which is what matches the two recordings part for "
+                       "part.")
+        if not s.get("fm_ph_on"):
+            return None
+        s.setdefault("fm_ph_least", 0.20)
+        c2.slider("Counts as pressed past", 0.05, 0.6, step=0.05,
+                  key="fm_ph_least",
+                  help="How far from its resting length the cell must go, "
+                       "as a share of the furthest it goes, before that "
+                       "counts as the compression rather than its own "
+                       "beating. Four times the frame-to-frame noise is "
+                       "the floor, whatever this is set to.")
+        phases = fmo.compression_phases(tm, m,
+                                        least=float(s.get("fm_ph_least")))
+        if not phases:
+            c3.caption("No compression found in the length trace: it "
+                       "never leaves its resting length for long enough. "
+                       "Lower the threshold, or this is a recording with "
+                       "no compression in it.")
+            return None
+        s.setdefault("fm_ph_hand", False)
+        c3.toggle("Set the two edges by hand", key="fm_ph_hand",
+                  help="The compression's start and end typed in, on the "
+                       "video's own clock, when what was found is not "
+                       "quite right.")
+        lo, hi = phases["during"]
+        if s.get("fm_ph_hand"):
+            e1, e2 = st.columns(2)
+            first, last = float(tm[0]), float(tm[-1])
+            s.setdefault("fm_ph_lo", float(lo))
+            s.setdefault("fm_ph_hi", float(hi))
+            lo = float(e1.number_input(
+                "Pressed from (s, the video's clock)", min_value=first,
+                max_value=last, key="fm_ph_lo", step=fmo.step_of(tm) or 0.01,
+                format="%.4g"))
+            hi = float(e2.number_input(
+                "to (s, the video's clock)", min_value=first,
+                max_value=last, key="fm_ph_hi", step=fmo.step_of(tm) or 0.01,
+                format="%.4g"))
+            if hi > lo:
+                phases = dict(phases, before=(float(tm[0]), lo),
+                              during=(lo, hi), after=(hi, float(tm[-1])),
+                              held=float(np.median(
+                                  m[(tm >= lo) & (tm <= hi)]))
+                              if ((tm >= lo) & (tm <= hi)).any()
+                              else phases["held"])
+                phases["moved"] = phases["held"] - phases["rest"]
+        said = fmo.phase_summary(phases, offset, tf, f, tm, m)
+        table = pd.DataFrame([{
+            "Part": r["phase"],
+            "From (s)": r["from"], "To (s)": r["to"],
+            "Lasts (s)": r["lasts"],
+            f"Mean force ({yu})" if yu else "Mean force":
+                r.get("force_mean"),
+            f"Peak force ({yu})" if yu else "Peak force":
+                r.get("force_peak"),
+            f"Mean length ({mu})" if mu else "Mean length":
+                r.get("length_mean")} for r in said])
+        st.dataframe(table, hide_index=True, **STRETCH,
+                     column_config={c: st.column_config.NumberColumn(
+                         format="%.4g") for c in table.columns
+                         if c != "Part"})
+        m1, m2, m3 = st.columns(3)
+        m1.metric("How far it was pressed",
+                  f"{bt_neat(phases['moved'])} {mu}".strip(),
+                  delta=f"from {bt_neat(phases['rest'])} to "
+                        f"{bt_neat(phases['held'])}", delta_color="off",
+                  help="The length while the probe held it, less its "
+                       "resting length.")
+        held = next((r for r in said if r["phase"] == fmo.PHASES[1]), {})
+        rest_f = [r.get("force_mean") for r in said
+                  if r["phase"] != fmo.PHASES[1]
+                  and r.get("force_mean") is not None]
+        m2.metric("The force while pressed",
+                  f"{bt_neat(held.get('force_mean', float('nan')))} "
+                  f"{yu}".strip(),
+                  delta=(f"{bt_neat(held.get('force_mean', 0) - float(np.mean(rest_f)))} "
+                         "over resting" if rest_f else None),
+                  delta_color="off",
+                  help="The mean force over the stretch the video says "
+                       "the cell was held pressed.")
+        moved = float(phases["moved"])
+        m3.metric("Force per unit pressed",
+                  f"{bt_neat(abs(held.get('force_mean', float('nan')) / moved))} "
+                  f"{yu}/{mu}".strip("/ ") if moved else "–",
+                  delta=f"over {bt_neat(held.get('lasts', 0))} s",
+                  delta_color="off",
+                  help="The force while pressed divided by how far the "
+                       "cell was pressed: how hard the cell pushed back "
+                       "per unit of its own length.")
+        st.caption("The three parts are read off the video's length trace "
+                   "and shown on the force's clock, shifted by the "
+                   f"{bt_neat(offset)} s offset found between the two "
+                   "recordings — so a part named here is the same moment "
+                   "in both. They are shaded on the plots above and "
+                   "colour the 3D path.")
+    return phases
 
 
 def fm_db_package(sid, got, mname, tm, m, mu, summary, rows, yu, how,
@@ -44783,9 +44923,36 @@ def fm_db_restore(record, fetch):
     s["_db_note_force_motion"] = f"✅ Opened “{name}”."
 
 
-def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu):
+FM_PHASE_COLOURS = ("#6aa84f", "#e06666", "#6d9eeb")
+
+
+def fm_phase_marks(figure, phases, offset, rows=(1, 2), named=True):
+    """The three parts of the compression shaded across the plot, each
+    named: the cell at rest, the cell pressed, the cell at rest again."""
+    on_force = fmo.phase_on_force(phases, offset)
+    if not on_force:
+        return
+    for (key, name), colour in zip(zip(("before", "during", "after"),
+                                       fmo.PHASES), FM_PHASE_COLOURS):
+        lo, hi = on_force[key]
+        if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+            continue
+        for row in rows:
+            figure.add_vrect(x0=lo, x1=hi, fillcolor=colour, opacity=0.09,
+                             line_width=0, row=row, col=1)
+        if named:
+            figure.add_vline(x=lo, line_width=1, line_dash="dot",
+                             line_color=colour, row=1, col=1)
+            figure.add_annotation(
+                x=0.5 * (lo + hi), y=1.0, yref="y domain", yanchor="bottom",
+                text=name, showarrow=False, row=1, col=1,
+                font=dict(size=11, color=colour))
+
+
+def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu, phases=None):
     """Force (top) and length change (bottom) on the force's clock, each
-    beat shaded, the force peaks and the largest shortening marked."""
+    beat shaded, the force peaks and the largest shortening marked, and
+    the three parts of the compression named across the top."""
     from plotly.subplots import make_subplots
     figure = make_subplots(rows=2, cols=1, shared_xaxes=True,
                            vertical_spacing=0.06)
@@ -44815,8 +44982,10 @@ def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu):
         for row in (1, 2):
             figure.add_vrect(x0=r["t0"], x1=r["t1"], fillcolor="#888888",
                              opacity=0.10, line_width=0, row=row, col=1)
+    if phases:
+        fm_phase_marks(figure, phases, offset)
     figure.update_layout(
-        height=520, margin=dict(l=70, r=20, t=20, b=50), showlegend=False,
+        height=520, margin=dict(l=70, r=20, t=34, b=50), showlegend=False,
         plot_bgcolor="white", paper_bgcolor="white", hovermode="x unified")
     for row, title in ((1, f"Force ({yu})" if yu else "Force"),
                        (2, f"Length change ({mu})" if mu else
@@ -45137,7 +45306,10 @@ def fm_tab():
                 "the same way. For true delays, type the offset from when "
                 "each recording started (or an event seen in both) and "
                 "choose Use my value.")
-        st.plotly_chart(fm_figure(got, tf, f, tm, m, offset, rows, yu, mu),
+        phases = fm_phase_box(tf, f, tm, m, offset, yu, mu)
+        s["_fm_phases"] = phases
+        st.plotly_chart(fm_figure(got, tf, f, tm, m, offset, rows, yu, mu,
+                                  phases),
                         **STRETCH, config={"displaylogo": False})
         if not seen:
             st.warning("No beat falls inside the video once it is on the "
@@ -45191,7 +45363,8 @@ def fm_tab():
                      "few beats closely.")
         figure3d = fm_3d_figure(tf, f, tm, m, offset, rows, yu, mu,
                                 s.get("fm_3d") or FM_3D[0],
-                                float(s["fm_pad"] or 0.0), span)
+                                float(s["fm_pad"] or 0.0), span,
+                                phases=s.get("_fm_phases"))
         st.plotly_chart(figure3d, **STRETCH,
                         config={"displaylogo": False})
         st.caption(
@@ -45228,7 +45401,9 @@ def fm_tab():
                  help="Saved with it in the cell (a column of the cell's "
                       "table on 🗂 Cells), so before and after sit side by "
                       "side there.")
-    figures = {"plot": fm_figure(got, tf, f, tm, m, offset, rows, yu, mu),
+    phases = s.get("_fm_phases")
+    figures = {"plot": fm_figure(got, tf, f, tm, m, offset, rows, yu, mu,
+                                 phases),
                "plot3d": figure3d,
                "loops": fm_loops_figure(rows, yu, mu)}
     cell_db_box("force_motion",
