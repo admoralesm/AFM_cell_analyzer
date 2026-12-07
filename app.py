@@ -696,9 +696,14 @@ COMPANION_NEEDS = {
                          "retime", "timing_of", "TIMINGS",
                          "beat_symmetry", "add_symmetry",
                          "symmetry_share", "beat_span", "beat_z", "peak_z",
+                         "stretched_shape", "beat_timings", "worst_timing",
+                         "beat_marks", "MARKS", "MARK_OF",
                          "classify_rhythm", "rhythm_numbers", "RHYTHMS",
                          "RHYTHM_COLOURS", "RHYTHM_DEFAULTS", "beat_time",
-                         "usual_interval"),
+                         "usual_interval", "mean_shape", "align_at",
+                         "ALIGNMENTS", "ALIGN_PEAK", "ALIGN_ZERO",
+                         "ALIGN_START", "ALIGN_TROUGH", "beats_within",
+                         "beat_durations", "crossing_down"),
     "afm_images.py": ("FORCE_AUTO", "LEGACY_FORCE_MODES",
                       "stored_deflection_unit", "deflection_unit_used",
                       "FILE_KINDS", "classify_ibw", "taken_at",
@@ -42716,19 +42721,87 @@ def bt_sum_metric(col, title, got, *starts, help=None):
     return True
 
 
+def bt_mean_beats(sid, got):
+    """The beats the average is made of: the full ones, and only those
+    inside the window the plot is showing unless all of them are asked
+    for. (the beats, whether a window is leaving some out)."""
+    s = st.session_state
+    full = [b for b in (got.get("beats") or [])
+            if b.get("kind") == bta.KINDS[0] and b.get("pos")]
+    lo, hi = s.get("bt_xmin"), s.get("bt_xmax")
+    shown = bta.beats_within(full, lo, hi)
+    if s.get(f"bt_mb_all_{sid}"):
+        return full, len(shown) != len(full)
+    return shown, len(shown) != len(full)
+
+
+def bt_durations_row(got, beats):
+    """How long a beat lasts, and each half of it: the mean over the
+    beats the average is made of, ± SD."""
+    held = bta.beat_durations(beats)
+    unit = str(got.get("x_unit") or "s")
+    d1, d2, d3 = st.columns(3)
+    for col, name, title, why in (
+            (d1, "whole", "Beat duration",
+             "From the first peak leaving the baseline to the last one "
+             "coming back, by the timing rule where one is set."),
+            (d2, "positive", "The positive part",
+             "How long the upward peak lasts on its own, from where it "
+             "leaves the baseline to where it is back."),
+            (d3, "negative", "The negative part",
+             "How long the downward peak lasts on its own.")):
+        values = [v for v in held.get(name, []) if np.isfinite(v)]
+        if not values:
+            col.metric(title, "–", help=why)
+            continue
+        mean = float(np.mean(values))
+        sd = float(np.std(values)) if len(values) > 1 else 0.0
+        # beats cut to the same rule can land on exactly the same
+        # duration; what is left is rounding, not spread
+        sd = 0.0 if sd <= 1e-9 * max(abs(mean), 1e-30) else sd
+        col.metric(title,
+                   f"{bt_neat(mean)}" + (f" ± {bt_neat(sd)}" if sd else "")
+                   + f" {unit}".rstrip(),
+                   delta=f"of {len(values)} beats", delta_color="off",
+                   help=why)
+
+
 def bt_mean_beat_box(sid, got):
     """
     🫀 The average beat of this recording: every full beat laid on top of
-    itself at its own peak and averaged, with the spread around it, so
-    how the beat's shape holds over the recording is seen at once. Under
-    it, what one beat carries and what the whole recording does: the
-    impulse and, with the cantilever's k, the energy.
+    itself at the same moment of its own cycle and averaged, with the
+    spread around it, so how the beat's shape holds over the recording
+    is seen at once. Under it, how long a beat lasts, what one beat
+    carries and what the whole recording does.
     """
     s = st.session_state
-    beats = [b for b in (got.get("beats") or [])
-             if b.get("kind") == bta.KINDS[0] and b.get("pos")]
+    beats, some_out = bt_mean_beats(sid, got)
     with st.container(border=True):
         st.markdown("#### 🫀 The average beat")
+        a1, a2 = st.columns([3.0, 1.5], vertical_alignment="bottom")
+        s.setdefault(f"bt_mb_align_{sid}", bta.ALIGNMENTS[0])
+        a1.segmented_control(
+            "Line the beats up on", bta.ALIGNMENTS,
+            key=f"bt_mb_align_{sid}",
+            help="The moment of each beat that sits at x = 0, every "
+                 "other beat lined up against it. Its own peak is the "
+                 "plainest. Zero, coming down is the moment the beat "
+                 "crosses the baseline on its way from pushing to "
+                 "pulling: "
+                 "it lines the beats up on the middle of the cycle "
+                 "rather than on the top, which holds the two halves "
+                 "steady when the peaks themselves are ragged or "
+                 "clipped.")
+        s.setdefault(f"bt_mb_all_{sid}", False)
+        a2.toggle("Every beat in the recording", key=f"bt_mb_all_{sid}",
+                  help="Off: only the beats inside the window the plot is "
+                       "showing go into the average, so what you see on "
+                       "the plot is what is averaged. On: every full beat "
+                       "of the recording, in the window or out of it.")
+        if some_out and not s.get(f"bt_mb_all_{sid}"):
+            st.caption("📐 Only the beats inside the window shown above are "
+                       "used. Clear the window, or switch the toggle, for "
+                       "all of them.")
         if len(beats) < 2:
             st.caption("Two full beats at least are needed for an average "
                        "beat shape; the numbers below are of what there "
@@ -42750,21 +42823,61 @@ def bt_mean_beat_box(sid, got):
             c3.slider("How wide it is drawn, in pixels", min_value=0,
                       max_value=1600, step=20, key=f"bt_mb_wide_{sid}",
                       help="0 fits the page.")
-            figure = bt_mean_beat_figure(
-                got, divide=bool(s.get(f"bt_mb_same_{sid}")),
+            how = str(s.get(f"bt_mb_align_{sid}") or bta.ALIGNMENTS[0])
+            s.setdefault(f"bt_mb_warp_{sid}", False)
+            st.toggle("⇔ Stretch every beat to the same shape",
+                      key=f"bt_mb_warp_{sid}",
+                      help="Lining beats up on one moment leaves every "
+                           "other moment free to wander, and a moment "
+                           "that wanders comes out of the average as two "
+                           "shallow bumps where each beat has one. On: "
+                           "each beat's start, peak, crossing, trough and "
+                           "end are all moved onto the middle ones, the "
+                           "stretch between any two taken evenly, so "
+                           "every moment lines up at once and what is "
+                           "averaged is the shape alone. The timing it "
+                           "sets aside is reported under the plot "
+                           "instead of being lost.")
+            figure, made = bt_mean_beat_figure(
+                got, beats, how, divide=bool(s.get(f"bt_mb_same_{sid}")),
                 each=bool(s.get(f"bt_mb_each_{sid}")),
-                wide=int(s.get(f"bt_mb_wide_{sid}") or 0))
+                wide=int(s.get(f"bt_mb_wide_{sid}") or 0),
+                warp=bool(s.get(f"bt_mb_warp_{sid}")))
             if figure is None:
-                st.caption("These beats cannot be laid over each other.")
+                st.caption("These beats cannot be laid over each other: "
+                           + ("no beat has both a peak and a trough, so "
+                              "none has a crossing to line up on."
+                              if how == bta.ALIGN_ZERO else
+                              "none of them has the moment chosen."))
             else:
                 st.plotly_chart(
                     figure, **(HUG if int(s.get(f"bt_mb_wide_{sid}") or 0)
                                else STRETCH), key=f"btf_mb_{sid}",
                     config={"displaylogo": False})
-                st.caption(f"{len(beats)} full beats, each lined up at its "
-                           "own peak (x = 0) and averaged; the band is ± "
-                           "one SD, so where it is narrow the beat keeps "
-                           "its shape and where it is wide it changes.")
+                pinned = {bta.ALIGN_PEAK: "its own peak",
+                          bta.ALIGN_ZERO: "the moment it crosses the "
+                                          "baseline coming down",
+                          bta.ALIGN_START: "where it starts",
+                          bta.ALIGN_TROUGH: "its own trough"}.get(how, how)
+                st.caption(
+                    (f"{made} full beats, each stretched so that all five "
+                     f"of its moments land on the middle ones, with "
+                     f"{pinned} at x = 0, and averaged"
+                     if s.get(f"bt_mb_warp_{sid}") else
+                     f"{made} full beats, each lined up at {pinned} "
+                     "(x = 0) and averaged")
+                    + "; the band is ± one SD, so where it is narrow the "
+                      "beat keeps its shape and where it is wide it "
+                      "changes.")
+                bt_timing_box(got, beats, how,
+                              bool(s.get(f"bt_mb_warp_{sid}")), sid)
+                with st.expander("How the average is put together"):
+                    st.markdown(bt_mean_how(
+                        got, made, how, bool(s.get(f"bt_mb_same_{sid}")),
+                        bool(s.get(f"bt_mb_warp_{sid}"))))
+        st.markdown("**How long a beat lasts**")
+        bt_durations_row(got, beats)
+        st.markdown("**What a beat carries**")
         m1, m2, m3, m4 = st.columns(4)
         w = bta.area_word(got.get("x_unit") or "",
                           got.get("y_unit") or "").lower()
@@ -42792,21 +42905,195 @@ def bt_mean_beat_box(sid, got):
                        "here, in joules.")
 
 
-def bt_mean_beat_figure(got, divide=False, each=True, wide=0, points=300):
+def bt_timing_box(got, beats, how, warped, sid):
     """
-    The average beat drawn: every full beat lined up at its own peak,
-    the mean through them with ± one SD around it, and the beats
-    themselves behind it when asked for.
+    When each moment of the beat arrives, and how much that wanders from
+    one beat to the next. A moment that wanders is the one an average
+    lined up elsewhere will show twice, so where one does, it is named
+    and what to do about it is said.
     """
-    shape = bt_mean_shape(got, points=points)
-    if shape is None:
-        return None
-    grid, mean, sd, many = shape
+    x, y = np.asarray(got["x"], float), np.asarray(got["y"], float)
+    base = float(np.mean(got["base"]))
+    rows = bta.beat_timings(beats, x, y, base, how)
+    if not rows:
+        return
+    unit = str(got.get("x_unit") or "s")
+    pinned = {bta.ALIGN_PEAK: "the peak", bta.ALIGN_ZERO: "the crossing",
+              bta.ALIGN_START: "the start",
+              bta.ALIGN_TROUGH: "the trough"}.get(how, "x = 0")
+    worst = bta.worst_timing(beats, x, y, base, how)
+    if worst and worst[2] > 0.10 and not warped:
+        name, sd, share = worst
+        st.warning(
+            f"**{name.lower().capitalize()}** does not arrive at the same "
+            f"time in every beat: it wanders ± {bt_neat(sd)} {unit}, which "
+            f"is {share * 100:.0f}% of a whole beat. Lined up on "
+            f"{pinned}, a moment that wanders this much is smeared across "
+            "the average, and a smeared trough comes out as two shallow "
+            "dips where each beat has one deep one. **⇔ Stretch every "
+            "beat to the same shape** puts every moment in the same "
+            "place at once, or line them up on that moment itself to see "
+            "it sharply.", icon="⏱")
+    elif worst and warped:
+        st.caption(f"Stretched, every moment lines up. Before stretching, "
+                   f"{worst[0].lower()} wandered ± {bt_neat(worst[1])} "
+                   f"{unit} ({worst[2] * 100:.0f}% of a beat) — that is "
+                   "the timing this average sets aside, and the table "
+                   "below is where it has gone.")
+    with st.expander(f"⏱ When each moment arrives, from {pinned}"):
+        table = pd.DataFrame([{
+            "Moment": name,
+            f"From {pinned} ({unit})": mean,
+            f"± SD ({unit})": sd,
+            "Beats": n} for name, mean, sd, n in rows])
+        st.dataframe(table, hide_index=True, **STRETCH,
+                     column_config={
+                         f"From {pinned} ({unit})":
+                             st.column_config.NumberColumn(format="%.4g"),
+                         f"± SD ({unit})":
+                             st.column_config.NumberColumn(format="%.3g")})
+        st.caption("Each of the five moments every full beat has, timed "
+                   "from the one the beats are lined up on. The SD is how "
+                   "far that moment moves about from beat to beat: near "
+                   "zero and it is steady, a good share of the beat and "
+                   "the average will show it smeared or doubled. This is "
+                   "the timing an average cannot carry, so it is kept "
+                   "here instead.")
+
+
+def bt_mean_how(got, many, how, divide, warped=False):
+    """In so many words: what the average beat is made of and how it is
+    worked out, so a number taken from it can be explained."""
+    unit = str(got.get("x_unit") or "s")
+    where = {bta.ALIGN_PEAK: "its own positive peak",
+             bta.ALIGN_ZERO: "the moment it crosses the baseline on its "
+                             "way down, read between the two samples "
+                             "either side of the crossing so it is not "
+                             "rounded to the nearest one",
+             bta.ALIGN_START: "where the beat starts, by the timing rule",
+             bta.ALIGN_TROUGH: "its own negative trough"}.get(how, how)
+    if warped:
+        return (
+            f"**The beats.** {many} full beats — ones with all five of "
+            "their moments: a start, a peak, a crossing of the baseline "
+            "coming down, a trough and an end, in that order. Beats "
+            "missing one, or whose moments do not run in that order, are "
+            "left out, and so are any outside the window the plot is "
+            "showing unless **Every beat in the recording** is on.\n\n"
+            "**Stretching them.** The middle (median) time of each of "
+            "those five moments is taken across the beats, and every "
+            "beat is stretched so that its own five land on those: the "
+            "stretch between any two moments is taken evenly, so a beat "
+            "whose trough comes late has its whole fall slowed to suit "
+            "and nothing is cut or shifted. Every beat then has its "
+            "peak, its crossing and its trough in the same place.\n\n"
+            f"**The timebase.** x runs from the median start to the "
+            f"median end, cut into 300 steps, with 0 at {where}, in "
+            f"{unit}. The five moments are drawn on the plot as faint "
+            "upright lines, so what is lined up can be seen.\n\n"
+            + ("**Each beat ÷ its height.** Every beat is divided by its "
+               "own positive peak, so what is averaged is the shape and "
+               "not the size.\n\n" if divide else
+               "**Sizes kept.** Each beat is averaged in the signal's "
+               "own units.\n\n")
+            + "**The average.** At each of the 300 steps the stretched "
+            "beats are averaged, and the band is ± one SD of them. "
+            "Because every moment lines up, the average has the shape a "
+            "beat really has: no moment is smeared across two places. "
+            "What it cannot show is the timing — the very thing "
+            "stretching sets aside — so that is reported on its own in "
+            "**⏱ When each moment arrives**, and should be read "
+            "alongside this.")
+    return (
+        f"**The beats.** {many} full beats — ones with both a positive "
+        "peak and a negative one. Beats with only one of the two are "
+        "left out, and so are any outside the window the plot is "
+        "showing unless **Every beat in the recording** is on.\n\n"
+        f"**Lining them up.** Each beat is pinned at {where}. That "
+        "moment becomes x = 0 for that beat, so x on the plot is time "
+        f"from it, in {unit}. Every other moment of the beat is left "
+        "where it falls, so one that arrives at a different time in "
+        "different beats is spread across the average — see **⏱ When "
+        "each moment arrives** below, and **⇔ Stretch every beat to "
+        "the same shape** if one of them wanders.\n\n"
+        "**One grid for all of them.** The plot's x runs from 1.5 × the "
+        "median time before that moment to 1.25 × the median time "
+        "after, cut into 300 steps. Each beat is read off the recording "
+        "at those 300 times by straight-line interpolation between its "
+        "own samples, and the baseline is taken off.\n\n"
+        + ("**Each beat ÷ its height.** Every beat is then divided by "
+           "its own positive peak, so its peak is 1 and what is "
+           "averaged is the shape rather than the size. The y axis is "
+           "in those shares.\n\n" if divide else
+           "**Sizes kept.** Each beat is averaged in the signal's own "
+           "units, so a big beat pulls the average up more than a small "
+           "one.\n\n")
+        + "**The average.** At each of the 300 times the beats are "
+        "averaged, and the band is ± one standard deviation of them "
+        "about that average. A beat that does not reach a given time — "
+        "a short beat near the ends of the grid — is left out of the "
+        "average just there rather than counted as zero, so the ends "
+        "rest on fewer beats than the middle. Hover the average to see "
+        "how many beats each point is made of.")
+
+
+def bt_mean_each(full, x, y, base, steps, how, divide, middles=None):
+    """
+    Each beat on its own, read off on the very timebase the average
+    behind it uses: lined up on one moment, or — where ``middles``, the
+    five middle moments, is given — stretched so that all five of that
+    beat's own moments land on them. [(name, the values)].
+    """
+    out = []
+    for b in full:
+        tall = abs(float(b["pos"]["peak"])) if divide else 1.0
+        if middles is not None:
+            marks = bta.beat_marks(b, x, y, base)
+            if marks is None:
+                continue
+            # a time on the shared base read back as a time in this beat
+            # (both sides shifted alike, so the offset cancels)
+            own = np.interp(steps, np.asarray(middles, float),
+                            np.asarray(marks, float))
+        else:
+            at = bta.align_at(b, x, y, base, how)
+            if at is None or not np.isfinite(at):
+                continue
+            own = at + steps
+        one = np.interp(own, x, y, left=np.nan, right=np.nan) - base
+        out.append((f"beat {b['n']}", one / tall))
+    return out
+
+
+def bt_mean_beat_figure(got, beats, how=None, divide=False, each=True,
+                        wide=0, points=300, warp=False):
+    """
+    The average beat drawn: every full beat lined up at the moment
+    chosen — or stretched so that all five of its moments line up at
+    once — the mean through them with ± one SD around it, and the beats
+    themselves behind it when asked for. (the figure, how many beats
+    went into it).
+    """
+    how = how or bta.ALIGN_PEAK
     base = float(np.mean(got["base"]))
     x, y = np.asarray(got["x"], float), np.asarray(got["y"], float)
-    full = [b for b in got["beats"] if b["kind"] == bta.KINDS[0]
-            and b["pos"]["peak"]]
+    full = [b for b in (beats or []) if b.get("kind") == bta.KINDS[0]
+            and (b.get("pos") or {}).get("peak")]
+    marks = None
+    if warp:
+        shape = bta.stretched_shape(full, x, y, base, points=points,
+                                    divide=True, how=how)
+        if shape is not None:
+            steps, mean, sd, many, counted, marks = shape
+    else:
+        shape = bta.mean_shape(full, x, y, base, points=points, how=how,
+                               divide=True)
+        if shape is not None:
+            steps, mean, sd, many, counted = shape
+    if shape is None:
+        return None, 0
     per = bta.seconds_per(got["x_unit"]) or 1.0
+    grid = steps * per
     unit = str(got.get("y_unit") or "")
     if divide:
         middle, spread = mean, sd
@@ -42818,12 +43105,10 @@ def bt_mean_beat_figure(got, divide=False, each=True, wide=0, points=300):
         tall = bt_y_title(got)
     figure = go.Figure()
     if each:
-        for n, b in enumerate(full):
-            one = (np.interp(b["pos"]["peak_x"] + grid / per, x, y,
-                             left=np.nan, right=np.nan) - base)
-            one = one / abs(b["pos"]["peak"]) if divide else one
+        singles = bt_mean_each(full, x, y, base, steps, how, divide, marks)
+        for name, one in singles:
             figure.add_trace(go.Scatter(
-                x=grid, y=one, mode="lines", name=f"beat {b['n']}",
+                x=grid, y=one, mode="lines", name=name,
                 line=dict(width=1, color="#bbbbbb"), opacity=0.55,
                 showlegend=False, hoverinfo="skip"))
     figure.add_trace(go.Scatter(
@@ -42832,25 +43117,45 @@ def bt_mean_beat_figure(got, divide=False, each=True, wide=0, points=300):
         fill="toself", mode="lines", name="± 1 SD",
         line=dict(width=0), fillcolor="rgba(31,119,180,0.18)",
         hoverinfo="skip"))
+    pinned = {bta.ALIGN_PEAK: "the peak", bta.ALIGN_ZERO: "the crossing",
+              bta.ALIGN_START: "the start",
+              bta.ALIGN_TROUGH: "the trough"}.get(how, "x = 0")
     figure.add_trace(go.Scatter(
         x=grid, y=middle, mode="lines", name=f"the average of {many} beats",
         line=dict(width=2.6, color=st.session_state.get("bt_col")
                   or CELL_COLORS[0]),
-        hovertemplate="%{x:.4g} s from the peak<br>%{y:.4g}<extra></extra>"))
+        customdata=np.asarray(counted, float),
+        hovertemplate=f"%{{x:.4g}} s from {pinned}<br>%{{y:.4g}}"
+                      "<br>%{customdata:.0f} beats here<extra></extra>"))
     figure.add_hline(y=0, line_width=1, line_dash="dash",
                      line_color="#888888")
+    if marks is not None:
+        # stretched: every beat's five moments sit on these, so showing
+        # them says what has been lined up
+        short = ("start", "peak", "zero", "trough", "end")
+        for at, name in zip(np.asarray(marks, float) * per, short):
+            figure.add_vline(x=float(at), line_width=1, line_dash="dot",
+                             line_color="#c4c4c4",
+                             annotation_text=name,
+                             annotation_font_size=10,
+                             annotation_font_color="#8a8a8a",
+                             annotation_position="bottom",
+                             annotation_yshift=10)
     figure.add_vline(x=0, line_width=1, line_dash="dot",
                      line_color="#888888")
     figure.update_layout(
         template="plotly_white", height=320,
         margin=dict(l=10, r=10, t=10, b=30),
-        xaxis_title="From the beat's own peak (s)",
+        xaxis_title=(f"Stretched, from {pinned} of each beat "
+                     if marks is not None else
+                     f"From {pinned} of each beat ")
+                    + f"({got.get('x_unit') or 's'})",
         yaxis_title=str(tall),
         legend=dict(orientation="h", yanchor="bottom", y=1.02))
     if wide:
         figure.update_layout(width=int(wide))
     bt_bold_axes(figure)
-    return figure
+    return figure, many
 
 
 def bt_one_beat_step(sid, numbers, step):
@@ -43527,31 +43832,25 @@ BT_SYM_VIEW = ("Positive against negative", "Average beat shape")
 BT_SYM_BY = ("Force", "Impulse")
 
 
-def bt_mean_shape(got, points=300):
+def bt_mean_shape(got, points=300, how=None):
     """
-    A recording's average full beat: every full beat lined up at its
-    positive peak (time 0) and divided by that peak's height (so the
-    positive peak is 1), then averaged. (time from the peak in s, or in the
-    x unit when it is not a time; the mean; the SD; how many beats), or
-    None without full beats.
+    A recording's average full beat: every full beat lined up at the
+    same moment of its own cycle (its positive peak unless another is
+    asked for), divided by that peak's height so the positive peak is 1,
+    then averaged. (time from that moment in s, or in the x unit when it
+    is not a time; the mean; the SD; how many beats), or None without
+    full beats.
     """
-    full = [b for b in got["beats"] if b["kind"] == bta.KINDS[0]
-            and b["pos"]["peak"]]
-    if not full:
+    full = [b for b in (got.get("beats") or [])
+            if b["kind"] == bta.KINDS[0] and (b.get("pos") or {}).get("peak")]
+    shape = bta.mean_shape(full, got["x"], got["y"],
+                           float(np.mean(got["base"])), points=points,
+                           how=how or bta.ALIGN_PEAK, divide=True)
+    if shape is None:
         return None
-    x, y = got["x"], got["y"]
-    base = float(np.mean(got["base"]))
-    before = [b["pos"]["peak_x"] - bta.beat_span(b)[0] for b in full]
-    after = [bta.beat_span(b)[1] - b["pos"]["peak_x"] for b in full]
-    grid = np.linspace(-1.5 * float(np.median(before)),
-                       1.25 * float(np.median(after)), points)
-    stack = np.array([(np.interp(b["pos"]["peak_x"] + grid, x, y,
-                                 left=np.nan, right=np.nan) - base)
-                      / abs(b["pos"]["peak"]) for b in full])
-    with np.errstate(all="ignore"):
-        mean, sd = np.nanmean(stack, axis=0), np.nanstd(stack, axis=0)
+    grid, mean, sd, many, _counted = shape
     per = bta.seconds_per(got["x_unit"]) or 1.0
-    return grid * per, mean, sd, len(full)
+    return grid * per, mean, sd, many
 
 
 def bt_symmetry_compare(chosen, gots, shown):
