@@ -122,6 +122,16 @@ INTERP_MAX_GAP = 30               # frames of NaN worth bridging
 
 SUBPIX_WIN = 5
 
+# The probe sliding over the cell covers part of a tracking area while
+# the cell under it has not moved. Matching the whole area then fails on
+# pixels that are no longer cell at all, so the covered part is found and
+# left out and the match is made on what is still showing.
+OCCLUDE_PASSES = 3                # reweighting passes
+OCCLUDE_CUT = 3.0                 # how far a pixel may disagree, in MADs
+OCCLUDE_LEAST = 0.30              # the least of an area that must show
+OCCLUDE_COVERED = 0.80            # under this share, call it covered
+OCCLUDE_KEEP_TEMPLATE = 0.92      # above this, a template may be renewed
+
 POINT_COLORS = ("#E6194B", "#3CB44B", "#4363D8", "#F58231")
 POINT_LABELS = ("P1", "P2", "P3", "P4")
 
@@ -1101,6 +1111,73 @@ class RefPatch:
         return (b0 * h[0:S] + b1 * h[1:S + 1]
                 + b2 * h[2:S + 2] + b3 * h[3:S + 3])
 
+    def _showing(self, g, cut=OCCLUDE_CUT):
+        """
+        The weights with whatever is lying over the area left out.
+
+        The probe sliding across the cell replaces part of the area with
+        something that has nothing to do with the reference. To find
+        which part, the reference is fitted to the frame as a straight
+        line through the pixels still in — brightness and contrast are
+        free, so flicker and the cell darkening are no evidence of
+        anything — and a pixel's disagreement is how far it sits off
+        that line, in the frame's own grey levels. The covered pixels
+        sit far off it and the cell's pixels on it, however the picture
+        has been scaled, which comparing two normalised patches cannot
+        tell apart: normalising over a covered area distorts both sides
+        at once.
+
+        Pixels past ``cut`` robust deviations are dropped, the ones near
+        the line let go gently so the match stays smooth as the probe
+        creeps across, and the fit is made again on what is left, a few
+        times over. -> (weights, their sum, the share still showing), or
+        None when too little is left to match on.
+        """
+        w, wsum = self.w, self.wsum
+        ref = self.square.astype(np.float64)
+        here = self.w > 0.05
+        if not here.any():
+            return None
+        for _ in range(OCCLUDE_PASSES):
+            fm = float((w * ref).sum() / wsum)
+            gm = float((w * g).sum() / wsum)
+            fz, gz = ref - fm, g - gm
+            ff = float((w * fz * fz).sum())
+            if ff < 1e-9:
+                return None
+            slope = float((w * fz * gz).sum()) / ff
+            if abs(slope) < 1e-9:
+                return None
+            off = np.abs(gz - slope * fz)
+            mid = float(np.median(off[here]))
+            # the spread of the half that agrees best, so however much
+            # is covered it cannot inflate the line it is judged by
+            low = off[here][off[here] <= mid]
+            spread = float(np.median(np.abs(low - mid))) * 1.4826 \
+                if low.size else 0.0
+            limit = mid + float(cut) * max(spread, 1e-12)
+            if not np.isfinite(limit) or limit <= 0:
+                return None
+            soft = np.clip((limit - off) / (0.25 * limit), 0.0, 1.0)
+            w = self.w * soft
+            wsum = float(w.sum())
+            if wsum < OCCLUDE_LEAST * self.wsum:
+                return None
+        return w, wsum, wsum / self.wsum
+
+    def _corr(self, g, w, wsum):
+        """Normalised correlation over whichever pixels ``w`` keeps, the
+        reference re-normalised over the same ones."""
+        gz = g - (w * g).sum() / wsum
+        gn = math.sqrt(float((w * gz * gz).sum()))
+        if gn < 1e-6:
+            return -1.0
+        fz = self.square - (w * self.square).sum() / wsum
+        fn = math.sqrt(float((w * fz * fz).sum()))
+        if fn < 1e-6:
+            return -1.0
+        return float((w * (fz / fn) * (gz / gn)).sum())
+
     def score(self, img, x, y):
         """Normalised correlation (-1..1) of the area at (x, y)."""
         if not self.ok:
@@ -1112,18 +1189,51 @@ class RefPatch:
             return -1.0
         return float((self.w * self.ft * (gz / gn)).sum())
 
-    def refine(self, img, x, y, iters=30, eps=0.003, max_move=None):
-        """Sub-pixel refinement from (x, y) -> (x, y, corr, converged)."""
+    def look(self, img, x, y):
+        """
+        How well the area matches once anything lying over it is left
+        out, and how much of it is still showing: (corr, share). A share
+        well under 1 with a good corr is the probe over part of the
+        area and the cell still visible in the rest — which is the case
+        to carry on tracking through rather than give up on.
+        """
+        if not self.ok:
+            return -1.0, 0.0
+        g = self._grab(img, x, y)
+        showing = self._showing(g)
+        if showing is None:
+            return self.score(img, x, y), 0.0
+        w, wsum, share = showing
+        return self._corr(g, w, wsum), float(share)
+
+    def refine(self, img, x, y, iters=30, eps=0.003, max_move=None,
+               robust=False):
+        """
+        Sub-pixel refinement from (x, y) -> (x, y, corr, converged).
+
+        ``robust``: the pixels something is lying over are dropped from
+        the fit each step, so a tracking area the probe has half covered
+        is still pulled into place by the half that is left.
+        """
         if not self.ok:
             return (float(x), float(y), -1.0, False)
         x0, y0 = float(x), float(y)
         x, y = x0, y0
         limit = float(max_move if max_move is not None else self.r)
-        w = self.w
         step = float("inf")
+
+        def here(at_x, at_y):
+            return (self.look(img, at_x, at_y)[0] if robust
+                    else self.score(img, at_x, at_y))
+
         for _ in range(int(iters)):
             g = self._grab(img, x, y)
-            gz = g - (w * g).sum() / self.wsum
+            w, wsum = self.w, self.wsum
+            if robust:
+                showing = self._showing(g)
+                if showing is not None:
+                    w, wsum = showing[0], showing[1]
+            gz = g - (w * g).sum() / wsum
             gn = math.sqrt(float((w * gz * gz).sum()))
             if gn < 1e-6:
                 return (x, y, -1.0, False)
@@ -1136,10 +1246,10 @@ class RefPatch:
             x += float(dp[0])
             y += float(dp[1])
             if np.hypot(x - x0, y - y0) > limit:
-                return (x, y, self.score(img, x, y), False)
+                return (x, y, here(x, y), False)
             if step < eps:
                 break
-        return (x, y, self.score(img, x, y), bool(step < 0.05))
+        return (x, y, here(x, y), bool(step < 0.05))
 
     def search(self, img, cx, cy, pad):
         """Whole-pixel search within ±pad of (cx, cy) -> (x, y, corr)|None."""
@@ -1289,6 +1399,7 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
         pts = [P0.copy()]
         locks = [state.copy()]
         scores = [np.ones(K, dtype=np.float32)]
+        seen_at = [np.ones(K, dtype=np.float32)]
         frames = [start_frame]
         rerefs = []
         prev8 = gray8
@@ -1308,6 +1419,18 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                             and np.hypot(r2[0] - centre[0],
                                          r2[1] - centre[1]) <= spad + 1.5):
                         best = r2
+            # Nothing matched well enough, which is what the probe lying
+            # across the area looks like. Try again on the part of it
+            # still showing the cell before giving the marker up.
+            if best is None or best[2] < thr:
+                rb = ref.refine(gm, centre[0], centre[1],
+                                max_move=spad + 1.5, robust=True)
+                if (rb[3] and rb[2] >= thr
+                        and ref.look(gm, rb[0], rb[1])[1] >= OCCLUDE_LEAST
+                        and (best is None or rb[2] > best[2])):
+                    best = rb
+            if best is not None:
+                shown[k] = float(ref.look(gm, best[0], best[1])[1])
             z = best[2] if best is not None else float("nan")
             if best is not None and best[2] >= thr:
                 return np.array(best[:2], dtype=np.float64), z
@@ -1339,6 +1462,8 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             out = np.full((K, 2), np.nan, dtype=np.float64)
             st = np.zeros(K, dtype=np.uint8)
             zz = np.full(K, np.nan, dtype=np.float32)
+            # how much of each area is still showing the cell this frame
+            shown = np.full(K, np.nan, dtype=np.float64)
             idx = len(pts)
             prev = pts[idx - 1]
 
@@ -1474,6 +1599,12 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             #    the flow: adopt its present look as the new reference.
             for k in range(K):
                 if st[k] == ESTM and n_free[k] >= reref_after:
+                    # never while something is lying over the area: the
+                    # new reference would be the probe, and the marker
+                    # would follow the probe from then on
+                    if np.isfinite(shown[k]) \
+                            and shown[k] < OCCLUDE_KEEP_TEMPLATE:
+                        continue
                     fresh = RefPatch(gm, out[k, 0], out[k, 1], r)
                     if fresh.ok:
                         refs[k] = fresh
@@ -1496,6 +1627,8 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             rec[(st == ANCH) & (gen > 0)] = REANCHORED
             locks.append(rec)
             scores.append(zz)
+            seen_at.append(np.where(np.isfinite(shown), shown,
+                                    1.0).astype(np.float32))
             prev8 = gray8
         bad = list(cap.bad_frames)
     finally:
@@ -1515,6 +1648,9 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
         "method": "ref",
         "lock": lock_arr,
         "zncc": np.array(scores, dtype=np.float32),
+        # how much of each tracking area was still showing the cell:
+        # well under 1 means something (the probe) was lying over it
+        "showing": np.array(seen_at, dtype=np.float32),
         "radius": int(r),
         "rerefs": rerefs,
         "contrast": [float(rf.contrast) for rf in first_refs],
@@ -1806,20 +1942,38 @@ def reconcile_group_motion(points, min_dev=GROUP_MIN_DEV,
     return out.astype(np.float32), fixed
 
 
-def settle(result, follow_under_probe=True, gentle=None):
+def settle(result, follow_under_probe=True, gentle=None, free_stuck=True):
     """
     The tracked positions, made into one moving cell.
 
     ``follow_under_probe`` reconciles the markers against the group's own
     motion; without it a lost marker simply holds its last position, which
     reads as the cell stopping when what stopped was the tracking.
+
+    ``free_stuck`` first takes off any marker that has locked onto the
+    probe: it is still being found, and found confidently, but it has
+    stopped moving with the rest of the cell. Those frames are blanked so
+    that the same carrying handles them, and which frames they were is
+    put back into ``result`` under "stuck".
     """
     points = result["points"]
     if gentle is None:
         gentle = bool(result.get("gentle"))
+    if free_stuck:
+        points, stuck = free_stuck_markers(
+            points, fps=float(result.get("fps") or DEFAULT_FPS))
+        result["stuck"] = stuck
     if follow_under_probe and result.get("method") == "ref":
         # v1.7: only frames with NO position are filled. Tracked positions
         # are never snapped to the group: that flattened fast contractions.
+        if free_stuck and bool(np.any(result.get("stuck", False))):
+            # a marker stuck on the probe can be stuck for seconds, and a
+            # straight line across seconds would flatten its beating: the
+            # group's own stretch and shift carries those frames instead,
+            # and only they, so every tracked position is left alone
+            carried, _by = reconcile_group_motion(points)
+            points = np.where(result["stuck"][:, :, None],
+                              np.asarray(carried, np.float64), points)
         return bridge_lost_points(points)
     if follow_under_probe:
         if gentle:
@@ -2087,3 +2241,113 @@ def clip_video(video_path, out_path, start_s, end_s, accurate=True,
                     "MPEG-4 Part 2. It downloads and opens in VLC or "
                     "Fiji; some browsers will not preview it. Installing "
                     "FFmpeg gives H.264 with sound."}
+
+
+# ================================ markers that have stuck to the probe ==
+#
+# When the probe comes down over part of the cell it does not make a
+# marker's area unrecognisable so much as replace it with something else
+# that is very recognisable indeed: a hard, high-contrast edge that sits
+# perfectly still. A marker can lock onto that with a better match than it
+# ever had on the cell, and then it stops moving while the rest of the
+# cell goes on beating. Nothing upstream calls that lost, because by every
+# appearance test it is found.
+#
+# What gives it away is the company it keeps. A marker on the cell moves
+# when the other markers move; one on the probe does not. So the test is
+# not "does this look right" but "is this still moving with the others",
+# and where it is not, the marker is treated as unseen and carried by the
+# group — which is what keeps the length honest while the probe sits on
+# the cell.
+
+STUCK_WINDOW_SECONDS = 0.8      # how long a stretch to judge motion over
+STUCK_QUIET_FRAC = 0.22         # this still, against the others, is stuck
+STUCK_LEAST_OTHERS = 0.45       # px the others must move before judging
+STUCK_LEAST_FRAMES = 5          # shorter runs than this are left alone
+
+
+def _activity(points, window):
+    """How far each marker moves over a rolling stretch of frames: the
+    sum of its frame-to-frame steps, which is small for a marker sitting
+    on the probe and large for one on a beating cell. (N, K)."""
+    points = np.asarray(points, dtype=np.float64)
+    n, k = points.shape[0], points.shape[1]
+    steps = np.full((n, k), np.nan)
+    if n > 1:
+        steps[1:] = np.hypot(np.diff(points[:, :, 0], axis=0),
+                             np.diff(points[:, :, 1], axis=0))
+    out = np.zeros((n, k))
+    half = max(1, int(window) // 2)
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        part = steps[lo:hi]
+        with np.errstate(all="ignore"):
+            got = np.nansum(part, axis=0)
+            many = np.sum(np.isfinite(part), axis=0)
+        out[i] = np.where(many > 0, got, np.nan)
+    return out
+
+
+def stuck_to_probe(points, fps=DEFAULT_FPS,
+                   window_seconds=STUCK_WINDOW_SECONDS,
+                   quiet_frac=STUCK_QUIET_FRAC,
+                   least_others=STUCK_LEAST_OTHERS,
+                   least_frames=STUCK_LEAST_FRAMES):
+    """
+    Which frames each marker has stopped moving with the cell.
+
+    A marker counts as stuck where, over a stretch of about
+    ``window_seconds``, it has moved less than ``quiet_frac`` of what the
+    other markers moved, and the others have moved enough
+    (``least_others`` px) for the comparison to mean anything. A cell
+    that simply stops beating moves every marker the same way, so no
+    marker is picked out; only one that has gone still on its own is.
+    Runs shorter than ``least_frames`` are ignored as noise.
+    -> (N, K) boolean.
+    """
+    points = np.asarray(points, dtype=np.float64)
+    if points.ndim != 3 or points.shape[0] < 3 or points.shape[1] < 2:
+        return np.zeros(points.shape[:2], dtype=bool)
+    window = max(3, int(round(float(window_seconds)
+                              * float(fps or DEFAULT_FPS))))
+    moved = _activity(points, window)
+    n, k = moved.shape
+    stuck = np.zeros((n, k), dtype=bool)
+    for j in range(k):
+        others = np.delete(moved, j, axis=1)
+        with np.errstate(all="ignore"):
+            rest = np.nanmedian(others, axis=1)
+        mine = moved[:, j]
+        ok = np.isfinite(mine) & np.isfinite(rest)
+        stuck[:, j] = ok & (rest >= float(least_others)) \
+            & (mine < float(quiet_frac) * rest)
+    # only runs worth the name: a frame or two of stillness is nothing
+    for j in range(k):
+        start = None
+        for i in range(n + 1):
+            here = bool(stuck[i, j]) if i < n else False
+            if here and start is None:
+                start = i
+            elif not here and start is not None:
+                if i - start < int(least_frames):
+                    stuck[start:i, j] = False
+                start = None
+    return stuck
+
+
+def free_stuck_markers(points, fps=DEFAULT_FPS, **limits):
+    """
+    The tracked positions with any marker that has stuck to the probe
+    taken off it: those frames are blanked, so whatever carries a lost
+    marker — the group's own stretch and shift — carries this one too,
+    and the cell's length goes on being measured from where the marker
+    would have been rather than from where the probe is.
+    -> (points, stuck mask).
+    """
+    points = np.asarray(points, dtype=np.float64)
+    stuck = stuck_to_probe(points, fps=fps, **limits)
+    if not stuck.any():
+        return points.astype(np.float32), stuck
+    out = points.copy()
+    out[stuck] = np.nan
+    return out.astype(np.float32), stuck
