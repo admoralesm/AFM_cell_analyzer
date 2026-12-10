@@ -1026,6 +1026,51 @@ LOCK_NAMES = {LOST: "lost", ESTIMATED: "estimated",
               ANCHORED: "anchored", REANCHORED: "re-anchored"}
 
 
+
+def probe_mask(gray, dark=0.42, least_area=0.012, flat=0.22):
+    """
+    Where the probe is in one frame, as a mask of its pixels.
+
+    The probe is not a mystery object: it is much darker than the cell
+    and the dish, it is flat where the cell is textured, and it is one
+    large piece rather than a scattering of specks. All three are asked
+    for, so a dark but textured part of the cell is not mistaken for it
+    and nor is a small dark speck. -> a bool mask, or None when there is
+    no such thing in the frame.
+    """
+    g = np.asarray(gray, dtype=np.float32)
+    if g.ndim != 2 or g.size < 64:
+        return None
+    lo, hi = float(np.percentile(g, 2)), float(np.percentile(g, 98))
+    if hi - lo < 1e-6:
+        return None
+    norm = np.clip((g - lo) / (hi - lo), 0.0, 1.0)
+    soft = cv2.GaussianBlur(norm, (0, 0), 2.0)
+    # flat: how much the picture moves about inside a small window
+    mean = cv2.blur(soft, (9, 9))
+    rough = np.sqrt(np.maximum(cv2.blur(soft * soft, (9, 9)) - mean * mean,
+                               0.0))
+    spread = float(np.percentile(rough, 90)) or 1.0
+    is_probe = (soft < float(dark)) & (rough < float(flat) * spread)
+    piece = cv2.morphologyEx(is_probe.astype(np.uint8), cv2.MORPH_OPEN,
+                             np.ones((5, 5), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(piece, 8)
+    if n <= 1:
+        return None
+    big = float(least_area) * g.shape[0] * g.shape[1]
+    keep = np.zeros(g.shape, dtype=bool)
+    for k in range(1, n):
+        if float(stats[k, cv2.CC_STAT_AREA]) >= big:
+            keep |= (lab == k)
+    if not keep.any():
+        return None
+    # a little room around it: the probe's edge is blurred, and the
+    # pixels just outside it are half probe already
+    grown = cv2.dilate(keep.astype(np.uint8),
+                       cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return grown > 0
+
+
 class RefPatch:
     """
     One circular tracking area, remembered as it looked on the reference
@@ -1111,7 +1156,7 @@ class RefPatch:
         return (b0 * h[0:S] + b1 * h[1:S + 1]
                 + b2 * h[2:S + 2] + b3 * h[3:S + 3])
 
-    def _showing(self, g, cut=OCCLUDE_CUT):
+    def _showing(self, g, cut=OCCLUDE_CUT, keep=None):
         """
         The weights with whatever is lying over the area left out.
 
@@ -1133,9 +1178,13 @@ class RefPatch:
         times over. -> (weights, their sum, the share still showing), or
         None when too little is left to match on.
         """
-        w, wsum = self.w, self.wsum
+        w = self.w if keep is None else self.w * np.clip(keep, 0.0, 1.0)
+        wsum = float(w.sum())
+        if wsum < OCCLUDE_LEAST * self.wsum:
+            return None
+        start = w
         ref = self.square.astype(np.float64)
-        here = self.w > 0.05
+        here = w > 0.05
         if not here.any():
             return None
         for _ in range(OCCLUDE_PASSES):
@@ -1159,7 +1208,7 @@ class RefPatch:
             if not np.isfinite(limit) or limit <= 0:
                 return None
             soft = np.clip((limit - off) / (0.25 * limit), 0.0, 1.0)
-            w = self.w * soft
+            w = start * soft
             wsum = float(w.sum())
             if wsum < OCCLUDE_LEAST * self.wsum:
                 return None
@@ -1189,7 +1238,7 @@ class RefPatch:
             return -1.0
         return float((self.w * self.ft * (gz / gn)).sum())
 
-    def look(self, img, x, y):
+    def look(self, img, x, y, probe=None):
         """
         How well the area matches once anything lying over it is left
         out, and how much of it is still showing: (corr, share). A share
@@ -1200,14 +1249,16 @@ class RefPatch:
         if not self.ok:
             return -1.0, 0.0
         g = self._grab(img, x, y)
-        showing = self._showing(g)
+        keep = None if probe is None else 1.0 - np.clip(
+            self._grab(probe, x, y), 0.0, 1.0)
+        showing = self._showing(g, keep=keep)
         if showing is None:
             return self.score(img, x, y), 0.0
         w, wsum, share = showing
         return self._corr(g, w, wsum), float(share)
 
     def refine(self, img, x, y, iters=30, eps=0.003, max_move=None,
-               robust=False):
+               robust=False, probe=None):
         """
         Sub-pixel refinement from (x, y) -> (x, y, corr, converged).
 
@@ -1223,14 +1274,16 @@ class RefPatch:
         step = float("inf")
 
         def here(at_x, at_y):
-            return (self.look(img, at_x, at_y)[0] if robust
+            return (self.look(img, at_x, at_y, probe)[0] if robust
                     else self.score(img, at_x, at_y))
 
         for _ in range(int(iters)):
             g = self._grab(img, x, y)
             w, wsum = self.w, self.wsum
             if robust:
-                showing = self._showing(g)
+                keep = None if probe is None else 1.0 - np.clip(
+                    self._grab(probe, x, y), 0.0, 1.0)
+                showing = self._showing(g, keep=keep)
                 if showing is not None:
                     w, wsum = showing[0], showing[1]
             gz = g - (w * g).sum() / wsum
@@ -1310,7 +1363,7 @@ def group_predict(src, dst, p, rigid=False):
 
 def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                      radius=TRACK_AREA_RADIUS, fb_threshold=FB_THRESHOLD,
-                     contrast=1.0, progress=None):
+                     contrast=1.0, progress=None, use_probe_mask=True):
     """
     The v1.7 four-point tracker: every marker anchored to its own area.
 
@@ -1411,6 +1464,15 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             res = ref.refine(gm, centre[0], centre[1], max_move=spad + 1.5)
             if res[3]:
                 best = res
+            # the probe is over so much of this area that nothing found
+            # in it could be the cell: leave it to the other markers
+            if pmf is not None:
+                room = 1.0 - float(np.clip(
+                    (ref.w * np.clip(ref._grab(pmf, centre[0], centre[1]),
+                                     0.0, 1.0)).sum() / ref.wsum, 0.0, 1.0))
+                if room < OCCLUDE_LEAST:
+                    shown[k] = room
+                    return None, float("nan")
             if best is None or best[2] < strong_thr:
                 c = ref.search(gm, centre[0], centre[1], spad)
                 if c is not None and c[2] >= 0.3:
@@ -1424,13 +1486,14 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             # still showing the cell before giving the marker up.
             if best is None or best[2] < thr:
                 rb = ref.refine(gm, centre[0], centre[1],
-                                max_move=spad + 1.5, robust=True)
+                                max_move=spad + 1.5, robust=True, probe=pmf)
                 if (rb[3] and rb[2] >= thr
-                        and ref.look(gm, rb[0], rb[1])[1] >= OCCLUDE_LEAST
+                        and ref.look(gm, rb[0], rb[1],
+                                     pmf)[1] >= OCCLUDE_LEAST
                         and (best is None or rb[2] > best[2])):
                     best = rb
             if best is not None:
-                shown[k] = float(ref.look(gm, best[0], best[1])[1])
+                shown[k] = float(ref.look(gm, best[0], best[1], pmf)[1])
             z = best[2] if best is not None else float("nan")
             if best is not None and best[2] >= thr:
                 return np.array(best[:2], dtype=np.float64), z
@@ -1464,6 +1527,9 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             zz = np.full(K, np.nan, dtype=np.float32)
             # how much of each area is still showing the cell this frame
             shown = np.full(K, np.nan, dtype=np.float64)
+            # where the probe is in this frame, found once for all four
+            pm = probe_mask(gray8) if use_probe_mask else None
+            pmf = None if pm is None else pm.astype(np.float32)
             idx = len(pts)
             prev = pts[idx - 1]
 
