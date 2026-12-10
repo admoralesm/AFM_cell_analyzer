@@ -13,6 +13,7 @@ import pathlib
 import sys
 import tempfile
 
+import cv2
 import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -130,6 +131,68 @@ def main():
           float(np.nanmean(error)) <= float(np.nanmean(error_old)) + 1e-6,
           f"v1.7 {np.nanmean(error):.3f} / v1.6 {np.nanmean(error_old):.3f}")
 
+    print("a marker stuck on the probe")
+    fps, n = 30.0, 900
+    tt = np.arange(n) / fps
+    beat = 6.0 * np.sin(2 * np.pi * tt / 1.1)
+    home = np.array([[40.0, 60.0], [160.0, 60.0],
+                     [100.0, 20.0], [100.0, 100.0]])
+    good = np.repeat(home[None, :, :], n, axis=0)
+    good[:, 0, 0] -= beat / 2
+    good[:, 1, 0] += beat / 2
+    good[:, 2, 1] -= beat / 6
+    good[:, 3, 1] += beat / 6
+    good += np.random.default_rng(4).normal(0, 0.08, good.shape)
+    truth = np.hypot(*(good[:, 1] - good[:, 0]).T)
+    under = (tt >= 10.0) & (tt <= 20.0)
+    stuck_pts = good.copy()
+    stuck_pts[under, 1, :] = good[int(np.argmax(under)), 1, :]
+
+    found = ct.stuck_to_probe(stuck_pts, fps=fps)
+    check("only the marker that stopped is picked out",
+          found[:, 1].any() and not found[:, [0, 2, 3]].any(),
+          str(found.sum(axis=0)))
+    where = np.flatnonzero(found[:, 1])
+    check("and it is picked out while the probe is on it",
+          9.5 < tt[where[0]] < 11.0 and 19.0 < tt[where[-1]] < 20.5,
+          f"{tt[where[0]]:.2f}-{tt[where[-1]]:.2f} s")
+    check("a cell that simply stops beating is left alone",
+          not ct.stuck_to_probe(
+              np.repeat(home[None, :, :], n, axis=0)
+              + np.random.default_rng(5).normal(0, 0.08, (n, 4, 2)),
+              fps=fps).any())
+    check("nothing to compare against, nothing marked",
+          not ct.stuck_to_probe(good[:, :1, :], fps=fps).any())
+
+    freed, mask = ct.free_stuck_markers(stuck_pts, fps=fps)
+    check("the stuck frames are blanked, and only those",
+          bool(np.all(np.isnan(freed[mask]))) and int(mask.sum()) > 100
+          and not np.isnan(freed[~mask]).any(), str(int(mask.sum())))
+
+    kept = {"points": stuck_pts.astype(np.float32), "method": "ref",
+            "fps": fps}
+    was = ct.settle(kept, free_stuck=False)
+    was = was[0] if isinstance(was, tuple) else was
+    now = {"points": stuck_pts.astype(np.float32), "method": "ref",
+           "fps": fps}
+    fixed = ct.settle(now, free_stuck=True)
+    fixed = fixed[0] if isinstance(fixed, tuple) else fixed
+    L_was = np.hypot(*(np.asarray(was)[:, 1] - np.asarray(was)[:, 0]).T)
+    L_now = np.hypot(*(np.asarray(fixed)[:, 1] - np.asarray(fixed)[:, 0]).T)
+    check("settle finds the stuck frames and says so",
+          int(np.sum(now.get("stuck", 0))) > 100,
+          str(int(np.sum(now.get("stuck", 0)))))
+    check("the beating recovered under the probe is nearer the truth",
+          abs(np.std(L_now[under]) - np.std(truth[under]))
+          < abs(np.std(L_was[under]) - np.std(truth[under])),
+          f"{np.std(L_now[under]):.2f} vs {np.std(L_was[under]):.2f} "
+          f"(true {np.std(truth[under]):.2f})")
+    check("frames with no probe on them are not touched at all",
+          float(np.max(np.abs(L_now[~under] - L_was[~under]))) < 1e-4,
+          f"{float(np.max(np.abs(L_now[~under] - L_was[~under]))):.2e}")
+    check("switched off, nothing is changed",
+          int(np.sum(kept.get("stuck", 0))) == 0)
+
     print("bridging a lost marker")
     gap = held.copy()
     gap[40:60, 1] = np.nan
@@ -226,6 +289,59 @@ def main():
         print(f"{len(FAILED)} failing: {FAILED}")
         return 1
     print("all passing")
+    print()
+    print("a tracking area the probe is lying over")
+    rng2 = np.random.default_rng(4)
+    tex = np.clip(cv2.GaussianBlur(
+        rng2.normal(128, 70, (160, 220)).astype(np.float32), (0, 0), 2.2),
+        0, 255)
+    cx, cy, rr = 70.0, 80.0, 14
+    ref = ct.RefPatch(tex, cx, cy, rr)
+    check("the reference area is usable", ref.ok)
+
+    def covered(share):
+        """The same picture with a flat dark bar over `share` of the area."""
+        out = tex.copy()
+        edge = (cx - rr) + share * 2 * rr
+        if edge > 0:
+            out[:, :int(edge)] = 18.0
+        return out
+
+    corr0, seen0 = ref.look(tex, cx, cy)
+    check("nothing over it: a perfect match and all of it showing",
+          corr0 > 0.999 and seen0 > 0.99, f"{corr0:.3f} {seen0:.2f}")
+
+    for share in (0.15, 0.3, 0.45):
+        img = covered(share)
+        plain = ref.score(img, cx, cy)
+        corr, seen = ref.look(img, cx, cy)
+        check(f"{share*100:.0f}% covered: the plain match is ruined but the "
+              "match on what is left holds",
+              plain < 0.6 and corr > 0.95, f"plain {plain:.3f} robust "
+              f"{corr:.3f}")
+        check(f"{share*100:.0f}% covered: it says how much is showing",
+              0.4 < seen < 0.95, f"{seen:.2f}")
+        p = ref.refine(img, cx + 2, cy + 1.5, max_move=8)
+        q = ref.refine(img, cx + 2, cy + 1.5, max_move=8, robust=True)
+        off_p = float(np.hypot(p[0] - cx, p[1] - cy))
+        off_q = float(np.hypot(q[0] - cx, q[1] - cy))
+        check(f"{share*100:.0f}% covered: it is found to within a pixel, "
+              "where the plain fit is lost",
+              off_q < 1.0 and off_q < off_p,
+              f"plain {off_p:.2f}px robust {off_q:.2f}px")
+
+    full = ref.look(np.full_like(tex, 20.0), cx, cy)
+    check("an area covered altogether is reported as such, not matched",
+          full[1] < 0.35 or full[0] < 0.5, str([round(v, 2) for v in full]))
+    p0 = ref.refine(tex, cx + 2, cy + 1.5, max_move=8)
+    q0 = ref.refine(tex, cx + 2, cy + 1.5, max_move=8, robust=True)
+    check("with nothing over it, robust and plain agree",
+          abs(float(np.hypot(q0[0] - p0[0], q0[1] - p0[1]))) < 0.2,
+          f"{np.hypot(q0[0]-p0[0], q0[1]-p0[1]):.3f}px")
+    check("a template is not renewed while the area is covered",
+          ct.OCCLUDE_KEEP_TEMPLATE > ct.OCCLUDE_COVERED
+          > ct.OCCLUDE_LEAST)
+
     return 0
 
 
