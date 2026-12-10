@@ -290,6 +290,31 @@ def main():
         return 1
     print("all passing")
     print()
+    print("finding the probe itself")
+    scene = np.clip(cv2.GaussianBlur(
+        np.random.default_rng(12).normal(130, 70, (240, 360)
+                                         ).astype(np.float32), (0, 0), 2.4),
+        20, 235)
+    check("no probe in a picture of cell alone",
+          ct.probe_mask(scene.astype(np.uint8)) is None)
+    withp = scene.copy()
+    withp[:, :110] = 22.0
+    pm = ct.probe_mask(withp.astype(np.uint8))
+    check("the probe is found when it is there", pm is not None)
+    if pm is not None:
+        covered = float(pm[:, :110].mean())
+        spill = float(pm[:, 125:].mean())
+        check("it covers the probe", covered > 0.95, f"{covered:.2f}")
+        check("and not the cell beside it", spill < 0.02, f"{spill:.3f}")
+    dark_cell = scene.copy() * 0.35
+    check("a merely dim picture is not called a probe",
+          ct.probe_mask(dark_cell.astype(np.uint8)) is None)
+    speck = scene.copy()
+    speck[100:108, 100:108] = 10.0
+    check("a small dark speck is not called a probe",
+          ct.probe_mask(speck.astype(np.uint8)) is None)
+
+    print()
     print("a tracking area the probe is lying over")
     rng2 = np.random.default_rng(4)
     tex = np.clip(cv2.GaussianBlur(
