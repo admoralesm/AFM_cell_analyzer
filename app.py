@@ -14408,11 +14408,14 @@ def motion_results_panel(result, held, microns):
         st.caption(
             f"ℹ️ On {lost:,} of {total:,} marker-frames a marker's own area "
             f"could not be found (under the probe, or blurred). There its "
-            f"position is estimated from the stretch and shift of the other "
-            f"markers, drawn as a dashed amber ring, and when the area is "
-            f"seen again the difference is spread over the gap so there is "
-            f"no jump. The **_state** columns in the table say which frames "
-            f"those are.")
+            f"position is estimated, drawn as a dashed amber ring: from the "
+            f"stretch and shift of the other markers where enough of them "
+            f"are anchored, and otherwise from how far the cell itself "
+            f"moved, so a marker buried under the probe goes with the cell "
+            f"instead of staying on the probe while the cell slides out "
+            f"from under it. When the area is seen again the difference is "
+            f"spread over the gap so there is no jump. The **_state** "
+            f"columns in the table say which frames those are.")
     elif lost:
         st.caption(
             f"ℹ️ {lost:,} of {total:,} marker-frames were not measured "
