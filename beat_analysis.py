@@ -1742,3 +1742,105 @@ def busy_part(grid, mean, quiet=0.02, pad=0.12):
         return None                       # nearly all of it is busy
     room = pad * max(hi - lo, whole / 100.0)
     return max(lo - room, float(grid[0])), min(hi + room, float(grid[-1]))
+
+
+# ================================== are the beats alike, or two kinds of? ==
+#
+# Nearly every number this app reports about a set of beats is a mean and
+# an SD, and both only mean what they are usually taken to mean when the
+# beats are scattered about one middle in the ordinary way. Where they
+# are not — two kinds of beat in one recording, a drift over it, a few
+# beats far out — the mean sits between the groups rather than in either,
+# and the SD stands for nothing at all. The Shapiro-Wilk test is the
+# usual way of asking, and it is asked here so the answer is in front of
+# whoever reads the mean.
+
+SHAPIRO_LEAST = 3        # fewer than this and the test cannot be run
+SHAPIRO_MOST = 5000      # past this the test is no longer reliable
+SHAPIRO_P = 0.05         # the usual line
+
+
+def normality(values, p_line=SHAPIRO_P):
+    """
+    Shapiro-Wilk on one measure over the beats: does it scatter about one
+    middle in the ordinary way?
+
+    W is how closely the values follow that pattern (1 is exactly), and p
+    is how often a set this far from it would come up by chance if it
+    did. A small p says they do not, which is a reason to report the
+    median and the quartiles rather than the mean and the SD, and to
+    look at the recording for two kinds of beat, a drift, or a few beats
+    far out.
+
+    A test on very few values says little whatever it returns, and on
+    very many it reports a difference too small to matter, so both are
+    said rather than hidden. -> a dict, or None where there is nothing
+    to test.
+    """
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    n = int(v.size)
+    if n < SHAPIRO_LEAST:
+        return {"n": n, "why": f"only {n} beat{'s' if n != 1 else ''} with "
+                               "this measure; at least "
+                               f"{SHAPIRO_LEAST} are needed"}
+    if float(np.ptp(v)) <= 0:
+        return {"n": n, "why": "every beat gives the same value, so there "
+                               "is no scatter to test"}
+    try:
+        from scipy import stats
+        out = stats.shapiro(v[:SHAPIRO_MOST])
+        w, p = float(out[0]), float(out[1])
+    except Exception as exc:                # pragma: no cover - no scipy
+        return {"n": n, "why": f"the test could not be run: {exc}"}
+    out = {"n": n, "W": w, "p": p, "ordinary": bool(p >= p_line),
+           "mean": float(np.mean(v)), "sd": float(np.std(v, ddof=1)),
+           "median": float(np.median(v)),
+           "q1": float(np.percentile(v, 25)),
+           "q3": float(np.percentile(v, 75)),
+           "skew": float(skewness(v))}
+    if n > SHAPIRO_MOST:
+        out["note"] = (f"tested on the first {SHAPIRO_MOST} of {n}: past "
+                       "that the test stops being reliable")
+    elif n > 300:
+        out["note"] = ("with this many beats the test picks up departures "
+                       "too small to change how the numbers should be "
+                       "read, so look at the shape as well as at p")
+    elif n < 10:
+        out["note"] = (f"only {n} beats: the test has little power here, "
+                       "so a large p is weak evidence of anything")
+    return out
+
+
+def skewness(values):
+    """Which way a set of values leans: 0 is even, positive is a tail to
+    the high side, negative to the low."""
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if v.size < 3:
+        return float("nan")
+    sd = float(np.std(v))
+    if sd <= 0:
+        return 0.0
+    return float(np.mean(((v - np.mean(v)) / sd) ** 3))
+
+
+def normality_word(got):
+    """What a Shapiro-Wilk result means for whoever is about to quote a
+    mean, in a sentence."""
+    if not got:
+        return ""
+    if got.get("why"):
+        return str(got["why"])
+    lean = got.get("skew", 0.0)
+    which = ("leaning to the high side" if lean > 0.5 else
+             "leaning to the low side" if lean < -0.5 else "fairly even")
+    if got.get("ordinary"):
+        return (f"The beats scatter about one middle in the ordinary way "
+                f"(W = {got['W']:.3f}, p = {got['p']:.3g}, {which}), so "
+                "the mean and the SD say what they usually say.")
+    return (f"The beats do not scatter in the ordinary way "
+            f"(W = {got['W']:.3f}, p = {got['p']:.3g}, {which}). Report "
+            "the median and the quartiles rather than the mean and the "
+            "SD, and look at the recording for two kinds of beat, a "
+            "drift over it, or a few beats far out.")
