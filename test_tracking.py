@@ -20,6 +20,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import cell_tracking as ct  # noqa: E402
+import beat_analysis as bta  # noqa: E402
 import auto_analysis as aa  # noqa: E402
 
 cv2 = ct.cv2
@@ -284,6 +285,34 @@ def main():
     check("writes the time series, contractions and report",
           all(os.path.getsize(f) > 0 for f in files) and len(files) == 3)
 
+    print("what the video measured, offered to the analysis")
+    sp = aa.AutoCellAnalysis.speed_series(auto, 5)
+    traces = aa.offered_traces(auto, sp, "µm")
+    check("the readings the video can hand over are named with their unit",
+          any(n.startswith("Length change (%)") for n in traces)
+          and any(n.startswith("Length change (µm)") for n in traces)
+          and any("Gap to the probe" in n for n in traces),
+          ", ".join(list(traces)[:4]))
+    for name, (tt, vv, u) in traces.items():
+        if tt.shape != vv.shape or not np.isfinite(vv).any():
+            check(f"{name} is a usable recording", False)
+            break
+    else:
+        check("every one is a time and a value of the same length, with "
+              "numbers in it", True, f"{len(traces)} readings")
+    t_s, v_s, u_s = traces["Length change (%)"]
+    check("the length change it hands over is the one it measured",
+          np.allclose(v_s[np.isfinite(v_s)],
+                      np.asarray(auto["length_pct"],
+                                 float)[np.isfinite(v_s)], equal_nan=True)
+          and u_s == "%")
+    amps = np.array([e["amp_pct"] for e in auto["events"]], float)
+    got = bta.normality(amps[np.isfinite(amps)])
+    check("and how its contractions scatter can be tested",
+          got is not None and 0.0 <= float(got["p"]) <= 1.0
+          and int(got["n"]) == int(np.isfinite(amps).sum()),
+          f"n={got and got['n']}, p={got and round(float(got['p']), 4)}")
+
     print()
     if FAILED:
         print(f"{len(FAILED)} failing: {FAILED}")
@@ -367,7 +396,118 @@ def main():
           ct.OCCLUDE_KEEP_TEMPLATE > ct.OCCLUDE_COVERED
           > ct.OCCLUDE_LEAST)
 
+    # --- the cell slipping out from under the probe ------------------
+    # The failure this guards against: the probe is already touching the
+    # cell when a marker is placed, so the marker's reference holds the
+    # probe's hard rim, which the match score likes better than the
+    # cell's soft edge. The cell then slides away and the marker stays
+    # on the probe, over empty dish.
+    def slip_video(path, n=110, fps=30, probe=212.0, travel=92.0,
+                   start=30, seed=11):
+        rng = np.random.default_rng(seed)
+        rod = cv2.GaussianBlur(rng.normal(0, 1, (250, 78)).astype(np.float32),
+                               (0, 0), 2.6)
+        rod = 158 + 38 * (rod / (np.abs(rod).max() + 1e-9))
+        H, W = 300, 600
+
+        def dx(i):
+            return (0.0 if i <= start else
+                    travel * min(1.0, (i - start) / float(n - start - 10)))
+
+        w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"),
+                            fps, (W, H))
+        for i in range(n):
+            img = (np.full((H, W), 236, np.float32)
+                   + rng.normal(0, 1.4, (H, W))).clip(0, 255).astype(np.uint8)
+            x0 = 214 + dx(i)
+            for row in range(rod.shape[0]):
+                xs = int(round(x0 + 0.09 * (row - rod.shape[0] / 2)))
+                img[30 + row, xs:xs + 78] = rod[row].astype(np.uint8)
+            img[30:280, :] = cv2.GaussianBlur(img[30:280, :], (0, 0), 1.3)
+            cv2.rectangle(img, (0, 132), (int(probe), 168), 14, -1)
+            cv2.circle(img, (int(probe), 150), 18, 14, -1)
+            w.write(cv2.cvtColor(cv2.GaussianBlur(img, (0, 0), 1.5),
+                                 cv2.COLOR_GRAY2BGR))
+        w.release()
+        return dx
+
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / "slip.mp4"
+        dx = slip_video(path)
+        n, probe_at = 110, 212.0
+        frame0 = ct.read_frame(str(path), 0)
+        g0 = ct.gray_for_lk(frame0, 1.0)
+        pm = ct.probe_mask(g0)
+        cm = ct.cell_mask(g0, probe=pm)
+        check("the probe is found", pm is not None and pm.sum() > 1000)
+        check("and the cell is told apart from it",
+              cm is not None and cm.sum() > 8000 and not (cm & pm).any(),
+              "" if cm is None else f"{int(cm.sum())}px")
+        if cm is not None:
+            xs = np.nonzero(cm)[1]
+            check("the cell mask holds the cell and not the probe's rim",
+                  int(xs.min()) > 150,
+                  f"leftmost x={int(xs.min())}, the probe ends at 212")
+
+        g1 = ct.gray_for_lk(ct.read_frame(str(path), 60), 1.0)
+        g2 = ct.gray_for_lk(ct.read_frame(str(path), 61), 1.0)
+        c1 = ct.cell_mask(g1, probe=ct.probe_mask(g1))
+        moved = ct.cell_shift(g1, g2, c1)
+        want = dx(61) - dx(60)
+        check("the cell's own movement is read from the cell, not the dish",
+              moved is not None and abs(moved[0] - want) < 0.4
+              and abs(moved[1]) < 0.4,
+              f"{moved} wanted ({want:.2f}, 0)")
+        check("a frame with no cell in it is admitted, not invented",
+              ct.cell_shift(g1, g2, None) is None
+              and ct.cell_mask(np.full((200, 200), 200, np.uint8)) is None)
+
+        # the marker placed on the contact point, as in a real session
+        res = ct.track_points_ref(str(path), np.array([[214.0, 150.0]]),
+                                  use_probe_mask=True)
+        got = np.asarray(res["points"], float)[:, 0, :]
+        m = min(len(got), n)
+        truth = np.array([214.0 + dx(i) for i in range(m)])
+        err = np.abs(got[:m, 0] - truth)
+        check("a marker whose cell slips out from under the probe goes "
+              "with the cell",
+              float(np.nanmedian(err)) < 3.0 and float(np.nanmax(err)) < 6.0,
+              f"median {np.nanmedian(err):.2f}px, worst {np.nanmax(err):.2f}px")
+        check("...and is not left behind on the probe",
+              abs(float(got[m - 1, 0]) - truth[-1])
+              < abs(float(got[m - 1, 0]) - probe_at),
+              f"ended at x={got[m-1,0]:.1f}, cell {truth[-1]:.0f}, "
+              f"probe {probe_at:.0f}")
+        check("...and does not slide along the cell's length either",
+              float(np.nanmax(np.abs(got[:m, 1] - 150.0))) < 6.0,
+              f"worst {np.nanmax(np.abs(got[:m,1] - 150.0)):.1f}px in y")
+        warn, _ = ct.quality_report(res)
+        check("the report says the cell carried it, rather than claiming "
+              "the spot was tracked",
+              any("carried by the cell" in w for w in warn), str(warn)[:90])
+        check("and how many frames that was",
+              int(np.asarray(res["carried"])[0]) > 20,
+              f"{int(np.asarray(res['carried'])[0])} frames")
+
+        # a marker well clear of the probe must be untouched by all this
+        res2 = ct.track_points_ref(str(path), np.array([[286.0, 150.0]]),
+                                   use_probe_mask=True)
+        g2x = np.asarray(res2["points"], float)[:, 0, :]
+        m2 = min(len(g2x), n)
+        e2 = np.hypot(g2x[:m2, 0] - (286.0 + np.array([dx(i)
+                                                       for i in range(m2)])),
+                      g2x[:m2, 1] - 150.0)
+        check("a marker nowhere near the probe is tracked as closely as ever",
+              float(np.nanmedian(e2)) < 0.5 and float(np.nanmax(e2)) < 2.0,
+              f"median {np.nanmedian(e2):.2f}px, worst {np.nanmax(e2):.2f}px")
+
+    check("a wide search refuses a winner with no lead over its rivals",
+          ct.CELL_HUNT_LEAD > 0 and ct.CELL_HUNT_CONF > 0.5)
+    check("the cell's movement bounds how far a marker may jump",
+          ct.CELL_CARRY_TOL > 0 and 0 < ct.CELL_CARRY_GIVE < 1)
+
     return 0
+
 
 
 if __name__ == "__main__":
