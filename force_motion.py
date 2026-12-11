@@ -366,3 +366,125 @@ def phase_summary(phases, offset, tf, f, tm, m):
                        length_change=float(length[-1] - length[0]))
         rows.append(row)
     return rows
+
+
+# ============================= which video goes with which AFM recording ==
+#
+# A cell's folder holds several recordings and several videos, and which
+# belongs with which is usually remembered rather than written down. Both
+# kinds of recording see the same beating cell, so the question can be
+# settled from the recordings themselves: lay every video against every
+# recording, and the pair that lines up is the pair that was taken at the
+# same time.
+
+MATCH_GOOD = 0.55        # a correlation at or above this is a real match
+MATCH_MAYBE = 0.35       # below this, nothing worth suggesting
+
+
+def beat_rate(t, y, lo=0.2, hi=6.0):
+    """How often the cell beats, in beats per second, from where the
+    signal's own rhythm is strongest. -> (rate, how strong), or
+    (nan, 0)."""
+    t = np.asarray(t, float)
+    y = np.asarray(y, float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    if t.size < 32 or float(t[-1] - t[0]) <= 0:
+        return float("nan"), 0.0
+    dt = float(np.median(np.diff(t)))
+    if not np.isfinite(dt) or dt <= 0:
+        return float("nan"), 0.0
+    v = y - np.mean(y)
+    if float(np.std(v)) <= 0:
+        return float("nan"), 0.0
+    # from how far the signal has to be slid along itself before it
+    # looks like itself again. A sharp beat has strong harmonics, and
+    # the strongest line in a spectrum is often one of those rather
+    # than the beating itself; sliding finds the beat, not its echo.
+    v = v / float(np.std(v))
+    whole = np.correlate(v, v, mode="full")[v.size - 1:]
+    whole = whole / float(whole[0])
+    first = max(int(round(1.0 / (float(hi) * dt))), 2)
+    last = min(int(round(1.0 / (float(lo) * dt))), whole.size - 1)
+    if last <= first + 1:
+        return float("nan"), 0.0
+    look = whole[first:last + 1]
+    k = int(np.argmax(look))
+    best = float(look[k])
+    if best <= 0.1:
+        return float("nan"), 0.0
+    lag = first + k
+    # the top of the peak, read between the two samples either side
+    if 0 < k < look.size - 1:
+        a, b, c = float(look[k - 1]), best, float(look[k + 1])
+        under = a - 2 * b + c
+        if abs(under) > 1e-12:
+            lag = lag + 0.5 * (a - c) / under
+    period = float(lag) * dt
+    if period <= 0:
+        return float("nan"), 0.0
+    return 1.0 / period, float(np.clip(best, 0.0, 1.0))
+
+
+def match_score(tf, f, tm, m, dt=None):
+    """
+    How well one video goes with one recording: the two laid against
+    each other at every shift, and the best agreement found.
+    -> {"r", "offset", "sign", "overlap", "rate_f", "rate_m",
+    "rate_gap"}, or None where either is too short to say.
+    """
+    try:
+        got = best_offset(tf, f, tm, m, dt=dt)
+    except Exception:
+        return None
+    if not got or not np.isfinite(got.get("r", np.nan)):
+        return None
+    offset, r = float(got["offset"]), float(got["r"])
+    sign = int(got.get("sign") or (1 if r >= 0 else -1))
+    overlap = float(got.get("overlap") or 0.0)
+    rate_f, _sf = beat_rate(tf, f)
+    rate_m, _sm = beat_rate(tm, m)
+    gap = (abs(rate_f - rate_m) / max(rate_f, rate_m)
+           if np.isfinite(rate_f) and np.isfinite(rate_m)
+           and max(rate_f, rate_m) > 0 else float("nan"))
+    return {"r": float(abs(r)), "offset": float(offset), "sign": int(sign),
+            "overlap": float(overlap), "rate_f": rate_f, "rate_m": rate_m,
+            "rate_gap": gap}
+
+
+def suggest_pairs(recordings, videos, dt=None):
+    """
+    Every recording laid against every video, and the pairings that hold
+    up offered in order.
+
+    ``recordings`` and ``videos`` are [(name, t, values)]. Each is used
+    once: the best pair is taken, then the best of what is left, and so
+    on, so two recordings are never both given the same video. A pair
+    whose agreement is below MATCH_MAYBE is not offered at all.
+    -> [{"force", "motion", "r", "offset", "sign", "overlap",
+    "rate_gap", "verdict"}], best first.
+    """
+    tried = []
+    for fi, (fname, tf, f) in enumerate(recordings or ()):
+        for mi, (mname, tm, m) in enumerate(videos or ()):
+            got = match_score(tf, f, tm, m, dt=dt)
+            if got is None or got["r"] < MATCH_MAYBE:
+                continue
+            tried.append(dict(got, force=fname, motion=mname,
+                              _fi=fi, _mi=mi))
+    tried.sort(key=lambda one: one["r"], reverse=True)
+    out, used_f, used_m = [], set(), set()
+    for one in tried:
+        if one["_fi"] in used_f or one["_mi"] in used_m:
+            continue
+        used_f.add(one["_fi"])
+        used_m.add(one["_mi"])
+        rate_ok = not np.isfinite(one["rate_gap"]) or one["rate_gap"] < 0.1
+        one["verdict"] = ("a good match" if one["r"] >= MATCH_GOOD
+                          and rate_ok else
+                          "they beat at the same rate, but the two traces "
+                          "agree only loosely" if rate_ok else
+                          "worth a look, but they do not beat at the same "
+                          "rate")
+        out.append({k: v for k, v in one.items() if not k.startswith("_")})
+    return out
