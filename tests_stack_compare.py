@@ -187,5 +187,101 @@ check("the intervals' median and range",
       said.get("  median interval") == "12.5 s"
       and said.get("  interval range") == "10 to 15 s", said)
 
+
+print("one cell, two cells, two times of one cell")
+rng = np.random.default_rng(7)
+# the same cell twice: every beat weaker after the drug, by about 0.8 nN
+before = 5.0 + rng.normal(0, 0.4, 24)
+after = before - 0.8 + rng.normal(0, 0.1, 24)
+said = sc.summarise(before)
+check("one recording described both ways round",
+      said["n"] == 24 and abs(said["mean"] - 5.0) < 0.3
+      and said["q1"] < said["median"] < said["q3"]
+      and said["least"] <= said["q1"] and said["most"] >= said["q3"], said)
+check("nothing to describe gives nothing", sc.summarise([]) is None)
+pair = sc.compare(before, after, paired=True)
+check("two times of one cell: each beat against its own partner",
+      pair["test"] == "paired t-test" and pair["paired"]
+      and pair["differs"] and abs(pair["change"] - 0.8) < 0.1
+      and pair["effect_name"] == "Cohen's dz", pair)
+check("and it is the far more sensitive way: unpaired is weaker here",
+      sc.compare(before, after)["p"] > pair["p"] * 100,
+      (sc.compare(before, after)["p"], pair["p"]))
+# two cells, each measured once, one plainly stiffer
+cell_a = 5.0 + rng.normal(0, 0.4, 18)
+cell_b = 7.5 + rng.normal(0, 0.5, 21)
+two = sc.compare(cell_a, cell_b)
+check("two cells: separate samples, Welch's (unequal scatter allowed)",
+      two["test"] == "Welch's t-test" and not two["paired"]
+      and two["differs"] and two["n_a"] == 18 and two["n_b"] == 21
+      and two["effect_name"] == "Cohen's d", two)
+check("the difference is A less B, and its per cent of B",
+      abs(two["change"] + 2.5) < 0.4
+      and abs(two["change_pct"] + 33.3) < 6, (two["change"],
+                                              two["change_pct"]))
+check("a very large difference is called one",
+      sc.effect_word(two["effect"]) == "a very large difference"
+      and sc.effect_word(0.3) == "a small difference"
+      and sc.effect_word(0.05) == "hardly any difference"
+      and sc.effect_word(float("nan")) == "", sc.effect_word(two["effect"]))
+# peaks that do not scatter in the ordinary way: the rank test instead
+skew_a = np.concatenate([rng.normal(2.0, 0.1, 30), [9.0, 11.0, 14.0]])
+skew_b = np.concatenate([rng.normal(3.2, 0.1, 30), [10.0, 12.0, 15.0]])
+rank = sc.compare(skew_a, skew_b)
+check("peaks that lean: a rank test, no ordinary scatter supposed",
+      rank["test"] == "Mann-Whitney U" and not rank["ordinary"]
+      and rank["differs"], rank)
+check("and the same two paired take Wilcoxon",
+      sc.compare(skew_a, skew_b, paired=True)["test"]
+      == "Wilcoxon signed-rank")
+check("told they scatter in the ordinary way, it believes it",
+      sc.compare(skew_a, skew_b, ordinary=True)["test"]
+      == "Welch's t-test")
+# nothing there: said plainly rather than a p out of nowhere
+same = sc.compare(5.0 + rng.normal(0, 0.4, 20), 5.0 + rng.normal(0, 0.4, 20))
+check("two alike recordings are not shown to differ",
+      not same["differs"] and same["p"] > 0.05, same)
+check("a paired comparison of unequal lengths says why it cannot run",
+      "same number" in (sc.compare(before, after[:10],
+                                   paired=True).get("why") or ""))
+check("one value a side is too little",
+      "two values" in (sc.compare([1.0], [2.0]).get("why") or ""))
+word = sc.compare_word(pair, "peak height", "before", "after")
+check("the sentence names both sides, the test and the size",
+      "before" in word and "after" in word and "paired t-test" in word
+      and "own partner" in word and "difference" in word, word)
+check("and says so when nothing was shown",
+      "not shown to differ" in sc.compare_word(same, "peak height",
+                                               "one", "two"))
+check("a comparison that could not run quotes its reason",
+      sc.compare_word({"why": "too few"}) == "too few"
+      and sc.compare_word(None) == "")
+check("the three ways are named for the user",
+      sc.COMPARE_WAYS == (sc.COMPARE_ONE, sc.COMPARE_TWO, sc.COMPARE_TIMES)
+      and "one cell" in sc.COMPARE_ONE.lower()
+      and "two cells" in sc.COMPARE_TWO.lower()
+      and "two times" in sc.COMPARE_TIMES.lower(), sc.COMPARE_WAYS)
+
+print("peaks one by one, to compare two recordings with")
+# three peaks 1, 2 and 4 high and two dips 1.5 and 3 deep
+xh = np.arange(0, 60, 0.05)
+yh = sum(h * np.exp(-((xh - c) / 0.3) ** 2 / 2)
+         for h, c in ((1.0, 10.0), (2.0, 20.0), (4.0, 35.0),
+                      (-1.5, 45.0), (-3.0, 52.0)))
+one = sc.peak_analysis(xh, yh, np.zeros_like(xh), 0.5, "both", 1.0,
+                       factor=2.0, unit="nN")
+check("every peak's height above the baseline, in the unit it reports",
+      np.allclose(sorted(one["heights"]), [2.0, 4.0, 8.0], atol=0.02)
+      and one["amp_unit"] == "nN", one["heights"])
+check("and every dip's depth below it, as a depth not a negative",
+      np.allclose(sorted(one["depths"]), [3.0, 6.0], atol=0.02),
+      one["depths"])
+check("a peak taken out by hand is out of the heights too",
+      len(sc.peak_analysis(xh, yh, np.zeros_like(xh), 0.5, "both", 1.0,
+                           removed=[35.0])["heights"]) == 2)
+check("nothing found leaves the arrays empty, not missing",
+      sc.peak_analysis(xh, np.zeros_like(xh), np.zeros_like(xh), 0.5,
+                       "both")["heights"].size == 0)
+
 print("all passing" if not FAILED else f"{len(FAILED)} failing")
 sys.exit(1 if FAILED else 0)
