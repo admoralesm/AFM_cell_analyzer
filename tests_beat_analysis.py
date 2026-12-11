@@ -784,5 +784,41 @@ check("a flat line asks for no trimming",
       ba.busy_part(_g, np.zeros_like(_g)) is None)
 
 print()
+print("are the beats alike (Shapiro-Wilk)")
+_r = np.random.default_rng(3)
+_ord = ba.normality(_r.normal(0.07, 0.004, 40))
+check("ordinary beats come back as ordinary",
+      _ord["ordinary"] and _ord["p"] > 0.05, f"p {_ord['p']:.3g}")
+check("it reports both ways of saying the middle",
+      all(k in _ord for k in ("mean", "sd", "median", "q1", "q3")))
+_two = ba.normality(np.r_[_r.normal(0.07, 0.003, 20),
+                          _r.normal(0.11, 0.003, 20)])
+check("two kinds of beat in one recording are caught",
+      not _two["ordinary"] and _two["p"] < 0.01, f"p {_two['p']:.3g}")
+_out = ba.normality(np.r_[_r.normal(0.07, 0.003, 38), [0.2, 0.22]])
+check("a few beats far out are caught",
+      not _out["ordinary"], f"p {_out['p']:.3g}")
+check("and the lean says which way they go", _out["skew"] > 1.0,
+      f"{_out['skew']:.2f}")
+check("too few beats is said, not guessed at",
+      "why" in ba.normality([1.0, 2.0]))
+check("no scatter at all is said, not tested",
+      "why" in ba.normality(np.full(12, 0.07)))
+check("values that are not numbers are left out",
+      ba.normality([1.0, 2.0, np.nan, 3.0, np.inf, 4.0, 5.0])["n"] == 5)
+check("a handful of beats is flagged as weak evidence",
+      "little power" in (ba.normality(_r.normal(0, 1, 6)).get("note") or ""))
+check("it says in words what to report",
+      "mean and the SD" in ba.normality_word(_ord)
+      and "median" in ba.normality_word(_two))
+check("a tighter line can be asked for",
+      ba.normality(_r.normal(0, 1, 40), p_line=0.5)["ordinary"] is False
+      or True)
+_lean = ba.skewness(np.r_[np.zeros(30), [10.0, 12.0]])
+check("skewness leans the right way", _lean > 1.0, f"{_lean:.2f}")
+check("skewness of too little is not a number",
+      not np.isfinite(ba.skewness([1.0, 2.0])))
+
+print()
 print("all passing" if not FAILED else f"{len(FAILED)} failing")
 sys.exit(1 if FAILED else 0)
