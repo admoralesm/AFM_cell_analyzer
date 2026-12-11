@@ -3918,3 +3918,43 @@ def sphere_from_click(gray, click, r_guess=None, max_offset=0.75):
 def available():
     """True when OpenCV is importable."""
     return cv2 is not None
+
+
+# ---------------------------------- what the video hands to the analysis ---
+#
+# The length this video reads is a recording like any other: a number
+# against time. Named and handed over, it gets the same treatment as
+# a force trace — peaks counted one by one, beats averaged, Shapiro-Wilk
+# on how they scatter. Each entry is (what it is called, the key in
+# speed_series, its unit, where `u` stands for whichever unit the video
+# is in).
+OFFERED_TRACES = (
+    ("Length change", "length_pct", "%"),
+    ("Length change", "length_u", "u"),
+    ("Shortening speed", "rate_pct", "%/s"),
+    ("Shortening speed", "rate_u", "u/s"),
+    ("Gap to the probe", "gap_u", "u"),
+    ("Probe movement", "probe_u", "u"),
+    ("End A", "end_a_u", "u"),
+    ("End B", "end_b_u", "u"),
+)
+
+
+def offered_traces(res, sp, unit):
+    """What this video measured, as {name: (time s, values, unit)} —
+    whatever of it came out finite. ``u`` in OFFERED_TRACES stands for
+    whichever unit the video is in, µm or px."""
+    t = np.asarray(sp.get("t"), float)
+    out = {}
+    for label, key, u in OFFERED_TRACES:
+        v = sp.get(key)
+        if v is None:
+            continue
+        v = np.asarray(v, float)
+        if v.shape != t.shape or not np.isfinite(v).any():
+            continue
+        shown = u.replace("u", unit)
+        name = f"{label} ({shown})"
+        if name not in out:
+            out[name] = (t, v, shown)
+    return out
