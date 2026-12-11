@@ -83,6 +83,13 @@ class Config:
     AUTO_EVENT_MERGE_S = 0.25
     AUTO_PROBE_MOVE_MIN_PX = 3.0      # less than this = "probe did not move"
     AUTO_OVERLAP_MIN_FRAC = 0.05      # of the cell area under the probe
+    # The length is read from where the cell's two ends are. Once the
+    # probe is over one of them that end's reading is the probe's edge,
+    # not the cell's, and the "length" it gives is noise — which the
+    # contraction finder goes on to call beats. So a frame this covered
+    # is not measured at all, the same as one where the ends could not
+    # be found. It is the share of the cell's area under the probe.
+    AUTO_COVERED_FRAC = 0.05
     AUTO_SPEED_SMOOTH_FRAMES = 5      # speed window (frames)
     AUTO_HINT_SNAP_PX = 6             # outline may be this far off the edge
     AUTO_SL_MIN_UM = 1.3              # sarcomere band searched
@@ -791,13 +798,24 @@ class AutoCellAnalysis:
     # ------------------------------ events ------------------------------
 
     @staticmethod
-    def detect_events(t: np.ndarray, pct: np.ndarray) -> dict:
+    def detect_events(t: np.ndarray, pct: np.ndarray,
+                      ok: Optional[np.ndarray] = None) -> dict:
         """Contractions = dips of the length trace below its own running
-        baseline. Returns {"events": [...], "baseline", "sigma", "thr"}."""
+        baseline. Returns {"events": [...], "baseline", "sigma", "thr"}.
+
+        ``ok``: the frames the length could actually be measured on. A
+        frame left out is treated exactly as one where the length came
+        out as nothing: the baseline is carried across it and no
+        contraction is found in it. Without this, a cell that has slid
+        under the probe keeps producing a "length" that wanders by a
+        few per cent a frame, and every wander is counted as a beat.
+        """
         t = np.asarray(t, dtype=np.float64)
         pct = np.asarray(pct, dtype=np.float64)
         n = pct.shape[0]
         valid = np.isfinite(pct)
+        if ok is not None:
+            valid = valid & np.asarray(ok, dtype=bool).reshape(valid.shape)
         out = {"events": [], "baseline": np.full(n, np.nan),
                "sigma": float("nan"), "thr": float("nan")}
         if n < 8 or int(valid.sum()) < 8:
@@ -841,6 +859,8 @@ class AutoCellAnalysis:
         for i0, i1 in merged:
             ip = i0 + int(np.argmin(d[i0:i1 + 1]))
             if float(-d[ip]) < thr:
+                continue
+            if not valid[ip]:
                 continue
             events.append(AutoCellAnalysis._event_at(t, d, vel, ip))
         for k, ev in enumerate(events):
@@ -1406,7 +1426,15 @@ class AutoCellAnalysis:
             else:
                 end_names = ("left", "right") if ax_ > 0 else ("right", "left")
 
-            ev = A.detect_events(t, length_pct)
+            # Where the probe is over the cell, the "length" is the
+            # probe's edge moving, not the cell's. Those frames are not
+            # measured: the length is set aside, so no contraction is
+            # found in them and nothing is averaged over them.
+            covered = (np.asarray(overlap, dtype=np.float64)
+                       >= float(Config.AUTO_COVERED_FRAC))
+            measurable = np.isfinite(length_pct) & ~covered
+            length_pct = np.where(measurable, length_pct, np.nan)
+            ev = A.detect_events(t, length_pct, ok=measurable)
             # v1.9: sarcomere length from the striations, every frame
             try:
                 slr = A.sarcomere_lengths(prof, geo, L, um, n_ref)
@@ -1560,6 +1588,12 @@ class AutoCellAnalysis:
                 "sl_snr_ref": slr.get("sl_snr_ref", float("nan")),
                 "frames": frames_idx, "t": t,
                 "length_pct": length_pct,
+                # which frames the length could actually be read on, and
+                # which were set aside because the probe was over the cell
+                "measurable": measurable, "covered": covered,
+                "covered_frac": float(np.mean(covered)) if covered.size
+                else 0.0,
+                "covered_cut": float(Config.AUTO_COVERED_FRAC),
                 "end_a_px": end_a, "end_b_px": end_b,
                 "end_names": end_names,
                 "end_score": scores.min(axis=1),
@@ -2375,10 +2409,19 @@ class AutoCellAnalysis:
                          + str(res.get("sl_reason", "")) + ".")
         lines.append(f"Probe: {res['verdict']}")
         if res["valid_frac"] < 0.98:
+            # Say which it was. "Hidden or blurred" is the old catch-all,
+            # but when the probe is over the cell that is almost always
+            # the reason, and it is the one the reader can act on.
+            share = float(res.get("covered_frac") or 0.0)
+            why = ("the probe was over the cell on "
+                   f"{100 * share:.0f}% of them, where the length is the "
+                   "probe's edge moving rather than the cell's, so they "
+                   "are left out of everything above"
+                   if share >= 0.02 else
+                   "hidden or too blurred on the rest")
             lines.append(
                 f"Note: the cell length could be measured on only "
-                f"{100 * res['valid_frac']:.0f}% of the frames (hidden or "
-                "too blurred on the rest).")
+                f"{100 * res['valid_frac']:.0f}% of the frames ({why}).")
         lines.extend(AutoCellAnalysis.read_notes(res))
         if cell.get("hidden_px", 0) > 0:
             lines.append(
@@ -2591,7 +2634,7 @@ class AutoCellAnalysis:
                 "cell_dx_px", "cell_dy_px", "cell_match",
                 "probe_x_px", "probe_y_px", "probe_move_px",
                 "probe_cell_gap_px", "probe_cell_gap_um",
-                "cell_covered_frac", "probe_edge_sharpness_rel",
+                "cell_covered_frac", "measured", "probe_edge_sharpness_rel",
                 "length_rate_pct_per_s", "length_rate_um_per_s",
                 "length_rate_px_per_s",
                 f"{res['end_names'][0]}_end_speed_px_per_s",
@@ -2616,6 +2659,12 @@ class AutoCellAnalysis:
                     f(float(res["gap_px"][i]), 2),
                     f(float(res["gap_px"][i]) * k, 2),
                     f(float(res["overlap"][i]), 3),
+                    # 0 where the probe was over the cell: the length was
+                    # not read on that frame and nothing reported came
+                    # from it, so a reader of this file need not know the
+                    # rule to see which rows were used
+                    str(int(bool(np.asarray(res.get(
+                        "measurable", np.ones(res["n_frames"], bool)))[i]))),
                     f(float(res["probe_sharp_rel"][i]), 3),
                     f(float(sp["rate_pct"][i]), 4),
                     f(float(sp["rate_pct"][i]) / 100.0 * L * k, 4),
