@@ -210,4 +210,74 @@ check("the resting level is read from the two ends",
       abs(fm.resting_level(np.r_[np.zeros(40), np.full(20, -8.0),
                                  np.zeros(40)])) < 1e-9)
 
+print()
+print("which video goes with which recording")
+
+
+def _cell(rate, late, seed, n=30.0):
+    """One cell: an AFM recording and a video of the same beating."""
+    r = np.random.default_rng(seed)
+    tf = np.arange(0, n, 0.002)
+    beats = np.arange(1.0, n - 1.0, 1.0 / rate)
+    f = np.zeros_like(tf)
+    for c in beats:
+        f += 0.06 * np.clip(1 - np.abs(tf - c) / 0.10, 0, None)
+        f -= 0.02 * np.clip(1 - np.abs(tf - c - 0.18) / 0.10, 0, None)
+    f = f + r.normal(0, 0.002, tf.size)
+    tm = np.arange(0, n - 4.0, 1 / 30.0)
+    m = np.zeros_like(tm)
+    for c in beats:
+        m -= 5.0 * np.clip(1 - np.abs((tm + late) - c) / 0.11, 0, None)
+    return (tf, f), (tm, m + r.normal(0, 0.25, tm.size))
+
+
+_A, _B, _C = _cell(1.10, 2.4, 11), _cell(1.70, -1.2, 12), _cell(0.75, 3.9, 13)
+for _name, _pair, _want in (("A", _A, 1.10), ("B", _B, 1.70),
+                            ("C", _C, 0.75)):
+    _rate, _strong = fm.beat_rate(*_pair[0])
+    check(f"cell {_name}'s beat rate is read off the recording",
+          abs(_rate - _want) < 0.03 and _strong > 0.5,
+          f"{_rate:.3f} (wanted {_want})")
+    _rm, _ = fm.beat_rate(*_pair[1])
+    check(f"and the same rate off its video", abs(_rm - _want) < 0.05,
+          f"{_rm:.3f}")
+check("a sharp beat is not mistaken for its own harmonic",
+      abs(fm.beat_rate(*_A[0])[0] - 1.10) < 0.03)
+check("a flat recording has no rate to find",
+      not np.isfinite(fm.beat_rate(np.arange(0, 10, 0.01),
+                                   np.zeros(1000))[0]))
+
+_recs = [("A force", *_A[0]), ("B force", *_B[0]), ("C force", *_C[0])]
+_vids = [("C video", *_C[1]), ("A video", *_A[1]), ("B video", *_B[1])]
+_pairs = fm.suggest_pairs(_recs, _vids)
+check("every recording is given a video", len(_pairs) == 3, str(len(_pairs)))
+check("and each one the right video",
+      all(one["force"][0] == one["motion"][0] for one in _pairs),
+      str([(o["force"], o["motion"]) for o in _pairs]))
+check("no video is offered twice",
+      len({one["motion"] for one in _pairs}) == 3)
+check("the best pair comes first",
+      _pairs[0]["r"] >= _pairs[-1]["r"])
+check("a real pair is called one",
+      all(one["r"] >= fm.MATCH_GOOD for one in _pairs),
+      str([round(o["r"], 2) for o in _pairs]))
+check("the two beat at the same rate",
+      all(one["rate_gap"] < 0.05 for one in _pairs))
+check("one of the offsets comes back exactly",
+      any(abs(one["offset"] - want) < 0.1
+          for one, want in zip(sorted(_pairs, key=lambda o: o["force"]),
+                               (2.4, -1.2, 3.9))),
+      str([round(o["offset"], 2) for o in sorted(_pairs,
+                                                 key=lambda o: o["force"])]))
+check("nothing to pair gives nothing back", fm.suggest_pairs([], []) == [])
+check("a video of a different cell is not forced into a pair",
+      len(fm.suggest_pairs(
+          [("A force", *_A[0])],
+          [("noise", np.arange(0, 20, 1 / 30.0),
+            np.random.default_rng(1).normal(0, 1, int(20 * 30)))])) == 0)
+_one = fm.match_score(*_A[0], *_A[1])
+check("one pair on its own can be scored",
+      _one is not None and _one["r"] > fm.MATCH_GOOD, str(_one and
+                                                          round(_one["r"], 2)))
+
 print("all passing")
