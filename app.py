@@ -43628,26 +43628,30 @@ def bt_normal_box(sid, got):
             st.caption("Nothing testable: at least three beats with a "
                        "measure are needed.")
             return
-        c2.caption(f"Shapiro-Wilk over {rows[0]['Beats']} beats. ✓ in "
-                   "**Alike** means the mean ± SD beside it says what it "
-                   "usually says; ✗ means report the median and the "
-                   "quartiles instead.")
+        c2.caption(f"Shapiro-Wilk over {rows[0]['Beats']} beats. Pick "
+                   "one thing about every peak below; every measure at "
+                   "once is under 📋 All of them.")
         frame = pd.DataFrame(rows)
-        st.dataframe(
-            frame, hide_index=True, **STRETCH,
-            column_config={
-                "Alike": st.column_config.CheckboxColumn(
-                    help="Do the beats scatter about one middle in the "
-                         "ordinary way?"),
-                "W": st.column_config.NumberColumn(
-                    format="%.3f", help="1 is exactly that pattern."),
-                "p": st.column_config.NumberColumn(format="%.3g"),
-                "Leans": st.column_config.NumberColumn(
-                    format="%.2f",
-                    help="Which way the values lean: 0 even, above 0 a "
-                         "tail to the high side, below 0 to the low."),
-                **{c: st.column_config.NumberColumn(format="%.4g")
-                   for c in ("Mean", "SD", "Median", "Q1", "Q3")}})
+        with st.expander(f"📋 All of them at once ({len(rows)} measures)"):
+            st.caption("✓ in **Alike** means the mean ± SD beside it says "
+                       "what it usually says; ✗ means report the median "
+                       "and the quartiles instead.")
+            st.dataframe(
+                frame, hide_index=True, **STRETCH,
+                column_config={
+                    "Alike": st.column_config.CheckboxColumn(
+                        help="Do the beats scatter about one middle in "
+                             "the ordinary way?"),
+                    "W": st.column_config.NumberColumn(
+                        format="%.3f", help="1 is exactly that pattern."),
+                    "p": st.column_config.NumberColumn(format="%.3g"),
+                    "Leans": st.column_config.NumberColumn(
+                        format="%.2f",
+                        help="Which way the values lean: 0 even, above 0 "
+                             "a tail to the high side, below 0 to the "
+                             "low."),
+                    **{c: st.column_config.NumberColumn(format="%.4g")
+                       for c in ("Mean", "SD", "Median", "Q1", "Q3")}})
         if notes:
             worst = min(notes, key=lambda r: r[1]["p"])
             st.warning(
@@ -43661,19 +43665,8 @@ def bt_normal_box(sid, got):
         else:
             st.success("Every measure scatters about one middle in the "
                        "ordinary way, so the means and SDs above and in "
-                       "the tables say what they usually say.", icon="✓")
-        pick = [r["Measure"] for r in rows]
-        s.setdefault(f"bt_nm_one_{sid}", pick[0])
-        if s.get(f"bt_nm_one_{sid}") not in pick:
-            s[f"bt_nm_one_{sid}"] = pick[0]
-        st.selectbox("In words, for", pick, key=f"bt_nm_one_{sid}")
-        chosen = str(s.get(f"bt_nm_one_{sid}"))
-        label = chosen.rsplit(" (", 1)[0] if " (" in chosen else chosen
-        said = bta.normality(table[label], p_line=line) \
-            if label in table.columns else None
-        if said:
-            st.caption(bta.normality_word(said)
-                       + (f" ({said['note']})" if said.get("note") else ""))
+                       "the tables say what they usually say.", icon="✅")
+        chosen, label, said = bt_normal_one(sid, got, table, units, line)
         bt_keep_normal_box(sid, got, frame, line, chosen, said)
         db_data_box(f"bt_nmdata_{sid}_", f"btb_nmdata_{sid}",
                     f"Normality, {bt_set_name(sid, got)}",
@@ -43682,6 +43675,136 @@ def bt_normal_box(sid, got):
                             "what": "Shapiro–Wilk, every measure",
                             "p_line": float(line),
                             "recording": bt_set_name(sid, got)})
+
+
+# Absolute peak times climb steadily through a recording, so asking
+# whether they scatter about one middle is not a question with an
+# answer. What is worth testing is the spacing between them, which is
+# its own measure. The picker offers times anyway, because somebody
+# will look for them, and says this when they are chosen.
+BT_NM_TIME = "When it happened"
+
+
+def bt_normal_one(sid, got, table, units, line):
+    """
+    📊 One thing about every peak, tested on its own.
+
+    The table of every measure answers "is anything odd here"; this
+    answers the question actually being asked before a number is
+    quoted — are *these* values, the heights of all the peaks or the
+    depths of all the troughs or the gaps between them, scattered
+    about one middle in the ordinary way? It shows the distribution
+    beside the verdict, because a p on its own does not let anyone see
+    two kinds of beat or a handful far out. -> (chosen, label, result)
+    """
+    s = st.session_state
+    pick = [lab for lab, _s, _b in BT_PEAK_MEASURES
+            if lab in table.columns
+            and np.isfinite(pd.to_numeric(table[lab],
+                                          errors="coerce")).sum() >= 3]
+    if not pick:
+        return "", "", None
+    key = f"bt_nm_one_{sid}"
+    if s.get(key) not in pick:
+        # heights of all the peaks is what is usually wanted
+        s[key] = next((x for x in pick if x.startswith("Height")), pick[0])
+    st.markdown("**📊 One thing about every peak**")
+    g1, g2 = st.columns([2, 3], vertical_alignment="center")
+    g1.selectbox("Test which, over all the peaks", pick, key=key,
+                 help="Every peak's height, every trough's depth, the "
+                      "gap from one beat to the next, and so on — one "
+                      "measure taken over all the beats, which is what "
+                      "a mean ± SD in a paper is taken over.")
+    label = str(s[key])
+    unit = units.get(label, "")
+    chosen = label + (f" ({unit})" if unit else "")
+    values = pd.to_numeric(table[label], errors="coerce")
+    said = bta.normality(values, p_line=line)
+    if not said or said.get("W") is None:
+        # It says why it could not run: too few beats, or every beat
+        # giving the same value. Its own words are better than a guess.
+        st.info("Not tested: " + str((said or {}).get(
+            "why", "there is nothing to test here")) + ".", icon="📊")
+        return chosen, label, None
+    if label == BT_NM_TIME:
+        g2.warning(
+            "Peak times climb steadily through a recording, so whether "
+            "they scatter about one middle is not a question with an "
+            "answer: this will almost always say they do not, whatever "
+            "the beating is like. For the rhythm, test **Since the "
+            "previous beat** instead.", icon="⏱")
+    else:
+        g2.caption(BT_PEAK_SAY.get(label, ""))
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Peaks", f"{said['n']}")
+    m2.metric("W", f"{said['W']:.3f}",
+              help="1 would be exactly the ordinary pattern.")
+    m3.metric("p", f"{said['p']:.3g}",
+              delta="alike" if said["ordinary"] else "not alike",
+              delta_color="off",
+              help=f"Against the line of {line:g} chosen above.")
+    lean = float(said.get("skew") or 0.0)
+    m4.metric("Leans", f"{lean:+.2f}",
+              delta=("to the high side" if lean > 0.5 else
+                     "to the low side" if lean < -0.5 else "fairly even"),
+              delta_color="off",
+              help="Which way the tail runs.")
+    u = f" {unit}" if unit else ""
+    if said["ordinary"]:
+        st.success(
+            f"These {said['n']} values scatter about one middle in the "
+            f"ordinary way (p = {said['p']:.3g}), so quote them as "
+            f"**{said['mean']:.4g} ± {said['sd']:.4g}{u}** (mean ± SD)."
+            + (f" {said['note']}" if said.get("note") else ""), icon="✅")
+    else:
+        st.warning(
+            f"These {said['n']} values do not scatter in the ordinary "
+            f"way (p = {said['p']:.3g}), so a mean ± SD of them would "
+            f"mislead. Quote **{said['median']:.4g}{u}** (median, "
+            f"{said['q1']:.4g}–{said['q3']:.4g} between the quartiles) "
+            "and use a rank test to compare them."
+            + (f" {said['note']}" if said.get("note") else ""), icon="📊")
+    bt_normal_shape(values, chosen, said)
+    return chosen, label, said
+
+
+def bt_normal_shape(values, chosen, said):
+    """The spread of one measure drawn, with the ordinary pattern of the
+    same middle and width over it. A p says whether; the picture says
+    how, and two humps or a few far out show up at once."""
+    v = np.asarray(pd.to_numeric(values, errors="coerce"), float)
+    v = v[np.isfinite(v)]
+    if v.size < 3 or not np.isfinite(said.get("sd") or np.nan):
+        return
+    figure = go.Figure()
+    bins = int(np.clip(round(np.sqrt(v.size)) + 1, 4, 20))
+    figure.add_histogram(x=v, nbinsx=bins, name="the beats",
+                         marker_color="#4363D8", opacity=0.75)
+    sd = float(said["sd"]) or float(np.std(v) or 1.0)
+    if sd > 0:
+        lo, hi = float(v.min()), float(v.max())
+        pad = 0.5 * (hi - lo) / max(bins, 1) + 2.0 * sd
+        xs = np.linspace(lo - pad, hi + pad, 200)
+        mean = float(said["mean"])
+        curve = np.exp(-0.5 * ((xs - mean) / sd) ** 2)
+        width = (hi - lo) / max(bins - 1, 1) if hi > lo else 1.0
+        figure.add_scatter(x=xs, y=curve * v.size * width, mode="lines",
+                           name="the ordinary pattern",
+                           line=dict(color="#999999", dash="dot", width=2))
+    figure.add_vline(x=float(said["median"]), line_dash="dash",
+                     line_color="#E6194B",
+                     annotation_text="median", annotation_position="top")
+    figure.update_layout(
+        height=240, margin=dict(l=10, r=10, t=10, b=10), bargap=0.05,
+        xaxis_title=chosen, yaxis_title="beats",
+        legend=dict(orientation="h", y=1.14, x=0))
+    bt_bold_axes(figure)
+    st.plotly_chart(figure, **STRETCH, key=f"btnm_shape_{chosen}",
+                    config={"displaylogo": False})
+    st.caption("The bars are the beats; the dotted line is the ordinary "
+               "pattern with the same middle and width. Two humps mean "
+               "two kinds of beat, a long tail on one side means a few "
+               "far out — either is why a mean ± SD would mislead.")
 
 
 def bt_set_name(sid, got=None):
