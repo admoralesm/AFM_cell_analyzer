@@ -1071,6 +1071,180 @@ def probe_mask(gray, dark=0.42, least_area=0.012, flat=0.22):
     return grown > 0
 
 
+# --- the cell itself, so a marker is not left on the probe ------------
+# The probe is dark and flat; the dish is pale and flat; the cell is the
+# textured stuff that is neither. Knowing where it is lets a marker that
+# has lost its own little patch ride with the cell instead of standing
+# still over empty dish while the cell slides away.
+CELL_ROUGH = 0.45                 # of the frame's own roughness spread
+CELL_OFF_DISH = 0.045             # this far from the dish's level is cell
+CELL_LEAST_AREA = 0.003           # of the frame
+CELL_ON_LEAST = 0.25              # less of the area on the cell = off it
+CELL_PROBE_MOST = 0.55            # more of the area probe = on the probe
+CELL_HUNT_CONF = 0.62             # score to re-take a marker found on it
+CELL_HUNT_LEAD = 0.07             # ...and by this much over any rival spot
+CELL_HUNT_WAIT = 0.5              # s lost before looking over the whole cell
+CELL_CARRY_TOL = 8.0              # px a marker may differ from the cell's say
+CELL_CARRY_GIVE = 0.35            # ...and this much of how far the cell went
+CELL_SHIFT_MOST = 40.0            # px a cell may move between two frames
+CELL_PROBE_ROOM = 7               # px per step of clearing the probe's rim
+CELL_PROBE_STEPS = 2              # how many such steps at most
+CELL_THIN = 9                     # a piece thinner than this is not a cell
+CELL_SHIFT_LEAST = 6              # features on the cell before trusting it
+
+
+def probe_rim(probe, soft, dish, off_at,
+              step=CELL_PROBE_ROOM, steps=CELL_PROBE_STEPS):
+    """
+    The probe and the blurred rim it fades out through.
+
+    ``probe_mask`` holds the probe's flat core; its edge, where the grey
+    ramps up to the dish, is left out, and that ramp runs the whole
+    length of the probe looking exactly as dark as a cell. So the mask
+    is grown a step at a time, stopping as soon as the ring it just
+    added is back at the dish's own brightness — and never for long,
+    because where the cell is touching the probe the ring runs into the
+    cell and growing further would eat it. What the growth leaves
+    behind of the rim is thin, and ``cell_mask`` drops it for that.
+    """
+    out = np.asarray(probe, dtype=bool).copy()
+    ball = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (step, step))
+    for _ in range(int(steps)):
+        grown = cv2.dilate(out.astype(np.uint8), ball) > 0
+        ring = grown & ~out
+        if not ring.any():
+            break
+        out = grown
+        if abs(float(np.median(soft[ring])) - float(dish)) < float(off_at):
+            break
+    return out
+
+
+def cell_mask(gray, probe=None, rough_at=CELL_ROUGH, off_at=CELL_OFF_DISH,
+              least_area=CELL_LEAST_AREA):
+    """
+    Where the cell is in one frame, as a mask of its pixels.
+
+    The dish is pale and flat and the probe is dark and flat; the cell is
+    what is textured, or plainly off the dish's own level, and is neither
+    of those. Small specks and dirt are dropped. -> a bool mask, or None
+    when nothing in the frame looks like a cell.
+    """
+    g = np.asarray(gray, dtype=np.float32)
+    if g.ndim != 2 or g.size < 64:
+        return None
+    lo, hi = float(np.percentile(g, 2)), float(np.percentile(g, 98))
+    if hi - lo < 1e-6:
+        return None
+    norm = np.clip((g - lo) / (hi - lo), 0.0, 1.0)
+    soft = cv2.GaussianBlur(norm, (0, 0), 1.5)
+    mean = cv2.blur(soft, (9, 9))
+    rough = np.sqrt(np.maximum(cv2.blur(soft * soft, (9, 9)) - mean * mean,
+                               0.0))
+    spread = float(np.percentile(rough, 90)) or 1.0
+    dish = float(np.median(soft[soft > np.percentile(soft, 60)]))
+    looks = ((rough > float(rough_at) * spread)
+             | (np.abs(soft - dish) > float(off_at)))
+    if probe is not None:
+        looks &= ~probe_rim(probe, soft, dish, off_at)
+    piece = cv2.morphologyEx(looks.astype(np.uint8), cv2.MORPH_CLOSE,
+                             np.ones((7, 7), np.uint8))
+    piece = cv2.morphologyEx(piece, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(piece, 8)
+    if n <= 1:
+        return None
+    big = float(least_area) * g.shape[0] * g.shape[1]
+    keep = np.zeros(g.shape, dtype=bool)
+    for k in range(1, n):
+        if float(stats[k, cv2.CC_STAT_AREA]) < big:
+            continue
+        sel = lab == k
+        # The bright rim the probe's edge throws on the dish is steeper
+        # than the cell and would pass a texture test easily; what gives
+        # it away is that it is still the dish's own brightness. A cell
+        # is not: it is plainly darker or lighter than the dish it lies
+        # on, so that is what is asked of each piece.
+        if abs(float(np.median(soft[sel])) - dish) < float(off_at):
+            continue
+        keep |= sel
+    if not keep.any():
+        return None
+    # Where the cell touches the probe the two rims join into one piece,
+    # so the dish-bright rim is cut away pixel by pixel as well; what is
+    # left is the cell, right up to where the probe covers it.
+    keep &= np.abs(soft - dish) >= 0.5 * float(off_at)
+    # What is left of the probe's rim is a long strip a few pixels
+    # thick, running the whole length of the probe; a cell is nothing
+    # like that thin. So anything too thin to hold a disc is dropped,
+    # which clears the strip and leaves the cell whole even where the
+    # two of them touch.
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                     (CELL_THIN, CELL_THIN))
+    keep = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_OPEN, disc) > 0
+    return keep if keep.any() else None
+
+
+def cell_shift(before, after, mask, most=CELL_SHIFT_MOST,
+               least=CELL_SHIFT_LEAST):
+    """
+    How far the cell moved between two frames, from the cell's own
+    pixels: (dx, dy), or None.
+
+    Corners are picked on the cell and nowhere else, and followed into
+    the next frame; their middle move is the cell's. Only the cell is
+    looked at on purpose. The probe and the dish both sit still while
+    the cell slides, and either of them in the picture would say nothing
+    had moved.
+    """
+    if mask is None or cv2 is None:
+        return None
+    m = np.asarray(mask, dtype=bool)
+    if m.sum() < 120:
+        return None
+    a = np.asarray(before, dtype=np.uint8)
+    b = np.asarray(after, dtype=np.uint8)
+    if a.shape != b.shape or a.shape != m.shape:
+        return None
+    # not too near the cell's rim, where the dish shows through
+    inner = cv2.erode(m.astype(np.uint8),
+                      np.ones((5, 5), np.uint8)) > 0
+    if inner.sum() < 120:
+        inner = m
+    corners = cv2.goodFeaturesToTrack(a, maxCorners=120, qualityLevel=0.01,
+                                      minDistance=6,
+                                      mask=inner.astype(np.uint8))
+    if corners is None or len(corners) < int(least):
+        return None
+    nxt, st, _ = cv2.calcOpticalFlowPyrLK(
+        a, b, corners.astype(np.float32), None, winSize=(21, 21), maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+    bck, st2, _ = cv2.calcOpticalFlowPyrLK(
+        b, a, nxt, None, winSize=(21, 21), maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+    p0 = corners.reshape(-1, 2)
+    p1 = nxt.reshape(-1, 2)
+    back = np.linalg.norm(p0 - bck.reshape(-1, 2), axis=1)
+    good = ((st.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (back <= 1.5))
+    if good.sum() < int(least):
+        return None
+    d = p1[good] - p0[good]
+    dx, dy = float(np.median(d[:, 0])), float(np.median(d[:, 1]))
+    if not (np.isfinite(dx) and np.isfinite(dy)):
+        return None
+    if np.hypot(dx, dy) > float(most):
+        return None
+    return dx, dy
+
+
+def on_cell(ref, cells, x, y):
+    """How much of a marker's area is on the cell: 0 to 1, or None when
+    no cell was found in the frame."""
+    if cells is None or ref is None or not getattr(ref, "ok", False):
+        return None
+    got = np.clip(ref._grab(cells, float(x), float(y)), 0.0, 1.0)
+    return float(np.clip((ref.w * got).sum() / ref.wsum, 0.0, 1.0))
+
+
 class RefPatch:
     """
     One circular tracking area, remembered as it looked on the reference
@@ -1324,6 +1498,42 @@ class RefPatch:
         return (float(x0 + maxloc[0] + r), float(y0 + maxloc[1] + r),
                 float(maxv))
 
+    def search_alone(self, img, cx, cy, pad, apart=None):
+        """
+        Like ``search``, but it also says how much better its answer was
+        than the best match somewhere else entirely:
+        (x, y, corr, lead)|None.
+
+        A long cell of even texture looks the same all along its length,
+        so a wide search finds a dozen matches as good as the right one
+        and picking the highest is a coin toss. ``lead`` is how far the
+        winner beat the best rival a good way off; when it is small the
+        answer means nothing and the caller should not take it.
+        """
+        r = self.r
+        H, W = img.shape[:2]
+        pad = int(max(1, pad))
+        ix, iy = int(round(cx)), int(round(cy))
+        x0, y0 = max(0, ix - r - pad), max(0, iy - r - pad)
+        x1, y1 = min(W, ix + r + pad + 1), min(H, iy + r + pad + 1)
+        if x1 - x0 < 2 * r + 2 or y1 - y0 < 2 * r + 2:
+            return None
+        try:
+            res = cv2.matchTemplate(img[y0:y1, x0:x1], self.square,
+                                    cv2.TM_CCOEFF_NORMED)
+        except cv2.error:
+            return None
+        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, maxv, _, maxloc = cv2.minMaxLoc(res)
+        keep_out = int(apart if apart is not None else max(6, r))
+        rival = res.copy()
+        a0 = max(0, maxloc[0] - keep_out)
+        b0 = max(0, maxloc[1] - keep_out)
+        rival[b0:maxloc[1] + keep_out + 1, a0:maxloc[0] + keep_out + 1] = -1.0
+        second = float(rival.max()) if rival.size else -1.0
+        return (float(x0 + maxloc[0] + r), float(y0 + maxloc[1] + r),
+                float(maxv), float(maxv - second))
+
 
 def group_predict(src, dst, p, rigid=False):
     """
@@ -1418,6 +1628,7 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
         pad, recover_pad = int(REF_SEARCH_PAD), int(REF_RECOVER_PAD)
         group_tol = float(REF_GROUP_TOL_PX)
         reref_after = max(10, int(round(float(REF_REREF_SECONDS) * fps)))
+        hunt_after = max(6, int(round(float(CELL_HUNT_WAIT) * fps)))
         ANCH, ESTM, GONE = ANCHORED, ESTIMATED, LOST
 
         def match_image(bgr):
@@ -1456,12 +1667,26 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
         frames = [start_frame]
         rerefs = []
         prev8 = gray8
+        prev_cell = (cell_mask(gray8, probe=probe_mask(gray8))
+                     if use_probe_mask else None)
+        went = np.zeros(K, dtype=float)
+        carried = np.zeros(K, dtype=int)
+        no_cell = 0
+        hunted = []
         span = max(1, end_frame - start_frame)
 
         def try_lock(k, centre, spad, thr):
             ref = refs[k]
             best = None
-            res = ref.refine(gm, centre[0], centre[1], max_move=spad + 1.5)
+            # While a marker is being re-found the search is widened, and
+            # a refinement allowed to travel that whole width will happily
+            # slide along an evenly textured cell and settle somewhere
+            # that looks just as good. So during a recovery the refinement
+            # stays local, and the only way to move far is the search
+            # below, which has to show a clear lead over its rivals first.
+            wide = spad > pad + 2
+            reach = 4.0 if wide else spad + 1.5
+            res = ref.refine(gm, centre[0], centre[1], max_move=reach)
             if res[3]:
                 best = res
             # the probe is over so much of this area that nothing found
@@ -1474,7 +1699,13 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                     shown[k] = room
                     return None, float("nan")
             if best is None or best[2] < strong_thr:
-                c = ref.search(gm, centre[0], centre[1], spad)
+                c = ref.search_alone(gm, centre[0], centre[1], spad)
+                # A wide search over a cell of even texture finds the
+                # same match in a dozen places along it, and the highest
+                # of them is a coin toss. When the winner has no clear
+                # lead over the best rival elsewhere, it is not used.
+                if c is not None and wide and c[3] < CELL_HUNT_LEAD:
+                    c = None
                 if c is not None and c[2] >= 0.3:
                     r2 = ref.refine(gm, c[0], c[1], max_move=4.0)
                     if (r2[3] and (best is None or r2[2] > best[2])
@@ -1486,12 +1717,15 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             # still showing the cell before giving the marker up.
             if best is None or best[2] < thr:
                 rb = ref.refine(gm, centre[0], centre[1],
-                                max_move=spad + 1.5, robust=True, probe=pmf)
+                                max_move=reach, robust=True, probe=pmf)
                 if (rb[3] and rb[2] >= thr
                         and ref.look(gm, rb[0], rb[1],
                                      pmf)[1] >= OCCLUDE_LEAST
                         and (best is None or rb[2] > best[2])):
                     best = rb
+            if best is not None and probe_look_alike(k, best[0], best[1]):
+                shown[k] = 0.0
+                return None, float("nan")
             if best is not None:
                 shown[k] = float(ref.look(gm, best[0], best[1], pmf)[1])
             z = best[2] if best is not None else float("nan")
@@ -1530,8 +1764,66 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             # where the probe is in this frame, found once for all four
             pm = probe_mask(gray8) if use_probe_mask else None
             pmf = None if pm is None else pm.astype(np.float32)
+            # Where the cell is, and how far it has moved since the last
+            # frame. A marker that has lost its own little patch under
+            # the probe rides with the cell instead of standing still
+            # over empty dish while the cell slides out from under it.
+            cm = cell_mask(gray8, probe=pm) if use_probe_mask else None
+            cmf = None if cm is None else cm.astype(np.float32)
+            cmove = (cell_shift(prev8, gray8, prev_cell)
+                     if prev_cell is not None else None)
+            if cmove is not None:
+                went += float(np.hypot(*cmove))
+            if use_probe_mask and cm is None:
+                no_cell += 1
             idx = len(pts)
             prev = pts[idx - 1]
+
+            def probe_look_alike(k, x, y):
+                """Is this match the probe wearing the cell's face? The
+                probe's hard rim correlates beautifully with a soft cell
+                edge, because the score does not care about contrast.
+                What gives it away is that the area is mostly probe and
+                hardly any of it is on the cell."""
+                if pmf is None or not np.isfinite(x):
+                    return False
+                ref = refs[k]
+                got = np.clip(ref._grab(pmf, float(x), float(y)), 0.0, 1.0)
+                if float((ref.w * got).sum() / ref.wsum) < CELL_PROBE_MOST:
+                    return False
+                share = on_cell(ref, cmf, x, y)
+                return share is not None and share < CELL_ON_LEAST
+
+            def hunt_on_cell(k):
+                """Look for the marker's own area anywhere on the cell,
+                for when it has come out from under the probe a long way
+                from where it went in."""
+                if cm is None or not refs[k].ok:
+                    return None, float("nan")
+                ys, xs = np.nonzero(cm)
+                if xs.size < 50:
+                    return None, float("nan")
+                cx, cy = float(xs.mean()), float(ys.mean())
+                reach = int(max(xs.max() - xs.min(),
+                                ys.max() - ys.min()) // 2 + 2 * r)
+                c = refs[k].search_alone(gm, cx, cy, reach)
+                if c is None or c[2] < CELL_HUNT_CONF:
+                    return None, float("nan")
+                if c[3] < CELL_HUNT_LEAD:
+                    # The cell looks the same here as it does in several
+                    # other places, so this match says nothing. Better
+                    # to be carried by the cell than to jump somewhere
+                    # that only looks right.
+                    return None, float("nan")
+                got = refs[k].refine(gm, c[0], c[1], max_move=4.0)
+                best = got if (got[3] and got[2] >= c[2]) else c
+                share = on_cell(refs[k], cmf, best[0], best[1])
+                if share is None or share < CELL_ON_LEAST:
+                    return None, float("nan")
+                if probe_look_alike(k, best[0], best[1]):
+                    return None, float("nan")
+                return (np.array(best[:2], dtype=np.float64),
+                        float(best[2]))
 
             def group_tolerance(A):
                 d = out[A] - base[A]
@@ -1548,6 +1840,18 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                     p = group_predict(base[A], out[A], base[k], rigid=True)
                     if p is not None:
                         return p, max(2.0 * group_tol, group_tolerance(A))
+                # Too few markers to say where this one should be — which
+                # is always the case when there is only one. The cell
+                # itself can still say: between two frames a marker on it
+                # moves about as far as the cell does, so a match that
+                # jumps much further than that is somewhere else on the
+                # cell that happens to look the same. The allowance grows
+                # with how far the cell has gone since the marker was
+                # lost, because a cell being squeezed changes shape as it
+                # travels.
+                if cmove is not None and np.isfinite(est[k, 0]):
+                    return (est[k] + np.asarray(cmove, float),
+                            CELL_CARRY_TOL + CELL_CARRY_GIVE * float(went[k]))
                 return None, 0.0
 
             def unanchored(k, anchored_mask):
@@ -1565,7 +1869,15 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                         delta[k] = d
                     return pred + delta[k], False
                 delta[k] = None
+                # Nothing to carry it but the cell itself: move it the
+                # way the cell moved. Plain flow is no good here, since
+                # a marker buried under the probe flows with the probe.
+                if cmove is not None and np.isfinite(est[k, 0]):
+                    carried[k] += 1
+                    return est[k] + np.asarray(cmove, float), True
                 if not flow_ok[k]:
+                    return None, False
+                if probe_look_alike(k, nxt[k][0], nxt[k][1]):
                     return None, False
                 return nxt[k].copy(), True
 
@@ -1589,6 +1901,15 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                 p, zz[k] = try_lock(
                     k, centre, min(recover_pad, pad + 2 * int(n_un[k])),
                     relock_thr)
+                if p is None and n_un[k] >= hunt_after:
+                    # It has been gone a while, and the cell has been
+                    # moving all that time, so where it went under the
+                    # probe is no guide. Look for it over the whole
+                    # cell instead.
+                    p, z = hunt_on_cell(k)
+                    if p is not None:
+                        zz[k] = z
+                        hunted.append((int(frame_idx), int(k)))
                 if p is not None:
                     out[k] = p
                     st[k] = ANCH
@@ -1640,6 +1961,7 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
                                     * closure
                     n_un[k] = 0
                     n_free[k] = 0
+                    went[k] = 0.0
                     span_a[k] = None
                     delta[k] = None
                     continue
@@ -1696,6 +2018,7 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
             seen_at.append(np.where(np.isfinite(shown), shown,
                                     1.0).astype(np.float32))
             prev8 = gray8
+            prev_cell = cm
         bad = list(cap.bad_frames)
     finally:
         cap.release()
@@ -1712,6 +2035,14 @@ def track_points_ref(video_path, points_xy, start_frame=0, end_frame=None,
         "window_size": int(2 * r + 1),
         "gentle": False,
         "method": "ref",
+        # frames where a marker was found again somewhere else on the
+        # cell, after the cell had moved out from under the probe
+        "hunted": hunted,
+        # frames each marker spent being carried by the cell's own
+        # motion, its own area not being findable
+        "carried": np.asarray(carried, dtype=int),
+        # frames in which no cell could be made out at all
+        "no_cell": int(no_cell),
         "lock": lock_arr,
         "zncc": np.array(scores, dtype=np.float32),
         # how much of each tracking area was still showing the cell:
@@ -1894,11 +2225,101 @@ def quality_report(result):
             + ", ".join(f"{labels[k]} from frame {first[k]}"
                         for k in sorted(first))
             + ". Positions after that may be offset; check them.")
+    carried = np.asarray(result.get("carried")
+                         if result.get("carried") is not None else [], int)
+    if carried.size == K and carried.max(initial=0) > 0:
+        n = lock.shape[0]
+        bad_ones = [k for k in range(K)
+                    if carried[k] >= max(3, 0.02 * n)]
+        if bad_ones:
+            warn.append(
+                "Lost its own area under the probe and was carried by the "
+                "cell's own movement instead: "
+                + ", ".join(f"{labels[k]} for {carried[k]} frame(s)"
+                            for k in bad_ones)
+                + ". Those stretches follow the whole cell, not that exact "
+                  "spot on it, so treat them as the cell's movement and "
+                  "check them on the video.")
+    hunted = result.get("hunted") or []
+    if hunted:
+        who = sorted({int(k) for _f, k in hunted})
+        warn.append(
+            "Found again elsewhere on the cell after the probe uncovered "
+            "it: " + ", ".join(labels[k] for k in who)
+            + ". Check it went back to the right spot.")
+    if int(result.get("no_cell") or 0) > 0.5 * lock.shape[0]:
+        warn.append(
+            "No cell could be made out in most frames, so a marker that "
+            "went under the probe had nothing to be carried by. Check the "
+            "focus and the lighting, or track a clearer stretch.")
     bad = result.get("bad_frames") or []
     if bad:
         warn.append(f"{len(bad)} frame(s) could not be decoded and repeat "
                     "the frame before them.")
     return warn, summary
+
+
+def under_probe_runs(result, least=3):
+    """
+    The stretches where a marker lost its own area, one entry each.
+
+    This is what to look at when a reading seems off: during these the
+    marker was not found where it was put, it was carried — by the other
+    markers, or by the cell's own movement — so it followed the cell
+    rather than that exact spot on it. Re-tracking by hand from the
+    frame it came out again is what fixes a stretch that went wrong.
+
+    -> [{marker, label, from_frame, to_frame, from_s, to_s, seconds,
+         frames, carried, covered, why}], soonest first. ``least`` drops
+    stretches shorter than that many frames, which are ordinary noise.
+    """
+    if not result or result.get("method") != "ref":
+        return []
+    lock = np.asarray(result.get("lock"))
+    if lock.ndim != 2 or lock.shape[0] == 0:
+        return []
+    frames = np.asarray(result.get("frames"), dtype=int)
+    fps = float(result.get("fps") or DEFAULT_FPS) or DEFAULT_FPS
+    start = int(result.get("start_frame", frames[0] if frames.size else 0))
+    seen = np.asarray(result.get("showing")
+                      if result.get("showing") is not None
+                      else np.ones(lock.shape, np.float32), dtype=float)
+    if seen.shape != lock.shape:
+        seen = np.ones(lock.shape, dtype=float)
+    n, K = lock.shape
+    labels = list(POINT_LABELS) + [f"P{i + 1}"
+                                   for i in range(len(POINT_LABELS), K)]
+    out = []
+    for k in range(K):
+        held = (lock[:, k] != ANCHORED) & (lock[:, k] != REANCHORED)
+        i = 0
+        while i < n:
+            if not held[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and held[j + 1]:
+                j += 1
+            if j - i + 1 >= int(least):
+                part = seen[i:j + 1, k]
+                part = part[np.isfinite(part)]
+                covered = float(np.nanmin(part)) if part.size else float("nan")
+                gone = int(np.sum(lock[i:j + 1, k] == LOST))
+                out.append({
+                    "marker": int(k), "label": labels[k],
+                    "from_frame": int(frames[i]), "to_frame": int(frames[j]),
+                    "from_s": float((frames[i] - start) / fps),
+                    "to_s": float((frames[j] - start) / fps),
+                    "seconds": float((frames[j] - frames[i] + 1) / fps),
+                    "frames": int(j - i + 1),
+                    "covered": covered, "lost": gone,
+                    "why": ("the probe was over it"
+                            if np.isfinite(covered)
+                            and covered < OCCLUDE_COVERED
+                            else "its area could not be made out")})
+            i = j + 1
+    out.sort(key=lambda d: (d["from_frame"], d["marker"]))
+    return out
 
 
 # ------------------------------------------------- keeping the cell whole ---
