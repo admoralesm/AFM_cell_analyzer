@@ -14740,11 +14740,75 @@ def auto_overlay(res, row=None, picture=None):
     return cv.cvtColor(image, cv.COLOR_BGR2RGB)
 
 
+def au_covered_box(res, t):
+    """
+    🩻 The stretches where the probe was over the cell.
+
+    The length is read from where the cell's two ends are. Once the
+    probe is over one of them, that end's reading is the probe's edge
+    and the "length" it gives wanders by a few per cent a frame — which
+    the contraction finder will happily call beats. Those frames are
+    set aside instead: nothing is measured in them, nothing is counted
+    in them, and they are said out loud here rather than left looking
+    like a noisy patch of real data.
+    """
+    runs = au_covered_runs(t, res.get("covered"))
+    if not runs:
+        return
+    share = float(res.get("covered_frac") or 0.0)
+    cut = float(res.get("covered_cut") or 0.0)
+    worst = max(b - a for a, b in runs)
+    st.warning(
+        f"🩻 The probe was over the cell for {share:.0%} of this "
+        f"recording — {len(runs)} stretch(es), the longest {worst:.1f} s. "
+        "Those frames are left out: the length is not read there and no "
+        "contraction is counted there, because what the ends do under "
+        "the probe is the probe's edge moving, not the cell's. "
+        f"Everything reported is from the other {1 - share:.0%}.",
+        icon="🩻")
+    with st.expander(f"🩻 When, exactly ({len(runs)} stretch(es))"):
+        st.dataframe(pd.DataFrame([
+            {"From (s)": round(a, 2), "To (s)": round(b, 2),
+             "For (s)": round(b - a, 2)} for a, b in runs],
+        ), hide_index=True, **STRETCH)
+        st.caption(
+            f"A frame counts as covered once more than {cut:.0%} of the "
+            "cell's area is under the probe. To measure through a "
+            "compression on purpose rather than set it aside, track the "
+            "markers instead (they are carried by the cell's own "
+            "movement under the probe) and send their length to the "
+            "analysis from 📤 above.")
+
+
+def au_covered_runs(t, covered):
+    """The stretches of time the probe was over the cell, as (from, to)
+    in seconds. Nothing was measured in them, so they are drawn and
+    listed rather than left to look like a quiet patch of data."""
+    if covered is None:
+        return []
+    c = np.asarray(covered, dtype=bool).reshape(-1)
+    t = np.asarray(t, dtype=float).reshape(-1)
+    if c.size != t.size or not c.any():
+        return []
+    edges = np.flatnonzero(np.diff(np.r_[0, c.astype(int), 0]))
+    return [(float(t[a]), float(t[min(b, t.size - 1)]))
+            for a, b in zip(edges[::2], edges[1::2])]
+
+
 def auto_trace_figure(t, series, y_title, events=None, zero=False,
-                      removed=()):
+                      removed=(), covered=None):
     """One or more traces over time, contractions shaded: pink as found,
-    green where added by hand, a faint grey where taken out by hand."""
+    green where added by hand, a faint grey where taken out by hand.
+    ``covered``: the frames the probe was over the cell, drawn as a grey
+    band, because nothing in them was measured."""
     figure = go.Figure()
+    for a, b in au_covered_runs(t, covered):
+        figure.add_vrect(x0=a, x1=b, fillcolor="#6b7280", opacity=0.13,
+                         line_width=0, layer="below",
+                         annotation_text="probe over the cell",
+                         annotation_position="top left",
+                         annotation=dict(font=dict(size=10,
+                                                   color="#6b7280")))
     for values, name, colour, dash in series:
         figure.add_trace(go.Scatter(
             x=t, y=values, mode="lines", name=name,
@@ -15025,7 +15089,8 @@ def auto_results_panel(res):
         video_chart(auto_trace_figure(
             t, [(res["length_pct"], "length change", "#4363D8", None),
                 (res["baseline_pct"], "running baseline", "#999999", "dot")],
-            "Cell length change (%)", events, removed=gone),
+            "Cell length change (%)", events, removed=gone,
+            covered=res.get("covered")),
             on_pick=pick, **STRETCH)
         st.caption(
             f"Each end of the cell is followed on its own and the length "
@@ -15034,6 +15099,7 @@ def auto_results_panel(res):
             f"{res['event_thr_pct']:.2f} % (here {res['noise_pct']:.3f} % "
             f"is the trace's own noise); shaded bands are the contractions "
             f"found.")
+        au_covered_box(res, t)
     elif view == "Shortening speed":
         na, nb = res["end_names"]
         video_chart(auto_trace_figure(
