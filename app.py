@@ -674,7 +674,8 @@ def _current(module, *needed):
 COMPANION_NEEDS = {
     "auto_analysis.py": ("AutoCellAnalysis.edit_events",
                          "AutoCellAnalysis.event_under",
-                         "AutoCellAnalysis.event_span"),
+                         "AutoCellAnalysis.event_span",
+                         "OFFERED_TRACES", "offered_traces"),
     "stack_compare.py": ("_extreme_near", "peak_analysis", "flat_top",
                          "flat_top_continuation", "baseline_through",
                          "baseline_typed", "EXTEND_DASHES",
@@ -14367,6 +14368,191 @@ def auto_summary_stats(res, sp, unit, k):
     return stats
 
 
+def mt_traces(result, held, microns):
+    """What the marker tracking measured, as {name: (time s, values,
+    unit)}: the distance between each pair of markers — the cell's own
+    length between two fiducials — the area they enclose, and how far
+    the group has moved."""
+    frames = np.asarray(result["frames"])
+    fps = float(result["fps"]) or ct.DEFAULT_FPS
+    start = int(result["start_frame"])
+    t = (frames - start) / fps
+    scale = float(microns) if microns else 1.0
+    unit = "µm" if microns else "px"
+    held = np.asarray(held, float)
+    K = held.shape[1]
+    labels = [ct.POINT_LABELS[i % len(ct.POINT_LABELS)] for i in range(K)]
+    out = {}
+    for a in range(K):
+        for b in range(a + 1, K):
+            d = np.hypot(held[:, a, 0] - held[:, b, 0],
+                         held[:, a, 1] - held[:, b, 1]) * scale
+            if np.isfinite(d).any():
+                out[f"Length {labels[a]}–{labels[b]} ({unit})"] = (
+                    t, d, unit)
+    middle = ct.centroid(held)
+    out[f"How far the cell has moved ({unit})"] = (
+        t, ct.displacement(middle) * scale, unit)
+    out[f"Speed of the cell ({unit}/s)"] = (
+        t, ct.speeds(middle.reshape(-1, 1, 2), fps,
+                     gentle=bool(result.get("gentle")))[:, 0] * scale,
+        f"{unit}/s")
+    if K >= 3:
+        out[f"Area between the markers ({unit}²)"] = (
+            t, ct.quad_area(held) * scale * scale, f"{unit}²")
+    return out
+
+
+def mt_send_box(result, held, microns, stem):
+    """
+    📤 What the markers measured, sent to the analysis tabs.
+
+    The distance between two markers is the cell's own length between
+    them, frame by frame. Handed over, it is a recording like a force
+    trace: its peaks counted, its beats averaged, Shapiro-Wilk on how
+    they scatter, one cell put against another.
+    """
+    s = st.session_state
+    traces = mt_traces(result, held, microns)
+    if not traces:
+        return
+    names = list(traces)
+    with st.expander("📤 Send what the markers measured to the analysis"):
+        st.caption(
+            "The distance between two markers is the cell's length "
+            "between them. Sent across, 💓 Beat analysis counts its "
+            "peaks, averages the beats and tests with Shapiro-Wilk "
+            "whether they scatter in the ordinary way, and 📚 Stack & "
+            "compare puts it beside another cell. Any stretch listed "
+            "under 🩻 Under the probe above is the cell's movement "
+            "rather than that spot's, so check those before quoting it.")
+        if s.get("mt_send_what") not in names:
+            s["mt_send_what"] = names[0]
+        c1, c2 = st.columns([2, 2])
+        c1.selectbox("Which reading", names, key="mt_send_what")
+        t, v, shown = traces[str(s["mt_send_what"])]
+        base = f"{stem} {str(s['mt_send_what']).split(' (')[0].lower()}"
+        if str(s.get("_mt_send_auto") or "") != base:
+            s["mt_send_name"] = base
+            s["_mt_send_auto"] = base
+        c2.text_input("Call it", key="mt_send_name")
+        name = str(s.get("mt_send_name") or base).strip() or base
+        ok = np.isfinite(t) & np.isfinite(v)
+        if int(ok.sum()) < 3:
+            st.caption("Too few frames in this reading to send.")
+            return
+        frame = pd.DataFrame({"Time (s)": t[ok],
+                              str(s["mt_send_what"]): v[ok]})
+        held_frac = float(np.mean(
+            (np.asarray(result["status"]).sum(axis=1) <
+             np.asarray(result["status"]).shape[1])[ok]))
+        if held_frac > 0:
+            st.caption(f"On {held_frac:.0%} of these frames at least one "
+                       "marker was carried rather than found. 🩻 Under "
+                       "the probe above says when.")
+        stats = [("Frames", int(ok.sum())),
+                 ("Over (s)", round(float(t[ok].max() - t[ok].min()), 3)),
+                 (f"Median ({shown})", round(float(np.median(v[ok])), 4)),
+                 ("Carried on", f"{held_frac:.0%} of frames")]
+        meta = file_meta(file=str(st.session_state.get("video_path") or ""),
+                         y_unit=shown, channel="markers")
+        b1, b2, b3 = st.columns(3)
+        went = None
+        if b1.button("💓 To beat analysis", key="mtb_tobeats", **STRETCH):
+            send_to_analysis(name, frame, source="the markers on the video",
+                             stats=stats, zero_mode="As in the file",
+                             meta=meta)
+            went = "💓 Beat analysis"
+        if b2.button("📚 To stack & compare", key="mtb_tostack", **STRETCH):
+            send_to_stack(name, frame, source="the markers on the video",
+                          stats=stats, zero_mode="As in the file", meta=meta)
+            went = "📚 Stack & compare"
+        if b3.button("🔗 To series", key="mtb_toseries", **STRETCH):
+            send_to_series(name, frame, source="the markers on the video",
+                           stats=stats, zero_mode="As in the file", meta=meta)
+            went = "🔗 Series"
+        if went:
+            s["_mt_send_note"] = f"✅ “{name}” sent to {went}."
+            app_rerun_here()
+        note = s.pop("_mt_send_note", None)
+        if note:
+            st.success(note)
+
+
+def mt_go_to_frame(frame_no, marker=None):
+    """Take the viewer to a frame, ready to reposition a marker there.
+    A callback, because the frame's own slider is drawn later in the
+    run and its value cannot be set once it exists."""
+    s = st.session_state
+    s["vw_frame"] = int(frame_no)
+    s["vs_mode"] = MENU_CORRECT
+    if marker:
+        s["vs_ctarget"] = str(marker)
+    s.pop("mt_cedit", None)
+
+
+def mt_under_probe_box(result):
+    """
+    🩻 When the cell went under the probe.
+
+    During these stretches the marker was not found where it was put; it
+    was carried, by the other markers or by the cell's own movement, so
+    it followed the cell rather than that exact spot on it. Knowing
+    which stretches they are is the whole point: a reading taken over
+    one of them means something slightly different from the rest, and
+    the ones that went wrong are fixed by placing the marker again at
+    the frame it came out and re-tracking.
+    """
+    s = st.session_state
+    runs = ct.under_probe_runs(result)
+    if not runs:
+        return
+    worst = max(r["seconds"] for r in runs)
+    with st.expander(f"🩻 Under the probe · {len(runs)} stretch(es), "
+                     f"longest {worst:.2f} s", expanded=worst >= 1.0):
+        st.caption(
+            "A marker's own area could not be found on these frames, so "
+            "it was carried: by the other markers where enough of them "
+            "were anchored, otherwise by how far the cell itself moved. "
+            "Those positions follow the whole cell, not that exact spot "
+            "on it. If one looks wrong on the video, go to the frame it "
+            "came out again, drag the marker back onto its spot, save a "
+            "keyframe and re-track: the offset is then spread over the "
+            "stretch instead of left in the numbers.")
+        frame = pd.DataFrame([
+            {"Marker": r["label"],
+             "From (s)": round(r["from_s"], 2),
+             "To (s)": round(r["to_s"], 2),
+             "For (s)": round(r["seconds"], 2),
+             "Frames": r["frames"],
+             "Least showing": (float(r["covered"])
+                               if np.isfinite(r["covered"]) else None),
+             "Why": r["why"]} for r in runs])
+        st.dataframe(frame, hide_index=True, **STRETCH, column_config={
+            "Least showing": st.column_config.ProgressColumn(
+                format="%.0f%%", min_value=0.0, max_value=1.0,
+                help="How much of the marker's area was still showing "
+                     "the cell at the worst of it."),
+            "For (s)": st.column_config.NumberColumn(format="%.2f")})
+        names = [f"{r['label']} · {r['from_s']:.2f}–{r['to_s']:.2f} s"
+                 for r in runs]
+        g1, g2 = st.columns([3, 2], vertical_alignment="bottom")
+        if s.get("mt_uprun") not in names:
+            s["mt_uprun"] = names[0]
+        g1.selectbox("Go to the frame it came out of", names, key="mt_uprun",
+                     help="The first frame after the stretch, where the "
+                          "marker should be back on its own spot. Put it "
+                          "there by hand, save a keyframe and re-track.")
+        pick = runs[names.index(str(s["mt_uprun"]))]
+        after = int(pick["to_frame"]) + 1
+        g2.button(f"🎯 Go to frame {after}", key="mtb_upgo", **STRETCH,
+                  on_click=mt_go_to_frame, args=(after, pick["label"]),
+                  help="Moves the viewer there and switches to "
+                       "repositioning that marker. Drag it back onto its "
+                       "spot, press ✅ Keyframe, then 🔁 Re-track: the "
+                       "offset is spread back over the stretch.")
+
+
 def motion_results_panel(result, held, microns):
     """The readings: what moved, how fast, and how much of it was measured."""
     fps = float(result["fps"])
@@ -14396,6 +14582,9 @@ def motion_results_panel(result, held, microns):
     m4.metric("Markers measured",
               f"{100.0 * (total - lost) / max(total, 1):.0f} %")
     anchored = result.get("method") == "ref"
+    if anchored:
+        mt_under_probe_box(result)
+    mt_send_box(result, held, microns, stem)
     if anchored:
         warnings, summary = ct.quality_report(result)
         st.caption(f"Area-anchored tracker (v1.7), r = "
@@ -14898,6 +15087,7 @@ def auto_results_panel(res):
                 f"💾 {name}", data=data, file_name=name,
                 mime="text/csv" if name.endswith(".csv") else "text/plain",
                 key=f"au_dl_{name.rsplit('_', 1)[-1]}", **STRETCH)
+    au_send_box(res, sp, unit, stem)
     with st.expander("🔬 How the automatic analysis works, with this "
                      "video's numbers"):
         for kind, text in A.method_text(
@@ -14911,6 +15101,124 @@ def auto_results_panel(res):
                             unsafe_allow_html=True)
             else:
                 st.markdown(text)
+
+
+def au_send_box(res, sp, unit, stem):
+    """
+    📤 The video's own measurements sent to the analysis tabs.
+
+    The length the video reads is a recording like any other: a number
+    against time. Sent across, it gets the same treatment as a force
+    trace — peaks counted one by one, beats averaged, a comparison
+    against another cell, Shapiro-Wilk on how its peaks scatter. That is
+    what makes a video measurement usable as data rather than a picture.
+    """
+    s = st.session_state
+    traces = aa.offered_traces(res, sp, unit)
+    if not traces:
+        return
+    names = list(traces)
+    with st.expander("📤 Send what the video measured to the analysis",
+                     expanded=False):
+        st.caption(
+            "The video's own readings, as a recording the analysis tabs "
+            "can work on: 💓 Beat analysis counts their peaks, averages "
+            "the beats and tests with Shapiro-Wilk whether they scatter "
+            "in the ordinary way; 📚 Stack & compare puts one cell "
+            "against another. The time is the video's own, from the "
+            "start of the analysed range.")
+        if s.get("au_send_what") not in names:
+            s["au_send_what"] = names[0]
+        c1, c2 = st.columns([2, 2])
+        c1.selectbox("Which reading", names, key="au_send_what")
+        t, v, shown = traces[str(s["au_send_what"])]
+        base = f"{stem} {str(s['au_send_what']).split(' (')[0].lower()}"
+        s.setdefault("au_send_name", base)
+        if str(s.get("_au_send_auto") or "") != base:
+            s["au_send_name"] = base
+            s["_au_send_auto"] = base
+        c2.text_input("Call it", key="au_send_name")
+        name = str(s.get("au_send_name") or base).strip() or base
+        ok = np.isfinite(t) & np.isfinite(v)
+        frame = pd.DataFrame({"Time (s)": t[ok],
+                              str(s["au_send_what"]): v[ok]})
+        au_normal_note(res, sp, v[ok], shown)
+        if frame.shape[0] < 3:
+            st.caption("Too few frames in this reading to send.")
+            return
+        meta = file_meta(file=str(res.get("video_path") or ""),
+                         y_unit=shown, channel="video")
+        stats = [("Frames", int(frame.shape[0])),
+                 ("Over (s)", round(float(t[ok].max() - t[ok].min()), 3)),
+                 (f"Median ({shown})", round(float(np.median(v[ok])), 4)),
+                 ("Contractions found", int(res.get("n_events") or 0))]
+        b1, b2, b3 = st.columns(3)
+        went = None
+        if b1.button("💓 To beat analysis", key="aub_tobeats", **STRETCH,
+                     help="As a new recording there: its peaks one by "
+                          "one, the average beat, and Shapiro-Wilk on "
+                          "whether they scatter in the ordinary way."):
+            send_to_analysis(name, frame, source="the video", stats=stats,
+                             zero_mode="As in the file", meta=meta)
+            went = "💓 Beat analysis"
+        if b2.button("📚 To stack & compare", key="aub_tostack", **STRETCH,
+                     help="As a file there, to put beside another cell "
+                          "or another time of this one."):
+            send_to_stack(name, frame, source="the video", stats=stats,
+                          zero_mode="As in the file", meta=meta)
+            went = "📚 Stack & compare"
+        if b3.button("🔗 To series", key="aub_toseries", **STRETCH,
+                     help="As one line of a series graph."):
+            send_to_series(name, frame, source="the video", stats=stats,
+                           zero_mode="As in the file", meta=meta)
+            went = "🔗 Series"
+        if went:
+            s["_au_send_note"] = f"✅ “{name}” sent to {went}."
+            app_rerun_here()
+        note = s.pop("_au_send_note", None)
+        if note:
+            st.success(note)
+
+
+def au_normal_note(res, sp, values, unit):
+    """
+    📊 Whether this reading's contractions scatter in the ordinary way.
+
+    It decides what to report: a mean ± SD says what it usually says
+    only when they do, and when they do not the median and the
+    quartiles are the honest summary. The test is Shapiro-Wilk, the
+    same one 💓 Beat analysis uses, run here on the size of each
+    contraction the video found.
+    """
+    if bta is None:
+        return
+    events = list(res.get("events") or [])
+    amps = np.asarray([float(e.get("amp_pct", np.nan)) for e in events],
+                      float)
+    amps = amps[np.isfinite(amps)]
+    what = "contraction size (%)"
+    if amps.size < int(getattr(bta, "SHAPIRO_LEAST", 3)):
+        amps = np.asarray(values, float)
+        what = f"every frame's reading ({unit})"
+    got = bta.normality(amps)
+    if not got:
+        st.caption("Too few contractions to test how they scatter.")
+        return
+    lean = float(got.get("skew") or 0.0)
+    which = ("leaning to the high side" if lean > 0.5 else
+             "leaning to the low side" if lean < -0.5 else "fairly even")
+    if got.get("ordinary"):
+        verdict = ("scatters about one middle in the ordinary way, so a "
+                   "mean ± SD of it says what it usually says")
+    else:
+        verdict = ("does not scatter in the ordinary way, so report its "
+                   "median and quartiles rather than a mean ± SD, and "
+                   "look for two kinds of contraction, a drift through "
+                   "the recording, or a few far out")
+    st.caption(
+        f"📊 Shapiro-Wilk on {what}, {got['n']} of them: W = "
+        f"{got['W']:.3f}, p = {got['p']:.3g}, {which}. It {verdict}."
+        + (f" ({got['note']})" if got.get("note") else ""))
 
 
 def outline_edit(points, click, mode, picked=None):
@@ -15235,6 +15543,53 @@ def auto_panel(path, details):
 
 
 
+def mt_warn_on_probe(frame_bgr, seeds, radius, contrast=1.0):
+    """
+    🔎 Say so now if a marker is being put on the probe.
+
+    A marker placed on the probe tracks the probe: its reference holds
+    the probe's hard rim, which the match likes better than the cell's
+    soft edge, so when the cell slides away the marker stays behind on
+    the probe over empty dish. The tracker recovers from this, but a
+    marker a little further onto the cell never needs to, and it costs
+    nothing to say so before a whole run is spent.
+    """
+    try:
+        gray = ct.gray_for_lk(frame_bgr, float(contrast))
+        probe = ct.probe_mask(gray)
+        if probe is None:
+            return
+        cells = ct.cell_mask(gray, probe=probe)
+        pf = probe.astype(np.float32)
+        cf = None if cells is None else cells.astype(np.float32)
+        on_probe = []
+        for k, (x, y) in enumerate(np.asarray(seeds, float)):
+            ref = ct.RefPatch(gray.astype(np.float32), float(x), float(y),
+                              int(radius))
+            if not ref.ok:
+                continue
+            share = float(np.clip(
+                (ref.w * np.clip(ref._grab(pf, x, y), 0.0, 1.0)).sum()
+                / ref.wsum, 0.0, 1.0))
+            here = ct.on_cell(ref, cf, x, y)
+            if share >= 0.5 and (here is None or here < 0.3):
+                on_probe.append((k, share))
+        if not on_probe:
+            return
+        names = ", ".join(
+            f"{ct.POINT_LABELS[k] if k < len(ct.POINT_LABELS) else f'P{k+1}'}"
+            f" ({100 * s:.0f} % probe)" for k, s in on_probe)
+        st.warning(
+            f"{names} sits mostly on the probe rather than on the cell. "
+            "It will be tracked, and if the cell slides out from under "
+            "the probe it is carried by the cell's own movement — but a "
+            "spot a little further onto the cell, on a corner or a "
+            "marking, is tracked far more closely. Worth moving before "
+            "you rely on it.", icon="🔎")
+    except Exception:
+        return
+
+
 def motion_track(path, frame_bgr, markers, start_frame, end_frame,
                  area_anchored, corrections, signature):
     """Track the four corners (and apply any corrections), store it."""
@@ -15259,6 +15614,7 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
         return False
 
     radius = int(st.session_state.get("mt_radius", 15))
+    mt_warn_on_probe(frame_bgr, seeds, radius, contrast)
     try:
         if corrections:
             # Corrections always use the area-anchored tracker: each one
