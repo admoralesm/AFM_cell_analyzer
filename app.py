@@ -699,6 +699,8 @@ COMPANION_NEEDS = {
                          "stretched_shape", "beat_timings", "worst_timing",
                          "beat_marks", "MARKS", "MARK_OF",
                          "beat_segments", "SEGMENTS", "busy_part",
+                         "normality", "normality_word", "skewness",
+                         "SHAPIRO_P", "SHAPIRO_LEAST",
                          "classify_rhythm", "rhythm_numbers", "RHYTHMS",
                          "RHYTHM_COLOURS", "RHYTHM_DEFAULTS", "beat_time",
                          "usual_interval", "mean_shape", "align_at",
@@ -715,7 +717,8 @@ COMPANION_NEEDS = {
                         "clean", "step_of", "motion_peaks",
                         "compression_phases", "phase_on_force",
                         "phase_summary", "PHASES", "smooth",
-                        "resting_level"),
+                        "resting_level", "match_score", "suggest_pairs",
+                        "beat_rate", "MATCH_GOOD", "MATCH_MAYBE"),
 }
 aa = _current(aa, *COMPANION_NEEDS["auto_analysis.py"])
 sc = _current(sc, *COMPANION_NEEDS["stack_compare.py"])
@@ -10258,8 +10261,10 @@ def stage_result():
     result = st.session_state.get("mt_result")
     if result is None:
         return None, None
-    held, _ = ct.settle(result, follow_under_probe=bool(
-        st.session_state.get("mt_follow", True)))
+    held, _ = ct.settle(
+        result,
+        follow_under_probe=bool(st.session_state.get("mt_follow", True)),
+        free_stuck=bool(st.session_state.get("mt_unstick", True)))
     return result, held
 
 
@@ -29567,6 +29572,24 @@ with tab_motion:
                                      "motion. Off, it freezes where it was last "
                                      "seen, which reads as the cell stopping.")
                             st.checkbox(
+                                "Let go of the probe", key="mt_unstick",
+                                value=st.session_state.get("mt_unstick",
+                                                           True),
+                                help="The probe is a hard, high-contrast "
+                                     "edge that sits perfectly still, so a "
+                                     "marker can lock onto it with a "
+                                     "better match than it ever had on the "
+                                     "cell, and then stop moving while the "
+                                     "cell goes on beating. Nothing else "
+                                     "calls that lost, because it is being "
+                                     "found. This spots a marker that has "
+                                     "stopped moving with the others while "
+                                     "they are plainly moving, and carries "
+                                     "it by their motion instead — so the "
+                                     "length is still measured from where "
+                                     "the marker would have been, not from "
+                                     "where the probe is.")
+                            st.checkbox(
                                 "Snap the picks onto corners", key="mt_subpix",
                                 help="Moves each pick to the nearest corner to "
                                      "sub-pixel accuracy before tracking. A click "
@@ -29624,7 +29647,9 @@ with tab_motion:
                         held, _fixed = ct.settle(
                             result,
                             follow_under_probe=bool(
-                                st.session_state.get("mt_follow", True)))
+                                st.session_state.get("mt_follow", True)),
+                            free_stuck=bool(
+                                st.session_state.get("mt_unstick", True)))
                         st.markdown("**5 · What the corners did**")
                         if st.session_state.get("mt_signature") != signature:
                             st.warning(
@@ -41341,6 +41366,7 @@ def bt_results(sid, got):
     bt_integration(sid, got)
     app_fragment(bt_one_beat_box)(sid, got)
     app_fragment(bt_mean_beat_box)(sid, got)
+    app_fragment(bt_normal_box)(sid, got)
     st.markdown("#### 💓 Each beat")  # (📋 Results above)
     # blank where a beat has no such peak (the CSV keeps them empty too);
     # untick Keep to remove a beat's peaks
@@ -42723,6 +42749,102 @@ def bt_sum_metric(col, title, got, *starts, help=None):
     said = bt_neat(value) + (f" ± {bt_neat(sd)}" if sd else "")
     col.metric(title, f"{said} {unit}".strip(), help=help)
     return True
+
+
+def bt_normal_box(sid, got):
+    """
+    📊 Are the beats alike? Shapiro-Wilk over each per-beat measure, so
+    that whoever is about to quote a mean ± SD can see first whether the
+    beats scatter about one middle in the ordinary way — and, where they
+    do not, is given the median and the quartiles instead.
+    """
+    s = st.session_state
+    beats, _some_out = bt_mean_beats(sid, got)
+    with st.container(border=True):
+        st.markdown("#### 📊 Are the beats alike?")
+        table, units = bt_peak_frame(got, got.get("name") or "")
+        if table is None or getattr(table, "empty", True):
+            st.caption("No per-beat measures to test yet.")
+            return
+        if len(beats) != len(table):
+            st.caption(f"Over all {len(table)} beats of the recording. "
+                       "(The average beat above may be using fewer.)")
+        s.setdefault(f"bt_nm_p_{sid}", bta.SHAPIRO_P)
+        c1, c2 = st.columns([1.2, 3], vertical_alignment="center")
+        c1.selectbox("p below which they are not alike", (0.10, 0.05, 0.01),
+                     key=f"bt_nm_p_{sid}", format_func=lambda v: f"{v:g}",
+                     help="The usual line is 0.05. A smaller one asks for "
+                          "stronger evidence before saying the beats do "
+                          "not scatter in the ordinary way.")
+        line = float(s.get(f"bt_nm_p_{sid}") or bta.SHAPIRO_P)
+        rows, notes = [], []
+        for label, _start, _bare in BT_PEAK_MEASURES:
+            if label not in table.columns or label == "When it happened":
+                continue
+            got_one = bta.normality(table[label], p_line=line)
+            if not got_one or got_one.get("W") is None:
+                continue
+            unit = units.get(label, "")
+            rows.append({
+                "Measure": label + (f" ({unit})" if unit else ""),
+                "Beats": got_one["n"], "W": got_one["W"], "p": got_one["p"],
+                "Alike": bool(got_one["ordinary"]),
+                "Mean": got_one["mean"], "SD": got_one["sd"],
+                "Median": got_one["median"],
+                "Q1": got_one["q1"], "Q3": got_one["q3"],
+                "Leans": got_one["skew"]})
+            if not got_one["ordinary"]:
+                notes.append((label, got_one))
+        if not rows:
+            st.caption("Nothing testable: at least three beats with a "
+                       "measure are needed.")
+            return
+        c2.caption(f"Shapiro-Wilk over {rows[0]['Beats']} beats. ✓ in "
+                   "**Alike** means the mean ± SD beside it says what it "
+                   "usually says; ✗ means report the median and the "
+                   "quartiles instead.")
+        frame = pd.DataFrame(rows)
+        st.dataframe(
+            frame, hide_index=True, **STRETCH,
+            column_config={
+                "Alike": st.column_config.CheckboxColumn(
+                    help="Do the beats scatter about one middle in the "
+                         "ordinary way?"),
+                "W": st.column_config.NumberColumn(
+                    format="%.3f", help="1 is exactly that pattern."),
+                "p": st.column_config.NumberColumn(format="%.3g"),
+                "Leans": st.column_config.NumberColumn(
+                    format="%.2f",
+                    help="Which way the values lean: 0 even, above 0 a "
+                         "tail to the high side, below 0 to the low."),
+                **{c: st.column_config.NumberColumn(format="%.4g")
+                   for c in ("Mean", "SD", "Median", "Q1", "Q3")}})
+        if notes:
+            worst = min(notes, key=lambda r: r[1]["p"])
+            st.warning(
+                f"**{worst[0]}** is the furthest from the ordinary "
+                f"pattern (p = {worst[1]['p']:.3g}, "
+                f"{'leaning high' if worst[1]['skew'] > 0.5 else 'leaning low' if worst[1]['skew'] < -0.5 else 'fairly even'}). "
+                f"{len(notes)} of {len(rows)} measures are like this. "
+                "Worth looking at the recording for two kinds of beat, a "
+                "drift over it, or a few beats far out — 📈 the peak-by-"
+                "peak plot shows all three at a glance.", icon="📊")
+        else:
+            st.success("Every measure scatters about one middle in the "
+                       "ordinary way, so the means and SDs above and in "
+                       "the tables say what they usually say.", icon="✓")
+        pick = [r["Measure"] for r in rows]
+        s.setdefault(f"bt_nm_one_{sid}", pick[0])
+        if s.get(f"bt_nm_one_{sid}") not in pick:
+            s[f"bt_nm_one_{sid}"] = pick[0]
+        st.selectbox("In words, for", pick, key=f"bt_nm_one_{sid}")
+        chosen = str(s.get(f"bt_nm_one_{sid}"))
+        label = chosen.rsplit(" (", 1)[0] if " (" in chosen else chosen
+        said = bta.normality(table[label], p_line=line) \
+            if label in table.columns else None
+        if said:
+            st.caption(bta.normality_word(said)
+                       + (f" ({said['note']})" if said.get("note") else ""))
 
 
 def bt_mean_beats(sid, got):
@@ -44718,6 +44840,203 @@ def fm_3d_figure(tf, f, tm, m, offset, rows, yu, mu, mode=FM_3D[0],
     return figure
 
 
+def fm_suggest_box(tm, m, picked):
+    """
+    🔎 Which recording does this video go with? Every force recording
+    loaded in this session laid against the video, and the ones that
+    line up offered in order — so the pairing is read off the
+    recordings themselves rather than remembered.
+    """
+    s = st.session_state
+    sets = s.get("_bt_sets") or {}
+    with st.container(border=True):
+        st.markdown("#### 🔎 Which recording does this video go with?")
+        if len(sets) < 2:
+            st.caption("Load more than one recording in 💓 Beat analysis "
+                       "and this will lay the video against each of them "
+                       "and say which it belongs with.")
+            return
+        if not st.button("🔎 Lay the video against each recording",
+                         key="fmb_sug", type="primary", **STRETCH):
+            prev = s.get("_fm_suggested")
+            if not prev:
+                st.caption(f"{len(sets)} recordings are loaded. Each will "
+                           "be laid against the video at every shift, and "
+                           "the one that agrees best is the one it was "
+                           "taken with.")
+                return
+        else:
+            got = []
+            for sid, one in sets.items():
+                frame = one.get("frame")
+                if frame is None or getattr(frame, "empty", True) \
+                        or frame.shape[1] < 2:
+                    continue
+                tf = pd.to_numeric(frame.iloc[:, 0],
+                                   errors="coerce").to_numpy(float)
+                f = pd.to_numeric(frame.iloc[:, 1],
+                                  errors="coerce").to_numpy(float)
+                score = fmo.match_score(tf, f, np.asarray(tm, float),
+                                        np.asarray(m, float))
+                if score:
+                    got.append(dict(score, name=str(one.get("name") or sid),
+                                    sid=str(sid)))
+            got.sort(key=lambda one: one["r"], reverse=True)
+            s["_fm_suggested"] = got
+            prev = got
+        prev = s.get("_fm_suggested") or []
+        if not prev:
+            st.caption("None of the loaded recordings lines up with this "
+                       "video well enough to suggest.")
+            return
+        frame = pd.DataFrame([{
+            "Recording": one["name"],
+            "Agreement": one["r"],
+            "Offset (s)": one["offset"],
+            "Beats/s, recording": one["rate_f"],
+            "Beats/s, video": one["rate_m"],
+            "Rates differ by": one["rate_gap"],
+            "Overlap (s)": one["overlap"],
+            "This one": one["sid"] == str(picked)} for one in prev])
+        st.dataframe(frame, hide_index=True, **STRETCH, column_config={
+            "Agreement": st.column_config.ProgressColumn(
+                format="%.2f", min_value=0.0, max_value=1.0,
+                help="How alike the two traces are at the best shift."),
+            "Rates differ by": st.column_config.NumberColumn(
+                format="percent",
+                help="A pair taken at the same time beats at the same "
+                     "rate; a few percent apart is the measurement, much "
+                     "more is a different cell."),
+            "This one": st.column_config.CheckboxColumn(
+                help="The recording the tab is using now."),
+            **{c: st.column_config.NumberColumn(format="%.4g")
+               for c in ("Offset (s)", "Beats/s, recording",
+                         "Beats/s, video", "Overlap (s)")}})
+        best = prev[0]
+        if best["r"] >= fmo.MATCH_GOOD:
+            st.success(
+                f"**{best['name']}** is the one: the two agree at "
+                f"{best['r']:.2f} with the video shifted "
+                f"{bt_neat(best['offset'])} s, and they beat at "
+                f"{best['rate_f']:.3g} and {best['rate_m']:.3g} per "
+                "second.", icon="🔎")
+        else:
+            st.info(f"**{best['name']}** agrees best, at {best['r']:.2f}, "
+                    "which is loose. Check the beat rates: a pair taken "
+                    "at the same time beats at the same rate.", icon="🔎")
+        st.caption("A beating cell repeats, so the shift can come out a "
+                   "whole number of beats away from the truth and still "
+                   "agree. If the offset looks a beat or two out, nudge "
+                   "it above and the plots will tell you.")
+
+
+def fm_ranges_box(tf, f, tm, m, offset, yu, mu, phases=None):
+    """
+    📏 Over a stretch you choose: the length and the force between two
+    times, as many stretches as you like, side by side. The compression's
+    own three parts can be dropped in as a starting point, and every
+    stretch is read on the force's clock so the two recordings line up.
+    """
+    s = st.session_state
+    with st.container(border=True):
+        st.markdown("#### 📏 Length and force over a stretch you choose")
+        lo = float(min(tf[0], tm[0] + offset))
+        hi = float(max(tf[-1], tm[-1] + offset))
+        held = s.setdefault("_fm_ranges", [])
+        c1, c2, c3 = st.columns([1.3, 1.3, 1.6],
+                                vertical_alignment="bottom")
+        s.setdefault("fm_rg_a", round(lo, 4))
+        s.setdefault("fm_rg_b", round(lo + (hi - lo) / 4.0, 4))
+        step = max((hi - lo) / 2000.0, 1e-6)
+        c1.number_input("From (s)", min_value=lo, max_value=hi,
+                        key="fm_rg_a", step=step, format="%.4g")
+        c2.number_input("To (s)", min_value=lo, max_value=hi,
+                        key="fm_rg_b", step=step, format="%.4g")
+        s.setdefault("fm_rg_name", "")
+        c3.text_input("Call it", key="fm_rg_name",
+                      placeholder="pre, during, post…")
+        b1, b2, b3 = st.columns([1.3, 1.6, 1.4])
+        if b1.button("➕ Add it", key="fmb_rg_add", **STRETCH,
+                     type="primary"):
+            a, b = sorted((float(s["fm_rg_a"]), float(s["fm_rg_b"])))
+            if b - a <= 0:
+                st.warning("A stretch needs two different times.")
+            else:
+                held.append({"name": str(s.get("fm_rg_name") or "").strip()
+                             or f"{a:.4g}–{b:.4g} s", "a": a, "b": b})
+                s["_fm_ranges"] = held
+                s["fm_rg_name"] = ""
+        if phases and b2.button("🫸 Add the three parts", key="fmb_rg_ph",
+                                **STRETCH,
+                                help="Before, during and after the "
+                                     "compression, as found from the "
+                                     "video, added as three stretches."):
+            on_force = fmo.phase_on_force(phases, offset)
+            for name, key in zip(fmo.PHASES,
+                                 ("before", "during", "after")):
+                a, b = on_force[key]
+                held.append({"name": name, "a": float(a), "b": float(b)})
+            s["_fm_ranges"] = held
+        if held and b3.button("🗑 Clear them", key="fmb_rg_clear",
+                              **STRETCH):
+            s["_fm_ranges"] = []
+            held = []
+        if not held:
+            st.caption("Add a stretch to read the length and the force "
+                       "over it. Every stretch is on the force's clock, "
+                       f"shifted by the {bt_neat(offset)} s offset, so "
+                       "the two recordings line up.")
+            return
+        rows = []
+        for one in held:
+            a, b = float(one["a"]), float(one["b"])
+            inf = (tf >= a) & (tf <= b)
+            inm = (tm >= a - offset) & (tm <= b - offset)
+            here, length = f[inf], m[inm]
+            row = {"Stretch": one["name"], "From (s)": a, "To (s)": b,
+                   "Lasts (s)": b - a}
+            if length.size:
+                row.update({
+                    f"Length, mean ({mu})" if mu else "Length, mean":
+                        float(np.mean(length)),
+                    f"Length, SD ({mu})" if mu else "Length, SD":
+                        float(np.std(length)),
+                    f"Length, least ({mu})" if mu else "Length, least":
+                        float(np.min(length)),
+                    f"Length, most ({mu})" if mu else "Length, most":
+                        float(np.max(length)),
+                    f"Change over it ({mu})" if mu else "Change over it":
+                        float(length[-1] - length[0])})
+            if here.size:
+                row.update({
+                    f"Force, mean ({yu})" if yu else "Force, mean":
+                        float(np.mean(here)),
+                    f"Force, peak ({yu})" if yu else "Force, peak":
+                        float(here[np.argmax(np.abs(here))])})
+            row["Frames"] = int(inm.sum())
+            rows.append(row)
+        frame = pd.DataFrame(rows)
+        st.dataframe(frame, hide_index=True, **STRETCH,
+                     column_config={c: st.column_config.NumberColumn(
+                         format="%.4g") for c in frame.columns
+                         if c not in ("Stretch", "Frames")})
+        d1, d2 = st.columns([1.4, 3], vertical_alignment="center")
+        d1.download_button("📥 These stretches as CSV",
+                           frame.to_csv(index=False).encode(),
+                           file_name="stretches.csv", mime="text/csv",
+                           key="fmb_rg_csv", **STRETCH)
+        if len(rows) >= 2:
+            first, last = rows[0], rows[-1]
+            keyl = f"Length, mean ({mu})" if mu else "Length, mean"
+            if keyl in first and keyl in last:
+                d2.caption(
+                    f"From **{first['Stretch']}** to **{last['Stretch']}** "
+                    f"the mean length goes {bt_neat(first[keyl])} → "
+                    f"{bt_neat(last[keyl])} {mu}".strip()
+                    + f" ({bt_neat(last[keyl] - first[keyl])} {mu}"
+                      .rstrip() + ").")
+
+
 def fm_phase_box(tf, f, tm, m, offset, yu, mu):
     """
     🫸 Before, during and after the compression: the three parts read off
@@ -45308,6 +45627,8 @@ def fm_tab():
                 "choose Use my value.")
         phases = fm_phase_box(tf, f, tm, m, offset, yu, mu)
         s["_fm_phases"] = phases
+        fm_ranges_box(tf, f, tm, m, offset, yu, mu, phases)
+        fm_suggest_box(tm, m, s.get("fm_sig"))
         st.plotly_chart(fm_figure(got, tf, f, tm, m, offset, rows, yu, mu,
                                   phases),
                         **STRETCH, config={"displaylogo": False})
