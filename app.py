@@ -11340,9 +11340,10 @@ CELL_KINDS = {"afm": "🔬 AFM output analysis", "stack": "📚 Stack & compare"
               "fourier": "〰 Fourier", "force": "📈 Single force curve",
               "force_motion": "🤝 Force and motion",
               "across": "📊 Across cells", "figure": "📌 Figure",
-              "test": "🧪 Test"}
+              "test": "🧪 Test", "data": "📎 Data"}
 # where an item of a kind opens, when not on the tab of its name
-CELL_TAB_OF = {"figure": "🗂 Cells", "test": "🗂 Cells"}
+CELL_TAB_OF = {"figure": "🗂 Cells", "test": "🗂 Cells",
+               "data": "🗂 Cells"}
 DB_NEW_CELL = "➕ New cell…"
 
 
@@ -11788,7 +11789,7 @@ def od_store():
     if OneDriveStore is not None:
         known = getattr(OneDriveStore, "ITEM_FOLDERS", None)
         wanted = {"figure": "Figures", "across": "Across cells",
-                  "test": "Tests"}
+                  "test": "Tests", "data": "Data"}
         if isinstance(known, dict) and any(k not in known for k in wanted):
             OneDriveStore.ITEM_FOLDERS = dict(wanted, **known)
             # what it saved before now sits in a folder of the kind's
@@ -13574,10 +13575,45 @@ def cells_tags(cell, refresh=False):
     return dict(s[key])
 
 
-def db_test_box(prefix, button, default_name, build,
-                help_text=""):
+def db_data_box(prefix, button, default_name, what, frame,
+                record=None, said=""):
     """
-    🧪 Keep this test in a cell. A test is small — a sentence, a table
+    📎 Keep this table in the cell, as it stands.
+
+    Any table on a tab — the beats one by one, the average beat, the
+    rhythm, a Shapiro run — saved on its own with the settings that
+    made it, so the same numbers can be read again later without
+    re-running the analysis. 🗂 Cells lists it and the ☁️ menu reaches
+    it from any tab.
+    """
+    if frame is None or getattr(frame, "empty", True):
+        return
+    rows, cols = int(frame.shape[0]), int(frame.shape[1])
+
+    def build():
+        keep = dict(record or {})
+        keep.setdefault("what", what)
+        keep.setdefault("rows", rows)
+        keep.setdefault("columns", list(map(str, frame.columns)))
+        line = said or (f"{what}: {rows} row(s) × {cols} column(s), kept "
+                        "as it stood.")
+        return keep, db_test_files(keep, line, frame), line
+
+    with st.container(border=True):
+        st.markdown(f"**📎 Keep this in the cell** · {what}, {rows} row(s)")
+        db_test_box(prefix, button, default_name, build,
+                    help_text="The table as it stands, with the settings "
+                              "that made it, on the cell's page in 🗂 "
+                              "Cells under 📎 Data. The ☁️ menu reaches "
+                              "it from any tab.",
+                    kind="data", icon="📎", noun="table")
+
+
+def db_test_box(prefix, button, default_name, build, help_text="",
+                kind="test", icon="🧪", noun="test"):
+    """
+    🧪 Keep this test, or 📎 this table, in a cell. Either is small — a
+    sentence, a table
     and the numbers behind it — so it is saved on its own rather than
     with a whole analysis, and 🗂 Cells lists it beside the recordings
     it was run on. ``build()`` gives (record, files, the sentence) when
@@ -13587,12 +13623,13 @@ def db_test_box(prefix, button, default_name, build,
     store = cell_store()
     cells = list(db_cells())
     if store is None:
-        st.caption("Connect OneDrive (☁️ Database, bottom right) to keep "
-                   "this test in a cell.")
+        st.caption(f"Connect OneDrive (☁️ Database, bottom right) to "
+                   f"keep this {noun} in a cell.")
         return
     if not cells:
-        st.caption("Name a cell first (🗂 Cells, or ☁️ Database at the "
-                   "bottom right), and this test can be kept in it.")
+        st.caption(f"Name a cell first (🗂 Cells, or ☁️ Database at "
+                   f"the bottom right), and this {noun} can be kept in "
+                   "it.")
         return
     here = str(s.get("db_cell") or "")
     order = ([here] if here in cells else []) + [c for c in cells
@@ -13609,19 +13646,19 @@ def db_test_box(prefix, button, default_name, build,
                        "time are added to its folder's name.")
     cell = str(s[f"{prefix}cell"])
     name = str(s.get(f"{prefix}name") or "").strip()
-    if k3.button("🧪 Keep the test", key=button, **STRETCH,
+    if k3.button(f"{icon} Keep the {noun}", key=button, **STRETCH,
                  disabled=not name,
-                 help=help_text or "Saved in the cell as a test: the "
-                                   "sentence, the numbers and what it was "
-                                   "run on. 🗂 Cells lists it under 🧪 "
-                                   "Tests, and the ☁️ menu reaches it from "
+                 help=help_text or f"Saved in the cell: the numbers and "
+                                   f"what they came from. 🗂 Cells lists "
+                                   f"it, and the ☁️ menu reaches it from "
                                    "any tab."):
         try:
             record, files, said = build()
             record = dict(record or {})
             record.setdefault("source", s.get("app_tab") or "")
-            db_save_item("test", lambda n, nt: (record, files or {}), cell,
-                         name, said, str(s.get("db_analyst") or ""))
+            db_save_item(kind, lambda n, nt: (record, files or {}),
+                         cell, name, said,
+                         str(s.get("db_analyst") or ""))
             s[f"_{prefix}note"] = f"✅ “{name}” is kept in {cell} (🗂 Cells)."
         except Exception as exc:
             s[f"_{prefix}note"] = f"⚠ Could not keep it: {exc}"
@@ -13632,8 +13669,9 @@ def db_test_box(prefix, button, default_name, build,
 
 
 def db_test_files(record, said, table=None):
-    """What a kept test is written as: the sentence to quote, the numbers
-    to read again, and the table it was read off, when there is one."""
+    """What a kept test or table is written as: the sentence to quote,
+    the numbers to read again, and the table it was read off, when
+    there is one."""
     files = {"test.json": json.dumps(record, indent=2, default=str),
              "test.txt": said}
     if table is not None and not getattr(table, "empty", True):
@@ -42144,6 +42182,12 @@ def bt_results(sid, got):
     app_fragment(bt_mean_beat_box)(sid, got)
     app_fragment(bt_normal_box)(sid, got)
     st.markdown("#### 💓 Each beat")  # (📋 Results above)
+    st.caption(
+        "Whether a mean ± SD of these says what it usually says is "
+        "tested under 📊 Normality — are the beats alike? (Shapiro–Wilk), "
+        "just above. Where a measure does not scatter in the ordinary "
+        "way, report its median and quartiles instead; the test can be "
+        "kept in the cell's record from there.")
     # blank where a beat has no such peak (the CSV keeps them empty too);
     # untick Keep to remove a beat's peaks
     shown = table.map(lambda v: bt_neat(v) if isinstance(
@@ -42168,6 +42212,14 @@ def bt_results(sid, got):
     d2.download_button("💾 Summary (CSV)", bt_summary_frame([sid]).to_csv(
         index=False).encode("utf-8"), file_name=f"{name}_summary.csv",
                        mime="text/csv", key=f"btb_sum_{sid}", **STRETCH)
+    db_data_box(f"bt_beatdata_{sid}_", f"btb_beatdata_{sid}",
+                f"Beats, {bt_set_name(sid, got)}",
+                "every beat, one row each", table,
+                record={"source": "💓 Beat analysis",
+                        "what": "every beat, one row each",
+                        "recording": bt_set_name(sid, got),
+                        "beats": int(len(table)),
+                        "taken_from": str(s.get("bt_from") or "")})
     bt_z_box(sid, got)
     bt_report_box(sid, got)
     cell_db_box("beats",
@@ -43537,7 +43589,8 @@ def bt_normal_box(sid, got):
     s = st.session_state
     beats, _some_out = bt_mean_beats(sid, got)
     with st.container(border=True):
-        st.markdown("#### 📊 Are the beats alike?")
+        st.markdown("#### 📊 Normality — are the beats alike? "
+                    "(Shapiro–Wilk)")
         table, units = bt_peak_frame(got, got.get("name") or "")
         if table is None or getattr(table, "empty", True):
             st.caption("No per-beat measures to test yet.")
@@ -43622,15 +43675,30 @@ def bt_normal_box(sid, got):
             st.caption(bta.normality_word(said)
                        + (f" ({said['note']})" if said.get("note") else ""))
         bt_keep_normal_box(sid, got, frame, line, chosen, said)
+        db_data_box(f"bt_nmdata_{sid}_", f"btb_nmdata_{sid}",
+                    f"Normality, {bt_set_name(sid, got)}",
+                    "Shapiro–Wilk, every measure", frame,
+                    record={"source": "💓 Beat analysis",
+                            "what": "Shapiro–Wilk, every measure",
+                            "p_line": float(line),
+                            "recording": bt_set_name(sid, got)})
+
+
+def bt_set_name(sid, got=None):
+    """What this recording is called: the analysis knows it under one
+    name, the set it came from under another, and either may be blank.
+    -> a name to put on a saved thing, never empty."""
+    one = (st.session_state.get("_bt_sets") or {}).get(sid) or {}
+    return (str((got or {}).get("name") or "").strip()
+            or str(one.get("name") or "").strip()
+            or str(sid or "").strip() or "this recording")
 
 
 def bt_keep_normal_box(sid, got, frame, line, chosen, said):
     """🧪 The Shapiro-Wilk run kept in a cell's record: every measure's W
     and p as they are here, so the test behind a published mean ± SD can
     be shown again without running it."""
-    one = (st.session_state.get("_bt_sets") or {}).get(sid) or {}
-    name = (str(got.get("name") or "").strip()
-            or str(one.get("name") or "").strip() or "this recording")
+    name = bt_set_name(sid, got)
 
     def build():
         record = {"what": "Shapiro-Wilk, are the beats alike?",
@@ -49127,58 +49195,75 @@ def cells_send_popover(cell, thing, key):
 
 
 def cells_test_open(record, fetch):
-    """🧪 A kept test: read on the cell's page, where it was saved."""
+    """🧪 A kept test or 📎 table: read on the cell's page."""
     s = st.session_state
     s["cells_mode"] = CELLS_MODES[1]
-    s["_cells_test_open"] = str(record.get("item_id") or "")
+    s[f"_cells_{record.get('kind') or 'test'}_open"] = str(
+        record.get("item_id") or "")
+
+
+CELLS_SMALL = (
+    ("test", "🧪", "Tests",
+     "Shapiro-Wilk runs and comparisons saved from 💓 Beat analysis and "
+     "📚 Stack & compare. Each keeps the sentence to quote and the "
+     "numbers behind it, so a published mean ± SD can be shown to rest "
+     "on a test without running it again."),
+    ("data", "📎", "Data",
+     "Tables kept from a tab as they stood: the beats one by one, the "
+     "average beat, the rhythm, whatever was on screen. Saved with the "
+     "settings that made them, so the same numbers can be read again "
+     "without re-running the analysis."),
+)
 
 
 def cells_tests_box(store, cell, rows):
+    """🧪 Tests and 📎 tables kept in this cell, on its page."""
+    for kind, icon, title, caption in CELLS_SMALL:
+        cells_small_box(store, cell, rows, kind, icon, title, caption)
+
+
+def cells_small_box(store, cell, rows, kind, icon, title, caption):
     """
-    🧪 The tests kept in this cell, on its page: each one's sentence to
-    quote, the numbers behind it, and the table it was read off. A test
-    is small, so it is read from OneDrive only when its own line is
-    opened.
+    One kind of small kept thing, on the cell's page: each one's
+    sentence, the numbers behind it, and the table it was read off.
+    Small enough that it is read from OneDrive only when its own line
+    is opened.
     """
     s = st.session_state
-    tests = [r for r in rows if str(r.get("kind")) == "test"]
+    tests = [r for r in rows if str(r.get("kind")) == kind]
     if not tests:
         return
-    opened = str(s.pop("_cells_test_open", "") or "")
-    with st.expander(f"🧪 Tests kept in it ({len(tests)})",
+    opened = str(s.pop(f"_cells_{kind}_open", "") or "")
+    with st.expander(f"{icon} {title} kept in it ({len(tests)})",
                      expanded=bool(opened)):
-        st.caption("Shapiro-Wilk runs and comparisons saved from 💓 Beat "
-                   "analysis and 📚 Stack & compare. Each keeps the "
-                   "sentence to quote and the numbers behind it, so a "
-                   "published mean ± SD can be shown to rest on a test "
-                   "without running it again.")
+        st.caption(caption)
         for n, row in enumerate(tests[:40]):
             item = str(row.get("item_id") or "")
             when = str(row.get("saved_at") or "")[:16].replace("T", " ")
             with st.container(border=True):
                 h1, h2 = st.columns([4, 1], vertical_alignment="center")
                 h1.markdown(
-                    f"🧪 **{cells_md(row.get('name'))}**  \n"
+                    f"{icon} **{cells_md(row.get('name'))}**  \n"
                     f"<span style='font-size:0.8rem;opacity:0.7'>{when}"
                     + (f" · {html.escape(str(row.get('source')))}"
                        if str(row.get("source") or "") not in ("", "nan")
                        else "") + "</span>", unsafe_allow_html=True)
-                key = f"cellstest_{n}"
+                key = f"cells{kind}_{n}"
                 if row.get("notes") and str(row["notes"]) != "nan":
                     st.caption(str(row["notes"]))
                 if h2.button("📖 Read", key=key, **STRETCH,
                              help="Its numbers and the table it was read "
                                   "off, from OneDrive.") \
                         or opened == item:
-                    cells_test_read(store, cell, item)
+                    cells_test_read(store, cell, item, kind)
         if len(tests) > 40:
             st.caption(f"The newest 40 of {len(tests)} shown.")
 
 
-def cells_test_read(store, cell, item):
-    """One kept test opened: its numbers and its table."""
+def cells_test_read(store, cell, item, kind="test"):
+    """One kept test or table opened: its numbers and its table."""
     try:
-        raw = cells_item_file(store, cell, "test", item, "test.json")
+        raw = cells_item_file(store, cell, kind, item, "test.json")
         record = json.loads(bytes(raw).decode("utf-8"))
     except Exception as exc:
         st.warning(f"Its numbers could not be read: {exc}")
@@ -49195,7 +49280,7 @@ def cells_test_read(store, cell, item):
         st.dataframe(pd.DataFrame(record["measures"]), hide_index=True,
                      **STRETCH)
     try:
-        table = cells_item_file(store, cell, "test", item, "table.csv")
+        table = cells_item_file(store, cell, kind, item, "table.csv")
         st.dataframe(pd.read_csv(io.BytesIO(bytes(table))),
                      hide_index=True, **STRETCH)
     except Exception:
@@ -49203,6 +49288,7 @@ def cells_test_read(store, cell, item):
 
 
 CELL_OPENERS["test"] = cells_test_open
+CELL_OPENERS["data"] = cells_test_open
 
 
 def cells_items_panel(cell, rows, title, key, empty, filed=None):
@@ -49462,7 +49548,7 @@ def cells_one(store, items):
     rows = (mine.sort_values("saved_at", ascending=False)
             if "saved_at" in mine else mine).to_dict("records")
     analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS
-                and str(r.get("kind")) != "test"]
+                and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
     cells_figures(store, cell, rows)
@@ -53444,34 +53530,40 @@ def fdb_body():
 
 
 def fdb_tests_part(cell):
-    """🧪 The tests kept in this cell, from any tab: what each one came
-    to, without going to 🗂 Cells for it."""
+    """🧪 The tests and 📎 tables kept in this cell, from any tab: what
+    each came to, without going to 🗂 Cells for it."""
+    for kind, icon, title, _caption in CELLS_SMALL:
+        fdb_small_part(cell, kind, icon, title)
+
+
+def fdb_small_part(cell, kind, icon, title):
+    """One kind of small kept thing, in the ☁️ menu."""
     items = db_items()
     if items is None or getattr(items, "empty", True) or "kind" not in items:
         return
-    mine = items[(items["kind"].astype(str) == "test")
+    mine = items[(items["kind"].astype(str) == kind)
                  & (items["cell"].astype(str) == str(cell))]
     if mine.empty:
         return
     if "saved_at" in mine:
         mine = mine.sort_values("saved_at", ascending=False)
     rows = mine.to_dict("records")
-    with st.expander(f"🧪 Tests kept in {cell} ({len(rows)})"):
-        st.caption("Saved from 💓 Beat analysis and 📚 Stack & compare. "
-                   "What each came to is the line it was saved with; 🗂 "
-                   "Cells has its numbers and its table.")
+    with st.expander(f"{icon} {title} kept in {cell} ({len(rows)})"):
+        st.caption("What each came to is the line it was saved with; "
+                   "🗂 Cells has its numbers and its table.")
         for row in rows[:12]:
             when = str(row.get("saved_at") or "")[:16].replace("T", " ")
             said = str(row.get("notes") or "").replace("nan", "").strip()
             st.markdown(
-                f"🧪 **{cells_md(row.get('name'))}** · "
+                f"{icon} **{cells_md(row.get('name'))}** · "
                 f"<span style='font-size:0.8rem;opacity:0.7'>{when}</span>"
                 + (f"  \n{cells_md(said)}" if said else ""),
                 unsafe_allow_html=True)
         if len(rows) > 12:
             st.caption(f"The newest 12 of {len(rows)} shown. 🗂 Cells has "
                        "them all.")
-        st.button("🗂 Open them in Cells", key="fdb_to_tests", **STRETCH,
+        st.button(f"🗂 Open {title.lower()} in Cells",
+                  key=f"fdb_to_{kind}", **STRETCH,
                   on_click=app_open_tab, args=("🗂 Cells",))
 
 
