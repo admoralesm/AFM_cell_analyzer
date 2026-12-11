@@ -680,7 +680,10 @@ COMPANION_NEEDS = {
                          "baseline_typed", "EXTEND_DASHES",
                          "flat_top_between", "hand_line_traces",
                          "series_layout", "series_decorate",
-                         "series_table", "SERIES_STARTS", "axis_title"),
+                         "series_table", "SERIES_STARTS", "axis_title",
+                         "COMPARE_WAYS", "COMPARE_ONE", "COMPARE_TWO",
+                         "COMPARE_TIMES", "summarise", "compare",
+                         "compare_word", "effect_word"),
     "force_curve.py": ("baseline_after", "curve_stats", "corrected",
                        "table_to_send", "incline", "pad_zero",
                        "side_fit", "side_line", "bridged", "line_value",
@@ -11152,6 +11155,10 @@ def video_chart_table(fig, y_title):
 # last.
 SCP = "sc_"
 SC_PLACES = {"stack": "sc_", "series": "sr_"}
+# buttons are named apart from the settings (app_keep_settings
+# touches every setting to keep it, and a button's state
+# cannot be set)
+SC_BUTTON_PLACES = {"sc_": "scb_", "sr_": "srb_"}
 
 
 @contextlib.contextmanager
@@ -11163,6 +11170,12 @@ def sc_namespace(prefix):
         yield
     finally:
         SCP = before
+
+
+def scb():
+    """The button prefix of the tab being drawn (📚 Stack & compare or 🔗
+    Series), so a button is named apart from the settings."""
+    return SC_BUTTON_PLACES.get(SCP, SCP + "b_")
 
 
 def sc_ns(fn):
@@ -11325,9 +11338,10 @@ CELL_KINDS = {"afm": "🔬 AFM output analysis", "stack": "📚 Stack & compare"
               "series": "🔗 Series", "beats": "💓 Beat analysis",
               "fourier": "〰 Fourier", "force": "📈 Single force curve",
               "force_motion": "🤝 Force and motion",
-              "across": "📊 Across cells", "figure": "📌 Figure"}
+              "across": "📊 Across cells", "figure": "📌 Figure",
+              "test": "🧪 Test"}
 # where an item of a kind opens, when not on the tab of its name
-CELL_TAB_OF = {"figure": "🗂 Cells"}
+CELL_TAB_OF = {"figure": "🗂 Cells", "test": "🗂 Cells"}
 DB_NEW_CELL = "➕ New cell…"
 
 
@@ -11772,7 +11786,8 @@ def od_store():
     # own rebuild of the list of analyses does not drop them.
     if OneDriveStore is not None:
         known = getattr(OneDriveStore, "ITEM_FOLDERS", None)
-        wanted = {"figure": "Figures", "across": "Across cells"}
+        wanted = {"figure": "Figures", "across": "Across cells",
+                  "test": "Tests"}
         if isinstance(known, dict) and any(k not in known for k in wanted):
             OneDriveStore.ITEM_FOLDERS = dict(wanted, **known)
             # what it saved before now sits in a folder of the kind's
@@ -13536,6 +13551,93 @@ def db_save_item(kind, package, cell, name, notes, who, item_id=None):
     saved = store.save_item(record, files)
     db_items_stale()
     return saved or {}
+
+
+CELLS_TAGS_FILE = "file_tags.json"
+
+
+def cells_tags(cell, refresh=False):
+    """🏷 What each of a cell's raw files is, {file: tag}: kept with the
+    cell itself, beside its card, so it is the same for everyone who
+    opens it."""
+    s = st.session_state
+    key = f"_cells_tags_{cell}"
+    if refresh or key not in s:
+        store, got = cell_store(), {}
+        if store is not None:
+            with contextlib.suppress(Exception):
+                got = json.loads(store.cell_file(
+                    cell, CELLS_TAGS_FILE, folder="").decode("utf-8"))
+        s[key] = {str(k): str(v) for k, v in (got or {}).items()
+                  if str(v).strip()}
+    return dict(s[key])
+
+
+def db_test_box(prefix, button, default_name, build,
+                help_text=""):
+    """
+    🧪 Keep this test in a cell. A test is small — a sentence, a table
+    and the numbers behind it — so it is saved on its own rather than
+    with a whole analysis, and 🗂 Cells lists it beside the recordings
+    it was run on. ``build()`` gives (record, files, the sentence) when
+    the button is pressed, so nothing is worked out until then.
+    """
+    s = st.session_state
+    store = cell_store()
+    cells = list(db_cells())
+    if store is None:
+        st.caption("Connect OneDrive (☁️ Database, bottom right) to keep "
+                   "this test in a cell.")
+        return
+    if not cells:
+        st.caption("Name a cell first (🗂 Cells, or ☁️ Database at the "
+                   "bottom right), and this test can be kept in it.")
+        return
+    here = str(s.get("db_cell") or "")
+    order = ([here] if here in cells else []) + [c for c in cells
+                                                 if c != here]
+    k1, k2, k3 = st.columns([1.5, 2, 1.5], vertical_alignment="bottom")
+    if s.get(f"{prefix}cell") not in order:
+        s[f"{prefix}cell"] = order[0]
+    k1.selectbox("Keep it in", order, key=f"{prefix}cell")
+    typed = str(s.get(f"{prefix}name") or "").strip()
+    if not typed or typed == s.get(f"_{prefix}auto"):
+        s[f"{prefix}name"] = s[f"_{prefix}auto"] = default_name
+    k2.text_input("Call it", key=f"{prefix}name",
+                  help="What it is called on the cell's page. The date and "
+                       "time are added to its folder's name.")
+    cell = str(s[f"{prefix}cell"])
+    name = str(s.get(f"{prefix}name") or "").strip()
+    if k3.button("🧪 Keep the test", key=button, **STRETCH,
+                 disabled=not name,
+                 help=help_text or "Saved in the cell as a test: the "
+                                   "sentence, the numbers and what it was "
+                                   "run on. 🗂 Cells lists it under 🧪 "
+                                   "Tests, and the ☁️ menu reaches it from "
+                                   "any tab."):
+        try:
+            record, files, said = build()
+            record = dict(record or {})
+            record.setdefault("source", s.get("app_tab") or "")
+            db_save_item("test", lambda n, nt: (record, files or {}), cell,
+                         name, said, str(s.get("db_analyst") or ""))
+            s[f"_{prefix}note"] = f"✅ “{name}” is kept in {cell} (🗂 Cells)."
+        except Exception as exc:
+            s[f"_{prefix}note"] = f"⚠ Could not keep it: {exc}"
+        app_rerun_here()
+    note = s.pop(f"_{prefix}note", None)
+    if note:
+        (st.success if note.startswith("✅") else st.warning)(note)
+
+
+def db_test_files(record, said, table=None):
+    """What a kept test is written as: the sentence to quote, the numbers
+    to read again, and the table it was read off, when there is one."""
+    files = {"test.json": json.dumps(record, indent=2, default=str),
+             "test.txt": said}
+    if table is not None and not getattr(table, "empty", True):
+        files["table.csv"] = table.to_csv(index=False)
+    return files
 
 
 def db_keep_saver(kind, package, default_name, can_save):
@@ -35434,6 +35536,84 @@ def sc_extend_controls(i):
             "marks": list(s.get(f"_{SCP}satpts{i}") or [])}
 
 
+def sc_from_cell_box():
+    """
+    🧫 From a cell: pick a cell and add its recordings straight into the
+    free slots, instead of finding the files and loading them one by
+    one.
+    """
+    s = st.session_state
+    store = cell_store()
+    with st.expander("🧫 From a cell", expanded=False):
+        if store is None:
+            st.caption("Connect OneDrive (☁️ Database, bottom right) to "
+                       "pick a cell's recordings from here.")
+            return
+        cells = list(db_cells())
+        if not cells:
+            st.caption("No cells saved yet.")
+            return
+        here = str(s.get("db_cell") or "")
+        order = ([here] if here in cells else []) \
+            + [c for c in cells if c != here]
+        key = f"{SCP}fromcell"
+        if s.get(key) not in order:
+            s[key] = order[0]
+        st.selectbox("Which cell", order, key=key,
+                     help="Any cell in the database. Its raw recordings "
+                          "are listed below, tags and all.")
+        cell = str(s[key])
+        try:
+            names = [str(f.get("name") or f) for f in
+                     (store.cell_files(cell) or [])]
+        except Exception as exc:
+            st.caption(f"Could not list that cell's files: {exc}")
+            return
+        tags = cells_tags(cell)
+        able = [n for n in names
+                if re.search(r"\.(csv|txt|tsv|dat|xlsx|xls)$", n, re.I)]
+        if not able:
+            st.caption(f"{cell} has no readable recordings in it "
+                       f"({len(names)} file(s) in all).")
+            return
+        label = {n: n + (f"  ·  {tags[n]}" if tags.get(n) else "")
+                 for n in able}
+        pick = st.multiselect(
+            "Which recordings", able, key=f"{SCP}fromfiles",
+            format_func=lambda n: label.get(n, n),
+            help="Each one goes into a free slot, named after the file "
+                 "and its tag. Tag them in 🗂 Cells (Compression #1, Pre, "
+                 "Post…) and the names here follow.")
+        free = sum(1 for i in range(6)
+                   if s.get(f"{SCP}sent{i}") is None
+                   and s.get(sc_upload_key(i)) is None)
+        c1, c2 = st.columns([1.5, 3], vertical_alignment="center")
+        if c1.button(f"➕ Add {len(pick) or ''}".strip(),
+                     key=f"{scb()}fromadd", type="primary", **STRETCH,
+                     disabled=not pick):
+            added, failed = 0, []
+            for name in pick:
+                try:
+                    raw = store.cell_file(cell, name)
+                    frame = sc_read(raw, name)
+                    tag = tags.get(name) or ""
+                    send_to_stack(name + (f" · {tag}" if tag else ""),
+                                  frame, source=f"{cell} (🗂 Cells)",
+                                  series=sc_is_series())
+                    added += 1
+                except Exception as exc:
+                    failed.append(f"{name}: {exc}")
+            s[f"{SCP}fromnote"] = (
+                f"✅ {added} added from {cell}."
+                + (" Raise **Files** above if some have not appeared."
+                   if added > free else "")
+                + ("  ⚠️ " + "; ".join(failed[:2]) if failed else ""))
+            app_rerun_here()
+        c2.caption(s.get(f"{SCP}fromnote")
+                   or f"{len(able)} readable recording(s) in {cell}; "
+                      f"{free} free slot(s) here.")
+
+
 def sc_slot_name(i):
     """What the file slot holds, for its heading."""
     s = st.session_state
@@ -35709,6 +35889,8 @@ def sc_slot(i, n=3):
                        f"to {sat_line['flat'][1]:.4g} at "
                        f"{top['level']:.4g}; only one side to carry on.")
     peak_marks = peak_stats = threshold_lines = None
+    peak_heights = peak_depths = np.array([], float)
+    peak_amp_unit = ""
     if peaks["on"] and fit_y is not None and len(x):
         # peaks taken out or added by clicks are kept on the file's own x,
         # so they stay put when its zero moves
@@ -35732,6 +35914,9 @@ def sc_slot(i, n=3):
             peak_marks.append((x[picks[mine]], y[picks[mine]],
                                symbol + "-open", f"{text}, {from_say}", 2))
         peak_stats = found["stats"]
+        peak_heights = np.asarray(found.get("heights", ()), float)
+        peak_depths = np.asarray(found.get("depths", ()), float)
+        peak_amp_unit = str(found.get("amp_unit") or "")
         order = np.argsort(x)
         threshold_lines = []
         if peaks["direction"] in ("both", "up"):
@@ -35779,6 +35964,8 @@ def sc_slot(i, n=3):
             "base_subtracted": bool(base_fn is not None and baseline
                                     and baseline["subtract"]),
             "peak_marks": peak_marks, "peak_stats": peak_stats,
+            "peak_heights": peak_heights, "peak_depths": peak_depths,
+            "peak_amp_unit": peak_amp_unit,
             "threshold_lines": threshold_lines,
             "stats_factor": peaks["factor"], "stats_unit": peaks["unit"],
             "label": s.get(f"{SCP}label{i}") or stem,
@@ -36761,6 +36948,7 @@ def sc_panel():
             st.caption("To keep this analysis in a cell (OneDrive), and to "
                        "open it again: 🗄 Cell database, under the plot.")
         with t_files:
+            sc_from_cell_box()
             n = st.select_slider("Files", list(range(1, 7)), key=f"{SCP}n")
             traces = []
             for i in range(n):
@@ -36952,7 +37140,170 @@ def sc_panel():
             st.plotly_chart(fig, key=f"{SCP}chart_{view}", config=config,
                             theme=None, **(STRETCH if fit else {}))
     with right:
+        sc_compare_box(traces)
         sc_cell_box(traces, stem)
+
+
+SC_MEASURES = ("Peak height", "Dip depth")
+
+
+def sc_trace_peaks(t, measure=SC_MEASURES[0]):
+    """One file's peaks one by one, for comparing it with another file:
+    every peak's height above its baseline, or every dip's depth below
+    it. -> (values, unit); the values are empty where ⛰ Peaks is off or
+    found nothing on that side."""
+    t = t or {}
+    key = "peak_depths" if measure == SC_MEASURES[1] else "peak_heights"
+    v = np.asarray(t.get(key) if t.get(key) is not None else (), float)
+    v = v[np.isfinite(v)]
+    return v, str(t.get("peak_amp_unit") or "")
+
+
+def sc_compare_box(traces):
+    """
+    ⚖ What is being compared: one cell, two cells, or two times of one
+    cell. The answer settles which test the numbers get — two cells are
+    separate samples, two times of one cell are the same cell twice and
+    each recording is its own control — and it is asked rather than
+    guessed, because only whoever ran the experiment knows.
+    """
+    s = st.session_state
+    if sc_is_series() or len(traces) < 1:
+        return
+    key = f"{SCP}cmpway"
+    mkey = f"{SCP}cmpwhat"
+    if s.get(mkey) not in SC_MEASURES:
+        s[mkey] = SC_MEASURES[0]
+    measure = str(s[mkey])
+    sets = [(str(t.get("label") or f"file {n + 1}"),
+             *sc_trace_peaks(t, measure)) for n, t in enumerate(traces)]
+    have = [(name, v) for name, v, _u in sets if v.size >= 2]
+    unit = next((u for _n, v, u in sets if v.size >= 2 and u), "")
+    said = f"{measure.lower()}" + (f" ({unit})" if unit else "")
+    with st.expander("⚖ What is being compared", expanded=bool(have)):
+        if s.get(key) not in sc.COMPARE_WAYS:
+            s[key] = sc.COMPARE_WAYS[1 if len(have) >= 2 else 0]
+        st.segmented_control(
+            "These recordings are", sc.COMPARE_WAYS, key=key,
+            help="Two cells are two separate samples, so a difference "
+                 "between them is a difference between cells. Two times "
+                 "of one cell are the same cell twice, so each recording "
+                 "is its own control and what is compared is the change, "
+                 "a different test and usually a far more sensitive one. "
+                 "Only you know which it is, so it is asked.")
+        way = str(s[key])
+        st.radio("Compare", SC_MEASURES, key=mkey, horizontal=True,
+                 help="Each peak's height above its own baseline, or each "
+                      "dip's depth below it, as ⛰ Peaks counted them on "
+                      "each file, taken out and added by hand included.")
+        if len(have) < 2:
+            st.caption(f"Turn ⛰ Peaks on for two files, and their "
+                       f"{said} are compared here by whichever test "
+                       "suits, chosen from whether the peaks scatter in "
+                       "the ordinary way (💓 Beat analysis tests that "
+                       "with Shapiro-Wilk).")
+            return
+        if way == sc.COMPARE_ONE:
+            st.dataframe(pd.DataFrame([
+                dict(Recording=name, **{k: v for k, v in
+                                        (sc.summarise(vals) or {}).items()})
+                for name, vals in have]), hide_index=True, **STRETCH,
+                column_config={c: st.column_config.NumberColumn(
+                    format="%.4g") for c in ("mean", "sd", "median", "q1",
+                                             "q3", "least", "most")})
+            st.caption(f"Each recording's {said} on its own. Pick "
+                       f"{sc.COMPARE_TWO} or {sc.COMPARE_TIMES} above to "
+                       "compare two of them.")
+            return
+        names = [name for name, _v in have]
+        c1, c2 = st.columns(2)
+        for box, which, first in ((c1, f"{SCP}cmpa", 0),
+                                  (c2, f"{SCP}cmpb", 1)):
+            if s.get(which) not in names:
+                s[which] = names[min(first, len(names) - 1)]
+            box.selectbox("Earlier" if which.endswith("a") and
+                          way == sc.COMPARE_TIMES else
+                          "Later" if way == sc.COMPARE_TIMES else
+                          ("Cell A" if which.endswith("a") else "Cell B"),
+                          names, key=which)
+        a_name, b_name = str(s[f"{SCP}cmpa"]), str(s[f"{SCP}cmpb"])
+        if a_name == b_name:
+            st.caption("Pick two different recordings.")
+            return
+        a = dict(have)[a_name]
+        b = dict(have)[b_name]
+        paired = way == sc.COMPARE_TIMES
+        if paired and a.size != b.size:
+            st.warning(
+                f"⏱ Two times of one cell compares each beat against its "
+                f"own partner, so it needs the same number of beats on "
+                f"each side: {a.size} and {b.size} here. Either take the "
+                "odd ones out in ⛰ Peaks, or compare them as ⚖ two "
+                "samples, which does not pair them.", icon="⏱")
+            paired = False
+        got = sc.compare(a, b, paired=paired)
+        if not got or got.get("why"):
+            st.caption((got or {}).get("why", "Nothing to compare."))
+            return
+        m1, m2, m3 = st.columns(3)
+        m1.metric("The difference",
+                  f"{got['change']:.4g}" + (f" {unit}" if unit else ""),
+                  delta=(f"{got['change_pct']:+.1f}%"
+                         if np.isfinite(got.get("change_pct", np.nan))
+                         else None), delta_color="off",
+                  help=f"{a_name} less {b_name}, their means.")
+        m2.metric("p", f"{got['p']:.3g}",
+                  delta=got["test"], delta_color="off",
+                  help="The test was chosen from whether the peaks "
+                       "scatter in the ordinary way.")
+        m3.metric(got["effect_name"],
+                  f"{got.get('effect', float('nan')):.2f}",
+                  delta=sc.effect_word(got.get("effect")),
+                  delta_color="off",
+                  help="How big the difference is against the scatter, "
+                       "which a p on its own does not say.")
+        (st.success if got["differs"] else st.info)(
+            sc.compare_word(got, measure.lower(), a_name, b_name),
+            icon="⚖" if got["differs"] else "〰")
+        sc_keep_test_box(got, a_name, b_name, way, measure, unit)
+
+
+def sc_keep_test_box(got, a_name, b_name, way, measure, unit=""):
+    """🧪 The comparison kept in a cell's record, so a test run once can
+    be found again beside the recordings it was run on."""
+    def build():
+        record = {"what": "A comparison", "way": way, "measure": measure,
+                  "unit": unit, "A": a_name, "B": b_name,
+                  "test": got["test"], "p": float(got["p"]),
+                  "differs": bool(got["differs"]),
+                  "change": float(got["change"]),
+                  "change_pct": float(got.get("change_pct", np.nan)),
+                  "effect": float(got.get("effect", np.nan)),
+                  "effect_name": got["effect_name"],
+                  "effect_word": sc.effect_word(got.get("effect")),
+                  "paired": bool(got["paired"]),
+                  "ordinary": bool(got["ordinary"]),
+                  "n_A": int(got["n_a"]), "n_B": int(got["n_b"]),
+                  "A_said": dict(got.get("a") or {}),
+                  "B_said": dict(got.get("b") or {}),
+                  "results": {"p": float(got["p"]),
+                              "change": float(got["change"]),
+                              got["effect_name"]: float(
+                                  got.get("effect", np.nan))}}
+        said = sc.compare_word(got, measure.lower(), a_name, b_name)
+        table = pd.DataFrame([
+            dict(Side=side, Recording=who,
+                 **{k: v for k, v in (got.get(key) or {}).items()})
+            for side, who, key in (("A", a_name, "a"), ("B", b_name, "b"))])
+        return record, db_test_files(record, said, table), said
+
+    with st.container(border=True):
+        st.markdown("**🧪 Keep this test in a cell**")
+        db_test_box(f"{SCP}test", f"{scb()}testsave",
+                    f"{a_name} vs {b_name}", build,
+                    "The test, its p, the difference and what each side "
+                    "was, on the cell's page in 🗂 Cells, where it can be "
+                    "read again without running it.")
 
 
 def sc_place_panel(place):
@@ -42845,6 +43196,52 @@ def bt_normal_box(sid, got):
         if said:
             st.caption(bta.normality_word(said)
                        + (f" ({said['note']})" if said.get("note") else ""))
+        bt_keep_normal_box(sid, got, frame, line, chosen, said)
+
+
+def bt_keep_normal_box(sid, got, frame, line, chosen, said):
+    """🧪 The Shapiro-Wilk run kept in a cell's record: every measure's W
+    and p as they are here, so the test behind a published mean ± SD can
+    be shown again without running it."""
+    one = (st.session_state.get("_bt_sets") or {}).get(sid) or {}
+    name = (str(got.get("name") or "").strip()
+            or str(one.get("name") or "").strip() or "this recording")
+
+    def build():
+        record = {"what": "Shapiro-Wilk, are the beats alike?",
+                  "recording": name, "p_line": float(line),
+                  "beats": int(frame["Beats"].max()) if "Beats" in frame
+                  else None,
+                  "measures": frame.to_dict("records"),
+                  "not_alike": [str(r["Measure"]) for r in
+                                frame.to_dict("records")
+                                if not bool(r.get("Alike"))],
+                  "in_words_for": chosen,
+                  "results": {str(r["Measure"]): {"W": float(r["W"]),
+                                                  "p": float(r["p"]),
+                                                  "alike": bool(r["Alike"])}
+                              for r in frame.to_dict("records")}}
+        lines = [f"Shapiro-Wilk on {name}, at p < {line:g}."]
+        if said:
+            lines.append(bta.normality_word(said)
+                         + (f" ({said['note']})" if said.get("note") else ""))
+        off = record["not_alike"]
+        lines.append(
+            f"{len(off)} of {len(frame)} measures do not scatter in the "
+            f"ordinary way ({', '.join(off)}), so report the median and "
+            "the quartiles for those." if off else
+            f"All {len(frame)} measures scatter about one middle in the "
+            "ordinary way, so the means and SDs say what they usually say.")
+        return record, db_test_files(record, "\n".join(lines), frame), \
+            "\n".join(lines)
+
+    with st.container(border=True):
+        st.markdown("**🧪 Keep this test in a cell**")
+        db_test_box(f"bt_nmkeep_{sid}_", f"btb_nmkeep_{sid}",
+                    f"Shapiro-Wilk, {name}", build,
+                    "Every measure's W and p as they are here, on the "
+                    "cell's page in 🗂 Cells. The test behind a mean ± SD "
+                    "you publish, kept with the cell it came from.")
 
 
 def bt_mean_beats(sid, got):
@@ -48304,6 +48701,85 @@ def cells_send_popover(cell, thing, key):
                       on_click=cells_send_one, args=(cell, thing, place))
 
 
+def cells_test_open(record, fetch):
+    """🧪 A kept test: read on the cell's page, where it was saved."""
+    s = st.session_state
+    s["cells_mode"] = CELLS_MODES[1]
+    s["_cells_test_open"] = str(record.get("item_id") or "")
+
+
+def cells_tests_box(store, cell, rows):
+    """
+    🧪 The tests kept in this cell, on its page: each one's sentence to
+    quote, the numbers behind it, and the table it was read off. A test
+    is small, so it is read from OneDrive only when its own line is
+    opened.
+    """
+    s = st.session_state
+    tests = [r for r in rows if str(r.get("kind")) == "test"]
+    if not tests:
+        return
+    opened = str(s.pop("_cells_test_open", "") or "")
+    with st.expander(f"🧪 Tests kept in it ({len(tests)})",
+                     expanded=bool(opened)):
+        st.caption("Shapiro-Wilk runs and comparisons saved from 💓 Beat "
+                   "analysis and 📚 Stack & compare. Each keeps the "
+                   "sentence to quote and the numbers behind it, so a "
+                   "published mean ± SD can be shown to rest on a test "
+                   "without running it again.")
+        for n, row in enumerate(tests[:40]):
+            item = str(row.get("item_id") or "")
+            when = str(row.get("saved_at") or "")[:16].replace("T", " ")
+            with st.container(border=True):
+                h1, h2 = st.columns([4, 1], vertical_alignment="center")
+                h1.markdown(
+                    f"🧪 **{cells_md(row.get('name'))}**  \n"
+                    f"<span style='font-size:0.8rem;opacity:0.7'>{when}"
+                    + (f" · {html.escape(str(row.get('source')))}"
+                       if str(row.get("source") or "") not in ("", "nan")
+                       else "") + "</span>", unsafe_allow_html=True)
+                key = f"cellstest_{n}"
+                if row.get("notes") and str(row["notes"]) != "nan":
+                    st.caption(str(row["notes"]))
+                if h2.button("📖 Read", key=key, **STRETCH,
+                             help="Its numbers and the table it was read "
+                                  "off, from OneDrive.") \
+                        or opened == item:
+                    cells_test_read(store, cell, item)
+        if len(tests) > 40:
+            st.caption(f"The newest 40 of {len(tests)} shown.")
+
+
+def cells_test_read(store, cell, item):
+    """One kept test opened: its numbers and its table."""
+    try:
+        raw = cells_item_file(store, cell, "test", item, "test.json")
+        record = json.loads(bytes(raw).decode("utf-8"))
+    except Exception as exc:
+        st.warning(f"Its numbers could not be read: {exc}")
+        return
+    flat = {k: v for k, v in record.items()
+            if not isinstance(v, (dict, list)) and k not in (
+                "cell", "kind", "item_id", "tab", "saved_at", "name",
+                "notes")}
+    if flat:
+        st.dataframe(pd.DataFrame([{"Field": k, "Value": f"{v}"}
+                                   for k, v in flat.items()]),
+                     hide_index=True, **STRETCH)
+    if isinstance(record.get("measures"), list) and record["measures"]:
+        st.dataframe(pd.DataFrame(record["measures"]), hide_index=True,
+                     **STRETCH)
+    try:
+        table = cells_item_file(store, cell, "test", item, "table.csv")
+        st.dataframe(pd.read_csv(io.BytesIO(bytes(table))),
+                     hide_index=True, **STRETCH)
+    except Exception:
+        pass
+
+
+CELL_OPENERS["test"] = cells_test_open
+
+
 def cells_items_panel(cell, rows, title, key, empty, filed=None):
     """A cell's analyses (or plots), each with its tab, date and 📂 to put
     it back on its tab; ▶️ Load all puts back the newest of each tab."""
@@ -48355,7 +48831,6 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
                    "📂 Browse).")
 
 
-CELLS_TAGS_FILE = "file_tags.json"
 CELLS_TAG_NONE = "— no tag —"
 CELLS_FILE_TAGS = ("Surface", "Pre", "Post", "Control", "Treated",
                    "Force curve", "Image", "Beating", "Calibration")
@@ -48385,23 +48860,6 @@ def cells_next_compression(tags):
     while n in taken:
         n += 1
     return f"{CELLS_COMPRESSION} #{n}"
-
-
-def cells_tags(cell, refresh=False):
-    """🏷 What each of a cell's raw files is, {file: tag}: kept with the
-    cell itself, beside its card, so it is the same for everyone who
-    opens it."""
-    s = st.session_state
-    key = f"_cells_tags_{cell}"
-    if refresh or key not in s:
-        store, got = cell_store(), {}
-        if store is not None:
-            with contextlib.suppress(Exception):
-                got = json.loads(store.cell_file(
-                    cell, CELLS_TAGS_FILE, folder="").decode("utf-8"))
-        s[key] = {str(k): str(v) for k, v in (got or {}).items()
-                  if str(v).strip()}
-    return dict(s[key])
 
 
 def cells_tag_set(cell, name, n):
@@ -48578,10 +49036,12 @@ def cells_one(store, items):
     files = s[f"_cells_files_{cell}"]
     rows = (mine.sort_values("saved_at", ascending=False)
             if "saved_at" in mine else mine).to_dict("records")
-    analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS]
+    analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS
+                and str(r.get("kind")) != "test"]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
     cells_figures(store, cell, rows)
+    cells_tests_box(store, cell, rows)
     fresh = not rows and not files
     if fresh:
         # nothing in it yet: what the cell is comes first, then its
@@ -52553,8 +53013,41 @@ def fdb_body():
     st.divider()
     fdb_save_part(cell, who)
     fdb_figure_part(cell, who)
+    fdb_tests_part(cell)
     st.divider()
     fdb_open_part(store, cell)
+
+
+def fdb_tests_part(cell):
+    """🧪 The tests kept in this cell, from any tab: what each one came
+    to, without going to 🗂 Cells for it."""
+    items = db_items()
+    if items is None or getattr(items, "empty", True) or "kind" not in items:
+        return
+    mine = items[(items["kind"].astype(str) == "test")
+                 & (items["cell"].astype(str) == str(cell))]
+    if mine.empty:
+        return
+    if "saved_at" in mine:
+        mine = mine.sort_values("saved_at", ascending=False)
+    rows = mine.to_dict("records")
+    with st.expander(f"🧪 Tests kept in {cell} ({len(rows)})"):
+        st.caption("Saved from 💓 Beat analysis and 📚 Stack & compare. "
+                   "What each came to is the line it was saved with; 🗂 "
+                   "Cells has its numbers and its table.")
+        for row in rows[:12]:
+            when = str(row.get("saved_at") or "")[:16].replace("T", " ")
+            said = str(row.get("notes") or "").replace("nan", "").strip()
+            st.markdown(
+                f"🧪 **{cells_md(row.get('name'))}** · "
+                f"<span style='font-size:0.8rem;opacity:0.7'>{when}</span>"
+                + (f"  \n{cells_md(said)}" if said else ""),
+                unsafe_allow_html=True)
+        if len(rows) > 12:
+            st.caption(f"The newest 12 of {len(rows)} shown. 🗂 Cells has "
+                       "them all.")
+        st.button("🗂 Open them in Cells", key="fdb_to_tests", **STRETCH,
+                  on_click=app_open_tab, args=("🗂 Cells",))
 
 
 def fdb_dismissed():
