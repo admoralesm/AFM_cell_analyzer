@@ -285,6 +285,76 @@ def main():
     check("writes the time series, contractions and report",
           all(os.path.getsize(f) > 0 for f in files) and len(files) == 3)
 
+    print("the cell under the probe is not measured, nor counted")
+    cov = np.asarray(auto["covered"], bool)
+    meas = np.asarray(auto["measurable"], bool)
+    check("the analysis says which frames the probe was over the cell",
+          cov.shape == np.asarray(auto["t"]).shape
+          and meas.shape == cov.shape,
+          f"{cov.mean():.0%} covered")
+    check("a covered frame is not a measured one",
+          not (cov & meas).any())
+    check("and its length is set aside rather than reported",
+          not np.isfinite(np.asarray(auto["length_pct"], float)[cov]).any())
+    check("no contraction is counted on a covered frame",
+          all(bool(meas[int(e["index"])]) for e in auto["events"]),
+          f"{len(auto['events'])} contractions")
+    check("the share set aside is reported, with the line it used",
+          0.0 <= float(auto["covered_frac"]) <= 1.0
+          and float(auto["covered_cut"]) > 0)
+    # the event finder, on its own: the same trace, with and without a
+    # stretch marked unmeasurable
+    tt_t = np.arange(0, 20, 0.02)
+    clean = -3.0 * np.exp(-(((tt_t % 1.5) - 0.2) / 0.05) ** 2 / 2)
+    rng2 = np.random.default_rng(2)
+    junk = clean.copy()
+    bad = tt_t >= 10.0
+    junk[bad] = rng2.normal(0, 3.0, int(bad.sum()))
+    whole = aa.AutoCellAnalysis.detect_events(tt_t, junk)
+    told = aa.AutoCellAnalysis.detect_events(tt_t, junk, ok=~bad)
+    all_ev, some = whole["events"], told["events"]
+    # The junk does not merely add beats that are not there. It is what
+    # sets the threshold, so it raises it above the real beats and they
+    # are lost: over the whole trace not one of the seven is found, and
+    # every "beat" reported is noise. This is the screenshot.
+    check("junk left in sets the threshold and hides the real beats",
+          all(float(e["t_peak"]) >= 10.0 for e in all_ev)
+          and whole["thr"] > 3.0,
+          f"{len(all_ev)} found, all in the junk, threshold "
+          f"{whole['thr']:.2f} % against beats of 3 %")
+    check("told which frames are junk, it counts none of them",
+          all(float(e["t_peak"]) < 10.0 for e in some),
+          f"{len(some)} found, none past 10 s")
+    check("...and finds every real beat instead",
+          len(some) == 7 and told["thr"] < 1.0,
+          f"{len(some)} of 7, threshold {told['thr']:.2f} %")
+
+    with tempfile.TemporaryDirectory() as d2:
+        made = aa.AutoCellAnalysis.save_csvs(auto, os.path.join(d2, "o"))
+        ts = [f for f in made if f.endswith("_timeseries.csv")][0]
+        rows = open(ts, encoding="utf-8").read().splitlines()
+        head = rows[0].split(",")
+        check("the saved time series says which rows were measured",
+              "measured" in head and "cell_covered_frac" in head)
+        if "measured" in head:
+            im, il = head.index("measured"), head.index("length_change_pct")
+            body = [r.split(",") for r in rows[1:]]
+            aside = [r for r in body if r[im] == "0"]
+            check("a row set aside carries no length, so it cannot be "
+                  "averaged in by mistake",
+                  all(r[il] == "" for r in aside),
+                  f"{len(aside)} of {len(body)} set aside")
+
+        rep = [f for f in made if f.endswith("_report.txt")][0]
+        text = open(rep, encoding="utf-8").read()
+        note = [ln for ln in text.splitlines()
+                if ln.startswith("Note: the cell length")]
+        check("the written report names the probe as the reason, not a "
+              "vague 'hidden or blurred'",
+              bool(note) and "probe was over the cell" in note[0]
+              and "left out of everything above" in note[0],
+              (note[0][:70] + "…") if note else "no note")
+
     print("what the video measured, offered to the analysis")
     sp = aa.AutoCellAnalysis.speed_series(auto, 5)
     traces = aa.offered_traces(auto, sp, "µm")
