@@ -1312,7 +1312,11 @@ def peak_analysis(x, y, base, min_height, direction="both", min_sep=0.0,
 
     Returns {"up": indices, "down": indices, "added": indices added by
     hand, "n_removed": how many found ones were left out,
-    "stats": [(label, value)]}.
+    "stats": [(label, value)], "heights": every peak's height above the
+    baseline, "depths": every dip's depth below it (both × ``factor``, so
+    in ``unit``), "amp_unit": that unit}. The two arrays are the peaks
+    one by one rather than summarised, for comparing one recording with
+    another.
     """
     from scipy.signal import find_peaks
 
@@ -1321,7 +1325,9 @@ def peak_analysis(x, y, base, min_height, direction="both", min_sep=0.0,
     base = np.asarray(base, float)
     ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(base)
     out = {"up": np.array([], int), "down": np.array([], int),
-           "added": np.array([], int), "n_removed": 0, "stats": []}
+           "added": np.array([], int), "n_removed": 0, "stats": [],
+           "heights": np.array([], float), "depths": np.array([], float),
+           "amp_unit": str(unit or "")}
     if ok.sum() < 3:
         return out
     idx = np.flatnonzero(ok)
@@ -1374,6 +1380,7 @@ def peak_analysis(x, y, base, min_height, direction="both", min_sep=0.0,
             continue
         picks = np.asarray(picks, int)
         amps = sign * r[picks] * f
+        out["heights" if name == "up" else "depths"] = amps
         label = "Peaks up" if name == "up" else "Peaks down"
         if picks.size == 0:
             stats.append((label, "none"))
@@ -1424,3 +1431,156 @@ def finite_or_none(value) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+# ================================ comparing one cell, two, or two times ==
+#
+# A stack holds several recordings, and what a difference between them
+# means depends on what they are. Two cells are two separate samples and
+# a difference between them is between cells. Two times of one cell are
+# the same cell twice, so each recording is its own control and the
+# comparison is of the change rather than of the levels — which is both
+# a different test and, usually, a far more sensitive one. Saying which
+# is the case is the one thing only the person at the microscope knows,
+# so it is asked rather than guessed, and the test follows from it.
+
+COMPARE_ONE = "⚫ One cell"
+COMPARE_TWO = "⚖ Two cells"
+COMPARE_TIMES = "⏱ Two times of one cell"
+COMPARE_WAYS = (COMPARE_ONE, COMPARE_TWO, COMPARE_TIMES)
+
+
+def summarise(values):
+    """One set of numbers, both ways round: the mean and SD, and the
+    median and quartiles, with how many there are. (``describe`` above
+    is the older one, which gives a file's summary balloon its lines.)"""
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return None
+    return {"n": int(v.size), "mean": float(np.mean(v)),
+            "sd": float(np.std(v, ddof=1)) if v.size > 1 else 0.0,
+            "median": float(np.median(v)),
+            "q1": float(np.percentile(v, 25)),
+            "q3": float(np.percentile(v, 75)),
+            "least": float(np.min(v)), "most": float(np.max(v))}
+
+
+def compare(a, b, paired=False, ordinary=None, p_line=0.05):
+    """
+    Two sets of numbers compared, by whichever test suits them.
+
+    ``paired``: the two are the same cells measured twice (two times of
+    one cell), so each is its own control and the beats are compared
+    one against its own partner. Otherwise they are two separate
+    samples.
+
+    ``ordinary``: whether both sets scatter about one middle in the
+    ordinary way, as Shapiro-Wilk found. True picks the t-test, False
+    the rank test that makes no such assumption, and None asks here.
+    The rank tests are Mann-Whitney for two samples and Wilcoxon for a
+    pair, and they compare the middles without supposing any shape.
+
+    -> a dict with the test used, the difference, p, and the effect
+    size, or None where there is too little to compare.
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    if paired:
+        keep = np.isfinite(a) & np.isfinite(b[:a.size]) \
+            if a.size == b.size else None
+        if keep is None:
+            return {"why": "a paired comparison needs the same number of "
+                           "values on each side, one against its partner"}
+        a, b = a[keep], b[keep]
+    else:
+        a, b = a[np.isfinite(a)], b[np.isfinite(b)]
+    if a.size < 2 or b.size < 2:
+        return {"why": "at least two values on each side are needed"}
+    try:
+        from scipy import stats
+    except Exception as exc:               # pragma: no cover - no scipy
+        return {"why": f"the test could not be run: {exc}"}
+    if ordinary is None:
+        ordinary = True
+        for v in (a, b):
+            if v.size >= 3 and float(np.ptp(v)) > 0:
+                with np.errstate(all="ignore"):
+                    ordinary = ordinary and bool(
+                        stats.shapiro(v[:5000])[1] >= p_line)
+    out = {"n_a": int(a.size), "n_b": int(b.size), "paired": bool(paired),
+           "ordinary": bool(ordinary), "a": summarise(a), "b": summarise(b)}
+    try:
+        if paired and ordinary:
+            got = stats.ttest_rel(a, b)
+            out["test"] = "paired t-test"
+        elif paired:
+            got = stats.wilcoxon(a, b)
+            out["test"] = "Wilcoxon signed-rank"
+        elif ordinary:
+            got = stats.ttest_ind(a, b, equal_var=False)
+            out["test"] = "Welch's t-test"
+        else:
+            got = stats.mannwhitneyu(a, b, alternative="two-sided")
+            out["test"] = "Mann-Whitney U"
+        out["stat"], out["p"] = float(got[0]), float(got[1])
+    except Exception as exc:
+        return dict(out, why=f"the test could not be run: {exc}")
+    out["differs"] = bool(out["p"] < p_line)
+    if paired:
+        gap = a - b
+        out["change"] = float(np.mean(gap))
+        sd = float(np.std(gap, ddof=1)) if gap.size > 1 else 0.0
+        out["effect"] = float(out["change"] / sd) if sd > 0 else float("nan")
+        out["effect_name"] = "Cohen's dz"
+    else:
+        out["change"] = float(np.mean(a) - np.mean(b))
+        va = float(np.var(a, ddof=1)) if a.size > 1 else 0.0
+        vb = float(np.var(b, ddof=1)) if b.size > 1 else 0.0
+        pooled = math.sqrt(((a.size - 1) * va + (b.size - 1) * vb)
+                           / max(a.size + b.size - 2, 1))
+        out["effect"] = float(out["change"] / pooled) if pooled > 0 \
+            else float("nan")
+        out["effect_name"] = "Cohen's d"
+    base = abs(float(np.mean(b)))
+    out["change_pct"] = float(out["change"] / base * 100) if base > 0 \
+        else float("nan")
+    return out
+
+
+def effect_word(size):
+    """A standardised difference in words, by the usual rough scale."""
+    if size is None or not np.isfinite(size):
+        return ""
+    size = abs(float(size))
+    return ("a very large difference" if size >= 1.2 else
+            "a large difference" if size >= 0.8 else
+            "a moderate difference" if size >= 0.5 else
+            "a small difference" if size >= 0.2 else
+            "hardly any difference")
+
+
+def compare_word(got, what="this measure", a_name="A", b_name="B"):
+    """What a comparison came to, in a sentence that can be quoted."""
+    if not got:
+        return ""
+    if got.get("why"):
+        return str(got["why"])
+    how = ("each recording against its own partner" if got["paired"]
+           else "the two as separate samples")
+    shape = ("they scatter in the ordinary way" if got["ordinary"]
+             else "they do not scatter in the ordinary way, so a rank "
+                  "test was used")
+    size = effect_word(got.get("effect"))
+    lead = (f"{a_name} and {b_name} differ in {what}"
+            if got["differs"] else
+            f"{a_name} and {b_name} are not shown to differ in {what}")
+    change = (f"{got['change']:.4g}"
+              + (f" ({got['change_pct']:+.1f}%)"
+                 if np.isfinite(got.get("change_pct", float("nan")))
+                 else ""))
+    return (f"{lead}: {got['test']}, p = {got['p']:.3g}, {a_name} − "
+            f"{b_name} = {change}, {got['effect_name']} = "
+            f"{got.get('effect', float('nan')):.2f}"
+            + (f" ({size})" if size else "")
+            + f". Compared {how}; {shape}.")
