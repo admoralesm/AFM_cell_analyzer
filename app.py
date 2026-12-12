@@ -12042,6 +12042,38 @@ def db_cards(refresh=False):
     return s["_db_cards"]
 
 
+def db_warm():
+    """
+    Fetch both indexes at once when neither has been read yet.
+
+    Every window that lists cells needs both: the cards and what is
+    saved in them. Read one at a time, the second waits for the first
+    for no reason. This is worth calling before a window that will
+    want both; where either is already in hand it does nothing.
+    """
+    s = st.session_state
+    store = cell_store()
+    if store is None or not hasattr(store, "load_indexes"):
+        return
+    if s.get("_db_cards") is not None or s.get("_db_items") is not None:
+        return
+    holder = od_holder()
+    shared = holder is not None and holder.get("store") is store
+    fresh = time.time() - float((holder or {}).get("cards_at") or 0.0)
+    if shared and holder.get("cards") is not None and fresh < DB_SHARED_FOR:
+        return
+    try:
+        cards, items = store.load_indexes()
+    except Exception as exc:
+        s["_db_read_error"] = f"the database: {exc}"
+        return
+    s["_db_cards"], s["_db_items"] = cards, items
+    db_touch()
+    if shared:
+        holder.update(cards=cards.copy(), cards_at=time.time(),
+                      items=items.copy(), items_at=time.time())
+
+
 def db_card(cell):
     """One cell's card as a dict ({} when it has none)."""
     cards = db_cards()
@@ -47869,9 +47901,111 @@ def cells_cover(card, pictures):
 
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", "Sample", "Condition", "Notes", "Analyses",
-                 "Normality", "_normal_share", "Saved", "Last saved",
-                 "Analysed by", "_card"]
+                 "Cell type", "Sample", "Condition", "Tags", "Notes",
+                 "Analyses", "Normality", "_normal_share", "Saved",
+                 "Last saved", "Analysed by", "_card"]
+
+
+# What can be changed from the list, and the card field each writes to.
+CELLS_EDITABLE = {"Name": "name", "Date": "date", "Cantilever": "cantilever",
+                  "k (N/m)": "k", "Cell type": "cell_type",
+                  "Sample": "sample", "Condition": "condition",
+                  "Tags": "tags", "Notes": "notes"}
+
+
+def cells_edit_table(table):
+    """
+    ✏️ The list, editable in place.
+
+    Typing a condition or a tag into twenty cells one page at a time is
+    the sort of work that does not get done, and then the list is worth
+    less than it could be. Here the whole list is a grid: change what
+    needs changing, press save, and only the rows that actually
+    differ are written — one rewrite of the index rather than one per
+    cell.
+    """
+    s = st.session_state
+    store = cell_store()
+    before = table.drop(columns=["_normal_share"], errors="ignore")
+    locked = [c for c in before.columns if c not in CELLS_EDITABLE]
+    st.caption(
+        "Change any of " + ", ".join(f"**{c}**" for c in CELLS_EDITABLE)
+        + ". The rest is worked out from what is saved in each cell and "
+          "cannot be typed over. Tags are yours to invent — commas, "
+          "words, whatever you search for later.")
+    after = st.data_editor(
+        before, hide_index=True, **STRETCH, key="cells_editor",
+        disabled=locked, num_rows="fixed",
+        column_config={
+            "Cell": st.column_config.TextColumn(
+                help="Which cell this row is; it cannot be changed here."),
+            "Tags": st.column_config.TextColumn(
+                help="Anything you want to find them by later: "
+                     "treated, discard, redo, paper figure 2…"),
+            "Notes": st.column_config.TextColumn(width="large"),
+            "k (N/m)": st.column_config.TextColumn(
+                help="Typed as text so an empty one stays empty.")})
+    changed = cells_changes(before, after)
+    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+    if changed:
+        c1.info(
+            f"✏️ {len(changed)} cell(s) changed: "
+            + ", ".join(sorted(c["cell"] for c in changed)[:8])
+            + ("…" if len(changed) > 8 else "")
+            + ". Nothing is written until you save.", icon="✏️")
+    else:
+        c1.caption("No change yet.")
+    if c2.button("💾 Save the changes", key="cellsb_editsave", **STRETCH,
+                 disabled=not changed or store is None,
+                 type="primary" if changed else "secondary"):
+        cells_edit_save(store, changed)
+    if store is None:
+        st.caption("Connect OneDrive (☁️ Database) to save changes.")
+    note = s.pop("_cells_edit_note", None)
+    if note:
+        (st.success if note.startswith("✅") else st.error)(note)
+
+
+def cells_changes(before, after):
+    """Which rows a person actually changed, and to what. Only the
+    fields that can be edited are compared, so a column the app works
+    out for itself never looks like an edit."""
+    out = []
+    if after is None or getattr(after, "empty", True):
+        return out
+    for n, cell in enumerate(before["Cell"].astype(str)):
+        edits = {}
+        for column, field in CELLS_EDITABLE.items():
+            if column not in before.columns:
+                continue
+            was = str(before.iloc[n][column] or "").strip()
+            now = str(after.iloc[n][column] or "").strip()
+            if was != now:
+                edits[field] = now
+        if edits:
+            out.append({"cell": cell, "edits": edits})
+    return out
+
+
+def cells_edit_save(store, changed):
+    """Write the changed rows: each cell's card kept whole, with only
+    the edited fields replaced, and the index rewritten once."""
+    s = st.session_state
+    try:
+        cards = []
+        for one in changed:
+            card = dict(db_card(one["cell"]) or {})
+            card["cell"] = one["cell"]
+            card.update(one["edits"])
+            cards.append(card)
+        n = store.save_many_cells(cards)
+        db_cards(refresh=True)
+        st.session_state.pop("_cells_catalog", None)
+        s["_cells_edit_note"] = (
+            f"✅ {n} cell(s) saved. The list below is as it now stands.")
+    except Exception as exc:
+        s["_cells_edit_note"] = f"⚠ Could not save: {exc}"
+    app_rerun_here()
 
 
 def cells_normal_of(mine):
@@ -47914,6 +48048,9 @@ def cells_catalog():
     analyses of each tab, when it was last saved and by whom.
     """
     s = st.session_state
+    # both indexes are wanted here, so fetch them side by side rather
+    # than letting the second wait on the first
+    db_warm()
     items = db_items()
     cards = db_cards()
     # built once while nothing it is built from has changed: every place
@@ -47965,6 +48102,7 @@ def cells_catalog():
             "Cell type": str(card.get("cell_type") or ""),
             "Sample": str(card.get("sample") or ""),
             "Condition": str(card.get("condition") or ""),
+            "Tags": str(card.get("tags") or ""),
             "Notes": str(card.get("notes") or ""),
             "Analyses": int(sum(counts.values())),
             "Normality": ("" if of is None else f"{passed} of {of}"),
@@ -48116,7 +48254,8 @@ def cells_gallery(catalog):
                           cellsm_a=doubled[0][0], cellsm_b=doubled[0][1],
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     cells_merge_two(catalog)
-    c1, c2, c3 = st.columns([2.2, 1.2, 1.4], vertical_alignment="bottom")
+    c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
+                                vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
                   placeholder="ID, name, date, cantilever, type, notes…")
     if s.get("cells_sort") not in CELLS_SORT:
@@ -48126,6 +48265,12 @@ def cells_gallery(catalog):
         s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[0]
     c3.segmented_control("View", CELLS_VIEW, key="cells_view")
     s["_cells_view_last"] = s["cells_view"]
+    c4.toggle("✏️ Edit", key="cells_edit",
+              disabled=s["cells_view"] != CELLS_VIEW[1],
+              help="Change names, dates, conditions, tags and notes "
+                   "straight in the table, for as many cells as you "
+                   "like at once, then save them together. Only in "
+                   "📋 Table.")
     shown = catalog
     find = str(s.get("cells_find") or "").strip().lower()
     if find:
@@ -48143,6 +48288,9 @@ def cells_gallery(catalog):
         return
     if s["cells_view"] == CELLS_VIEW[1]:
         table = shown.drop(columns=["_card"])
+        if s.get("cells_edit"):
+            cells_edit_table(table)
+            return
         event = st.dataframe(
             table, hide_index=True, **STRETCH, key="cells_table",
             on_select="rerun", selection_mode="single-row",
