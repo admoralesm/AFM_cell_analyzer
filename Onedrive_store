@@ -957,8 +957,14 @@ class OneDriveStore:
             raise OneDriveError("Name the cell first.")
         return self.ensure_folder(safe_name(cell), self.cells_folder())
 
-    def items_index_path(self):
-        return f"{self.ensure_folder(self.root_folder)}/cell_items_index.csv"
+    def items_index_path(self, make=True):
+        # Reading does not need the folder made: a download from a path
+        # that is not there answers 404, which every reader already
+        # treats as "nothing saved yet". Skipping the check saves a
+        # round trip on every cold start, which is one of four.
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/cell_items_index.csv"
 
     def item_row(self, record):
         """Its line in the index: which cell, what and when, then its
@@ -1192,7 +1198,8 @@ class OneDriveStore:
         import pandas as pd
 
         try:
-            text = self._download(self.items_index_path()).decode("utf-8")
+            text = self._download(
+                self.items_index_path(make=False)).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text))
         except OneDriveError as exc:
             if not _missing(exc):
@@ -1304,18 +1311,41 @@ class OneDriveStore:
 
     CELLS_INDEX = "cells_index.csv"
     CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
-                   "sample", "condition", "notes", "cover", "video",
+                   "sample", "condition", "tags", "notes", "cover", "video",
                    "updated_at"]
 
-    def cells_index_path(self):
-        return f"{self.ensure_folder(self.root_folder)}/{self.CELLS_INDEX}"
+    def cells_index_path(self, make=True):
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/{self.CELLS_INDEX}"
+
+    def load_indexes(self):
+        """
+        Both indexes at once: the cells and what is saved in them.
+        -> (cells, items).
+
+        They are two separate downloads with nothing to do with each
+        other, so waiting for the first before asking for the second
+        wastes one round trip's worth of waiting on every cold start.
+        The access token is fetched first, deliberately: two threads
+        arriving at an expired token would otherwise both go and
+        refresh it.
+        """
+        import concurrent.futures as futures
+
+        self.token()
+        with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            cells = pool.submit(self.load_cells_index)
+            items = pool.submit(self.load_items_index)
+            return cells.result(), items.result()
 
     def load_cells_index(self):
         """Every cell's card, one line each (text); empty if none yet."""
         import pandas as pd
 
         try:
-            text = self._download(self.cells_index_path()).decode("utf-8")
+            text = self._download(
+                self.cells_index_path(make=False)).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text), dtype=str,
                                 keep_default_na=False)
         except OneDriveError as exc:
@@ -1338,6 +1368,46 @@ class OneDriveStore:
                 .decode("utf-8"))
         except Exception:
             return None
+
+    def save_many_cells(self, cards):
+        """
+        Write several cells' cards at once, rewriting the index once
+        rather than once each. -> how many were written.
+
+        ``save_cell_info`` uploads cell.json and then rewrites the whole
+        index; doing that for twenty edited cells is twenty index
+        rewrites of the same file, each one slower than the last as the
+        list grows. This writes every card, then the index once.
+        """
+        import pandas as pd
+
+        cards = [dict(c) for c in cards
+                 if str(c.get("cell") or "").strip()]
+        if not cards:
+            return 0
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        done = []
+        for info in cards:
+            cell = str(info["cell"]).strip()
+            card = {key: ("" if info.get(key) is None
+                          else str(info.get(key)))
+                    for key in self.CELL_FIELDS}
+            card["cell"] = cell
+            card["updated_at"] = stamp
+            self.upload(self.cell_folder(cell), "cell.json",
+                        json.dumps(card, indent=2))
+            done.append(card)
+        frame = self.load_cells_index()
+        names = {c["cell"] for c in done}
+        if not frame.empty:
+            frame = frame[~frame["cell"].astype(str).isin(names)]
+        frame = pd.concat([frame, pd.DataFrame(done)], ignore_index=True)
+        for column in self.CELL_FIELDS:
+            if column not in frame:
+                frame[column] = ""
+        self.upload(self.root_folder, self.CELLS_INDEX,
+                    frame[self.CELL_FIELDS].to_csv(index=False))
+        return len(done)
 
     def save_cell_info(self, info):
         """
