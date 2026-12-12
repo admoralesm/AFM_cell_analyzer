@@ -819,6 +819,97 @@ check("skewness leans the right way", _lean > 1.0, f"{_lean:.2f}")
 check("skewness of too little is not a number",
       not np.isfinite(ba.skewness([1.0, 2.0])))
 
+
+print("Wilcoxon signed-rank: the test the normality check sends you to")
+from scipy import stats as _st
+rng = np.random.default_rng(5)
+v = 5.0 + rng.normal(0, 0.5, 30)
+at_it = ba.signed_rank(v, against=5.0)
+away = ba.signed_rank(v, against=4.0)
+check("it matches scipy exactly, against a value",
+      np.isclose(away["p"], float(_st.wilcoxon(v - 4.0)[1])),
+      f"{away['p']:.4g}")
+check("sitting on the value, it does not claim a difference",
+      not at_it["differs"] and at_it["p"] > 0.05, f"p={at_it['p']:.3f}")
+check("a value away from the middle, it does",
+      away["differs"] and abs(away["effect"]) > 0.9,
+      f"p={away['p']:.3g}, r={away['effect']:.2f}")
+check("it reports the median and quartiles, which is what to quote "
+      "beside a rank test",
+      abs(away["median"] - float(np.median(v))) < 1e-9
+      and away["q1"] < away["median"] < away["q3"])
+
+# the case the whole thing is for: a few beats far out drag the mean
+# across the value, and the t-test misses what the rank test finds
+rng2 = np.random.default_rng(11)
+odd = np.r_[2.0 + np.abs(rng2.normal(0.35, 0.12, 27)), [-6.0, -9.0, -11.0]]
+t_p = float(_st.ttest_1samp(odd, 2.0)[1])
+r_p = ba.signed_rank(odd, against=2.0)
+check("27 of 30 beats above the value: the mean is dragged below it and "
+      "a t-test misses it, the rank test does not",
+      t_p > 0.05 and r_p["differs"],
+      f"mean {np.mean(odd):.2f}, median {np.median(odd):.2f}; "
+      f"t-test p={t_p:.3f}, signed-rank p={r_p['p']:.2e}")
+
+rise = 1.0 + rng.normal(0, 0.1, 25)
+fall = rise * 0.78 + rng.normal(0, 0.05, 25)
+pair = ba.signed_rank(rise, other=fall)
+check("beat by beat against another measure matches scipy too",
+      np.isclose(pair["p"], float(_st.wilcoxon(rise, fall)[1]))
+      and pair["differs"], f"p={pair['p']:.3g}")
+check("...and reports the middle difference, not the middle of either",
+      abs(pair["median_diff"] - float(np.median(rise - fall))) < 1e-9)
+# Differences that cancel exactly: there is no lopsidedness to find.
+even = rise + np.where(np.arange(25) % 2 == 0, 0.02, -0.02)
+check("differences that cancel are not shown to differ",
+      not ba.signed_rank(rise, other=even)["differs"],
+      f"p={ba.signed_rank(rise, other=even)['p']:.3f}")
+# The trap worth knowing: a rank test asks which is larger more often,
+# not whether the gap matters. Differences a thousandth of the values,
+# but 19 of 25 the same way, and it reports a difference — correctly.
+tiny = rng.normal(0, 1e-3, 25)
+lop = ba.signed_rank(rise, other=rise + tiny)
+check("tiny differences that nearly all point the same way do count, "
+      "because the test ranks direction and not size",
+      lop["differs"] and abs(lop["median_diff"]) < 1e-2,
+      f"p={lop['p']:.4f}, middle difference {lop['median_diff']:.2e}, "
+      f"{int((tiny < 0).sum())} of 25 one way")
+check("...and the middle difference it reports is what says it does not "
+      "matter",
+      abs(lop["median_diff"]) < 0.01 * float(np.median(rise)))
+
+check("beats sitting exactly on the value are set aside, and said so",
+      (lambda g: g["n"] == 24 and g["n_used"] == 20 and g["tied"] == 4
+       and "left out" in (g["note"] or ""))(
+          ba.signed_rank(np.r_[np.full(4, 2.0),
+                               2.0 + rng.normal(0, 1, 20)], against=2.0)))
+check("too few beats to ever reach a small p is said, not hidden",
+      f"fewer than {ba.SIGNED_RANK_LEAST}" in
+      (ba.signed_rank([1.0, 2.0, 3.0], against=0.0)["note"] or ""))
+check("no scatter at all is admitted rather than tested",
+      "nothing to rank" in (ba.signed_rank([3.0] * 5,
+                                           against=3.0)["why"] or ""))
+check("measures of different lengths cannot be paired, and it says why",
+      "cannot be paired" in (ba.signed_rank(rise,
+                                            other=fall[:5])["why"] or ""))
+check("nothing at all gives a reason, not a crash",
+      ba.signed_rank([], against=0.0)["why"])
+
+word = ba.signed_rank_word(away, "peak height", "µN")
+check("the sentence names the median, the value and the size",
+      "median" in word and "4" in word and "shift" in word
+      and "quartiles" in word, word[:80])
+check("and a null result is not read as sameness",
+      "not the same as showing" in
+      ba.signed_rank_word(at_it, "peak height", "µN"))
+check("a test that could not run quotes its own reason",
+      ba.signed_rank_word({"why": "too few"}) == "too few"
+      and ba.signed_rank_word(None) == "")
+
+check("ties share their average rank, as the test requires",
+      list(ba._ranks(np.array([10.0, 20.0, 20.0, 40.0])))
+      == [1.0, 2.5, 2.5, 4.0])
+
 print()
 print("all passing" if not FAILED else f"{len(FAILED)} failing")
 sys.exit(1 if FAILED else 0)
