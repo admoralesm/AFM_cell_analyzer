@@ -1812,6 +1812,135 @@ def normality(values, p_line=SHAPIRO_P):
     return out
 
 
+# Wilcoxon signed-rank: the test the normality check sends you to.
+# Where the beats do not scatter about one middle in the ordinary way, a
+# mean ± SD and a t-test both lean on a shape the values do not have.
+# This one leans on none: it throws away the sizes and keeps only the
+# order, so a few beats far out or two kinds of beat cannot drag it.
+SIGNED_RANK_LEAST = 6             # fewer than this and p cannot be small
+SIGNED_RANK_P = 0.05
+
+
+def signed_rank(values, against=0.0, other=None, p_line=SIGNED_RANK_P):
+    """
+    Wilcoxon signed-rank on one measure over the beats.
+
+    Two questions, one test. With ``against`` alone: is the middle of
+    these values anywhere other than that number? With ``other``: do
+    these two measures of the *same* beats differ, each beat compared
+    with itself — which is what makes it a signed-rank test rather than
+    a comparison of two piles.
+
+    It asks nothing about the shape of the values, so it is what to use
+    when ``normality`` says they do not scatter in the ordinary way; it
+    answers about the median, so that is what to quote beside it.
+
+    -> a dict, or one holding ``why`` where there was nothing to test.
+    """
+    v = np.asarray(values, dtype=float)
+    if other is None:
+        v = v[np.isfinite(v)]
+        d = v - float(against)
+        n_all = int(v.size)
+        what = f"against {float(against):g}"
+    else:
+        w = np.asarray(other, dtype=float)
+        if w.shape != v.shape:
+            return {"n": 0, "why": "the two measures cover different "
+                                   f"numbers of beats ({v.size} and "
+                                   f"{w.size}), so they cannot be paired"}
+        ok = np.isfinite(v) & np.isfinite(w)
+        v, w = v[ok], w[ok]
+        d = v - w
+        n_all = int(v.size)
+        what = "beat by beat against the other measure"
+    if n_all < 1:
+        return {"n": 0, "why": "no beats with this measure"}
+    tied = int(np.sum(d == 0))
+    d = d[d != 0]
+    n = int(d.size)
+    if n < 1:
+        return {"n": n_all, "n_used": 0, "tied": tied,
+                "why": "every beat gives exactly the same value here, so "
+                       "there is nothing to rank"}
+    try:
+        from scipy import stats
+        out = stats.wilcoxon(d, alternative="two-sided",
+                             zero_method="wilcox")
+        stat, p = float(out[0]), float(out[1])
+    except Exception as exc:                # pragma: no cover - no scipy
+        return {"n": n_all, "why": f"the test could not be run: {exc}"}
+    middle = float(np.median(d))
+    # How big the shift is, on a scale that does not care about shape:
+    # the rank-biserial correlation, 0 to 1, which is how lopsided the
+    # positive and negative ranks are.
+    ranks = _ranks(np.abs(d))
+    pos = float(np.sum(ranks[d > 0]))
+    total = float(np.sum(ranks))
+    effect = (2.0 * pos / total - 1.0) if total > 0 else float("nan")
+    return {"n": n_all, "n_used": n, "tied": tied, "what": what,
+            "stat": stat, "p": p, "differs": bool(p < float(p_line)),
+            "median_diff": middle,
+            "median": float(np.median(v)),
+            "q1": float(np.percentile(v, 25)),
+            "q3": float(np.percentile(v, 75)),
+            "against": None if other is not None else float(against),
+            "effect": float(effect), "effect_name": "rank-biserial r",
+            "note": (f"only {n} beats differ from the value; with fewer "
+                     f"than {SIGNED_RANK_LEAST} the test cannot return a "
+                     "small p whatever the data"
+                     if n < SIGNED_RANK_LEAST else
+                     (f"{tied} beat(s) sat exactly on it and were left "
+                      "out, as the test requires" if tied else ""))}
+
+
+def _ranks(a):
+    """Ranks 1..n, ties sharing their average, as the test needs."""
+    a = np.asarray(a, dtype=float)
+    order = np.argsort(a, kind="mergesort")
+    out = np.empty(a.size, dtype=float)
+    out[order] = np.arange(1, a.size + 1, dtype=float)
+    # ties take the mean of the ranks they span
+    uniq, inv, counts = np.unique(a, return_inverse=True, return_counts=True)
+    for k in np.flatnonzero(counts > 1):
+        where = inv == k
+        out[where] = float(np.mean(out[where]))
+    return out
+
+
+def signed_rank_word(got, what="this measure", unit=""):
+    """What a signed-rank result means, in a sentence to quote."""
+    if not got:
+        return ""
+    if got.get("why"):
+        return str(got["why"])
+    u = f" {unit}" if unit else ""
+    size = abs(float(got.get("effect") or 0.0))
+    how = ("a large shift" if size >= 0.5 else
+           "a moderate shift" if size >= 0.3 else
+           "a small shift" if size >= 0.1 else "hardly any shift")
+    if got.get("against") is not None:
+        middle = (f"Its median is {got['median']:.4g}{u} "
+                  f"({got['q1']:.4g}–{got['q3']:.4g} between the "
+                  "quartiles)")
+        if got["differs"]:
+            return (f"{middle}, and the signed-rank test puts it away "
+                    f"from {got['against']:g}{u} (p = {got['p']:.3g}, "
+                    f"{how}), over {got['n_used']} beats.")
+        return (f"{middle}, and the signed-rank test does not put it "
+                f"away from {got['against']:g}{u} (p = {got['p']:.3g}) "
+                f"over {got['n_used']} beats — which is not the same as "
+                "showing they are equal.")
+    if got["differs"]:
+        return (f"Beat by beat, {what} differ: the middle difference is "
+                f"{got['median_diff']:.4g}{u} (p = {got['p']:.3g}, {how}, "
+                f"over {got['n_used']} beats).")
+    return (f"Beat by beat, {what} were not shown to differ (median "
+            f"difference {got['median_diff']:.4g}{u}, p = "
+            f"{got['p']:.3g}, over {got['n_used']} beats) — which is not "
+            "the same as showing they are the same.")
+
+
 def skewness(values):
     """Which way a set of values leans: 0 is even, positive is a tail to
     the high side, negative to the low."""
