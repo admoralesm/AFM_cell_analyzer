@@ -47933,6 +47933,15 @@ def cells_edit_table(table):
         + ". The rest is worked out from what is saved in each cell and "
           "cannot be typed over. Tags are yours to invent — commas, "
           "words, whatever you search for later.")
+    fields = set(getattr(store, "CELL_FIELDS", ()) or ()) if store else set()
+    old_store = sorted({f for c, f in CELLS_EDITABLE.items()
+                        if fields and f not in fields})
+    if old_store:
+        st.warning(
+            "The onedrive_store.py in use is older than this app and has "
+            f"never heard of {', '.join(old_store)}, so anything typed "
+            "there would be dropped without a word when it saves. "
+            "Update onedrive_store.py and it will keep them.", icon="⚠")
     after = st.data_editor(
         before, hide_index=True, **STRETCH, key="cells_editor",
         disabled=locked, num_rows="fixed",
@@ -47988,8 +47997,15 @@ def cells_changes(before, after):
 
 
 def cells_edit_save(store, changed):
-    """Write the changed rows: each cell's card kept whole, with only
-    the edited fields replaced, and the index rewritten once."""
+    """
+    Write the changed rows: each cell's card kept whole, with only the
+    edited fields replaced.
+
+    ``save_many_cells`` rewrites the index once for the lot. An
+    onedrive_store.py older than this app.py has not got it, so rather
+    than failing, each cell is written on its own — the same result,
+    one index rewrite per cell instead of one in total.
+    """
     s = st.session_state
     try:
         cards = []
@@ -47998,14 +48014,42 @@ def cells_edit_save(store, changed):
             card["cell"] = one["cell"]
             card.update(one["edits"])
             cards.append(card)
-        n = store.save_many_cells(cards)
+        if hasattr(store, "save_many_cells"):
+            n = store.save_many_cells(cards)
+            slow = ""
+        else:
+            for card in cards:
+                store.save_cell_info(card)
+            n = len(cards)
+            slow = (" (one at a time: update onedrive_store.py to save "
+                    "them in one go)")
         db_cards(refresh=True)
         st.session_state.pop("_cells_catalog", None)
+        lost = cells_edit_lost(store, changed)
         s["_cells_edit_note"] = (
-            f"✅ {n} cell(s) saved. The list below is as it now stands.")
+            f"✅ {n} cell(s) saved{slow}. The list below is as it now "
+            "stands." + lost)
     except Exception as exc:
         s["_cells_edit_note"] = f"⚠ Could not save: {exc}"
     app_rerun_here()
+
+
+def cells_edit_lost(store, changed):
+    """What an older onedrive_store.py cannot keep. A card is written
+    field by field from its CELL_FIELDS, so a field that version has
+    never heard of is dropped without a word — better to say it than
+    to let someone think their tags were saved."""
+    fields = set(getattr(store, "CELL_FIELDS", ()) or ())
+    if not fields:
+        return ""
+    missing = sorted({f for one in changed for f in one["edits"]
+                      if f not in fields})
+    if not missing:
+        return ""
+    return (f"  \n⚠ But {', '.join(missing)} could not be kept: the "
+            "onedrive_store.py in use does not have "
+            f"{'that field' if len(missing) == 1 else 'those fields'}. "
+            "Update it and set them again.")
 
 
 def cells_normal_of(mine):
