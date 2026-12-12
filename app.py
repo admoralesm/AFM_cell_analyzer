@@ -701,6 +701,8 @@ COMPANION_NEEDS = {
                          "beat_symmetry", "add_symmetry",
                          "symmetry_share", "beat_span", "beat_z", "peak_z",
                          "stretched_shape", "beat_timings", "worst_timing",
+                         "signed_rank", "signed_rank_word",
+                         "SIGNED_RANK_LEAST",
                          "beat_marks", "MARKS", "MARK_OF",
                          "beat_segments", "SEGMENTS", "busy_part",
                          "normality", "normality_word", "skewness",
@@ -38736,7 +38738,8 @@ def bt_energy_unit(e_unit=None):
 
 def bt_signature(sid, e_unit=None):
     """What one signal's analysis depends on: its own settings (every
-    bt_…_<sid>), the peaks taken out, its table and its file's facts."""
+    bt_…_<sid>), the peaks taken out, the stretches marked as a burst,
+    its table and its file's facts."""
     s = st.session_state
     tail = f"_{sid}"
     entry = (s.get("_bt_sets") or {}).get(sid) or {}
@@ -38744,7 +38747,8 @@ def bt_signature(sid, e_unit=None):
     own = tuple(sorted(
         (str(k), repr(s[k])) for k in list(s.keys())
         if str(k).endswith(tail)
-        and str(k).startswith(("bt_", "_bt_out_", "_bt_in_"))))
+        and str(k).startswith(("bt_", "_bt_out_", "_bt_in_",
+                               "_bt_burst_"))))
     return (own, id(frame), 0 if frame is None else len(frame),
             repr(entry.get("meta")), e_unit)
 
@@ -38957,7 +38961,17 @@ def bt_analyse_fresh(sid, e_unit=None):
         if id(e) in auto and not any(e["start"] <= m <= e["end"]
                                      for m in in_marks):
             e["auto_out"] = auto[id(e)]
-    left_out = [e for e in events if e.get("auto_out")
+    # ⚡ Stretches marked as a burst or fibrillation. A peak inside one
+    # is not an ordinary beat and does not belong in the rate, the
+    # amplitudes or the normality of the rest, so it is left out the
+    # same way a peak removed by hand is — but it keeps the name of
+    # what it is, and is counted under that name instead of vanishing.
+    bursts = bt_bursts(sid)
+    for e in events:
+        said = bt_burst_at(bursts, e)
+        if said:
+            e["burst"] = said
+    left_out = [e for e in events if e.get("auto_out") or e.get("burst")
                 or any(e["start"] <= m <= e["end"] for m in out_marks)]
     kept = [e for e in events if e not in left_out]
     noise, kind, noise_auto, noise_manual, typed = bt_noise_used(
@@ -39003,6 +39017,7 @@ def bt_analyse_fresh(sid, e_unit=None):
             "sm": int(s[key("sm")]),
             "base": base, "up": up, "down": down, "events": events,
             "kept": kept, "left_out": left_out, "beats": beats,
+            "bursts": bursts,
             "rhythm": rhythm,
             "table": table, "info": info, "peaks": peaks, "x_unit": x_unit,
             "y_unit": y_unit, "k": k, "invols": invols, "fu": fu,
@@ -39125,6 +39140,78 @@ def bt_set_out(sid, marks, inn=None):
     if inn is not None:
         s[f"_bt_in_{sid}"] = sorted(set(float(m) for m in inn))
     s["_bt_tab_ver"] = int(s.get("_bt_tab_ver", 0) or 0) + 1
+
+
+# ⚡ What a marked stretch can be. A burst or a run of fibrillation is
+# not a quieter or louder beat; it is a different thing happening, and
+# averaging it in with the rest answers no question anyone asked.
+BT_BURST_KINDS = ("⚡ Burst", "🫨 Fibrillation", "🚫 Artefact")
+BT_BURST_COLOURS = {"⚡ Burst": "#E6A23C", "🫨 Fibrillation": "#D1495B",
+                    "🚫 Artefact": "#7F7F7F"}
+
+
+def bt_bursts(sid):
+    """The stretches marked on this recording: [{from, to, kind}],
+    soonest first."""
+    out = []
+    for span in (st.session_state.get(f"_bt_burst_{sid}") or []):
+        try:
+            a, b = float(span["from"]), float(span["to"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (np.isfinite(a) and np.isfinite(b)):
+            continue
+        kind = str(span.get("kind") or BT_BURST_KINDS[0])
+        out.append({"from": min(a, b), "to": max(a, b), "kind": kind})
+    return sorted(out, key=lambda d: d["from"])
+
+
+def bt_burst_at(bursts, event):
+    """What a peak sits inside, if anything. A peak counts as inside
+    when its own highest point is, so a stretch drawn around the burst
+    does not also swallow the beat either side of it."""
+    at = float(event.get("peak_x", np.nan))
+    if not np.isfinite(at):
+        return ""
+    for span in bursts:
+        if span["from"] <= at <= span["to"]:
+            return span["kind"]
+    return ""
+
+
+def bt_burst_add(sid, start, end, kind):
+    """Mark a stretch. Overlapping ones of the same kind are joined, so
+    marking twice over the same beats does not leave two entries."""
+    s = st.session_state
+    a, b = float(min(start, end)), float(max(start, end))
+    kept = []
+    for span in bt_bursts(sid):
+        if span["kind"] == kind and span["from"] <= b and span["to"] >= a:
+            a, b = min(a, span["from"]), max(b, span["to"])
+        else:
+            kept.append(span)
+    kept.append({"from": a, "to": b, "kind": str(kind)})
+    s[f"_bt_burst_{sid}"] = sorted(kept, key=lambda d: d["from"])
+
+
+def bt_burst_drop(sid, which):
+    """Unmark one stretch, by its place in the list."""
+    s = st.session_state
+    spans = bt_bursts(sid)
+    if 0 <= int(which) < len(spans):
+        spans.pop(int(which))
+    s[f"_bt_burst_{sid}"] = spans
+
+
+def bt_burst_count(got):
+    """How many peaks each marked stretch took out of the ordinary
+    analysis: {kind: how many}."""
+    out = {}
+    for e in got.get("left_out") or ():
+        said = e.get("burst")
+        if said:
+            out[said] = out.get(said, 0) + 1
+    return out
 
 
 def bt_mark(sid, back=(), out=()):
@@ -41820,6 +41907,16 @@ def bt_figure(got, clickable=False, peak_click=False):
                 annotation_text=e["kind"].lower(),
                 annotation_position="top left",
                 annotation_font=dict(size=11, color=colour))
+    # ⚡ marked stretches, drawn boldly: what is inside them is not in
+    # any of the numbers on the tab, and that has to be visible on the
+    # plot those numbers are read from.
+    for span in (got.get("bursts") or ()):
+        colour = BT_BURST_COLOURS.get(span["kind"], "#B07AA1")
+        figure.add_vrect(
+            x0=span["from"], x1=span["to"], fillcolor=colour, opacity=0.18,
+            line_width=2, line_color=colour, line_dash="dot", layer="below",
+            annotation_text=span["kind"], annotation_position="bottom left",
+            annotation_font=dict(size=11, color=colour))
     quiet = got.get("noise_manual") if s.get("bt_show_quiet", True) \
         else None
     if quiet:
@@ -42059,8 +42156,9 @@ def bt_peaks_table(sid, got):
             "Keep": e["peak_x"] not in gone, "Peak": n,
             "Sign": "+" if e["sign"] > 0 else "−",
             "Beat": b["n"] if b else None,
-            "Kind": b["kind"] if b else (e.get("auto_out")
-                                         or "removed by hand"),
+            "Kind": (e.get("burst") or (b["kind"] if b else
+                                        (e.get("auto_out")
+                                         or "removed by hand"))),
             f"At ({xu})" if xu else "At": e["peak_x"],
             f"Height or depth ({yu})" if yu else "Height or depth":
                 abs(e["peak"]),
@@ -42176,6 +42274,7 @@ def bt_results(sid, got):
                    f"{bt_from().split(' only')[0].lower()} of "
                    f"{len(got['beats'])} beats; the totals stay over every "
                    "beat.")
+    app_fragment(bt_burst_box)(sid, got)
     app_fragment(bt_rhythm_box)(sid, got)
     bt_integration(sid, got)
     app_fragment(bt_one_beat_box)(sid, got)
@@ -43765,7 +43864,148 @@ def bt_normal_one(sid, got, table, units, line):
             "and use a rank test to compare them."
             + (f" {said['note']}" if said.get("note") else ""), icon="📊")
     bt_normal_shape(values, chosen, said)
+    bt_signed_rank_box(sid, got, table, units, label, unit, said)
     return chosen, label, said
+
+
+def bt_signed_rank_box(sid, got, table, units, label, unit, said=None):
+    """
+    🔢 Wilcoxon signed-rank, where the normality check sends you.
+
+    When the values do not scatter in the ordinary way, a mean ± SD and
+    a t-test both lean on a shape they do not have. This one leans on
+    none: it keeps only the order of the values, so a handful of beats
+    far out cannot drag it. It is offered either way, because a rank
+    test is never wrong — only, where the values are ordinary, a little
+    less sensitive than the parametric one.
+    """
+    s = st.session_state
+    values = pd.to_numeric(table[label], errors="coerce")
+    others = [lab for lab, _s, _b in BT_PEAK_MEASURES
+              if lab != label and lab in table.columns
+              and np.isfinite(pd.to_numeric(table[lab],
+                                            errors="coerce")).sum() >= 3]
+    ways = ["Against a value"] + (["Beat by beat against another measure"]
+                                  if others else [])
+    ordinary = bool((said or {}).get("ordinary"))
+    with st.expander(
+            "🔢 Wilcoxon signed-rank — a test that does not assume the "
+            "ordinary pattern",
+            expanded=not ordinary and bool(said)):
+        st.caption(
+            "It throws away how big the values are and keeps only their "
+            "order, so it asks nothing about their shape and a few "
+            "beats far out cannot drag it. It answers about the median, "
+            "so quote the median beside it."
+            + ("  \nThese values *are* ordinary, so a t-test would do "
+               "here and would notice a little more; this is the safe "
+               "answer either way." if ordinary else
+               "  \nThese values are not ordinary, so this is the test "
+               "to use on them."))
+        key = f"bt_sr_way_{sid}"
+        if s.get(key) not in ways:
+            s[key] = ways[0]
+        c1, c2 = st.columns([2, 2])
+        c1.radio("Compare", ways, key=key, horizontal=False)
+        way = str(s[key])
+        if way == ways[0]:
+            vkey = f"bt_sr_val_{sid}"
+            s.setdefault(vkey, 0.0)
+            c2.number_input(f"Against this value{f' ({unit})' if unit else ''}",
+                            key=vkey, step=0.1, format="%.6g",
+                            help="Is the middle of this measure anywhere "
+                                 "other than the number you put here? A "
+                                 "control's median, a threshold, or 0.")
+            out = bta.signed_rank(values, against=float(s[vkey]))
+            what = label.lower()
+        else:
+            okey = f"bt_sr_other_{sid}"
+            if s.get(okey) not in others:
+                s[okey] = others[0]
+            c2.selectbox("Against which measure", others, key=okey,
+                         help="Each beat against itself: the two values "
+                              "come from the same beat, which is what "
+                              "makes this a signed-rank test rather than "
+                              "a comparison of two piles.")
+            out = bta.signed_rank(
+                values, other=pd.to_numeric(table[str(s[okey])],
+                                            errors="coerce"))
+            what = f"{label.lower()} and {str(s[okey]).lower()}"
+            if units.get(str(s[okey]), "") != unit:
+                st.caption(f"⚠ These are in different units "
+                           f"({unit or '—'} and "
+                           f"{units.get(str(s[okey])) or '—'}), so their "
+                           "difference is hard to read as a quantity; the "
+                           "p is still about which is the larger.")
+        if not out or out.get("why"):
+            st.info("Not tested: " + str((out or {}).get(
+                "why", "there is nothing to test here")) + ".", icon="🔢")
+            return
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Beats used", f"{out['n_used']}",
+                  delta=(f"{out['tied']} tied, left out"
+                         if out.get("tied") else None), delta_color="off",
+                  help="A beat exactly on the value gives no sign to "
+                       "rank, so the test leaves it out.")
+        m2.metric("p", f"{out['p']:.3g}",
+                  delta="differs" if out["differs"] else "not shown to",
+                  delta_color="off")
+        m3.metric(out["effect_name"], f"{out['effect']:+.2f}",
+                  delta=("a large shift" if abs(out["effect"]) >= 0.5 else
+                         "a moderate shift" if abs(out["effect"]) >= 0.3
+                         else "a small shift" if abs(out["effect"]) >= 0.1
+                         else "hardly any shift"), delta_color="off",
+                  help="How lopsided the ranks are, −1 to 1. It does not "
+                       "care about the shape of the values either.")
+        (st.success if out["differs"] else st.info)(
+            bta.signed_rank_word(out, what, unit),
+            icon="🔢" if out["differs"] else "〰")
+        if out.get("note"):
+            st.caption(f"⚠ {out['note']}.")
+        st.caption(
+            "It ranks which value is the larger, not by how much, so a "
+            "difference that is tiny but almost always the same way "
+            "round still comes out as one. Whether it matters is the "
+            "middle difference"
+            + (f" ({out['median_diff']:.4g}{f' {unit}' if unit else ''}), "
+               f"against a median of {out['median']:.4g}"
+               f"{f' {unit}' if unit else ''}" if np.isfinite(
+                   out.get("median_diff", np.nan)) else "")
+            + " — and that is a question for you, not for the test.")
+        bt_keep_rank_box(sid, got, out, label, unit, way, what)
+
+
+def bt_keep_rank_box(sid, got, out, label, unit, way, what):
+    """🧪 The signed-rank run kept in the cell, beside the recording."""
+    name = bt_set_name(sid, got)
+
+    def build():
+        record = {"source": "💓 Beat analysis",
+                  "what": "Wilcoxon signed-rank", "measure": label,
+                  "unit": unit, "compared": way, "against": out.get("against"),
+                  "recording": name,
+                  "beats": int(out["n"]), "beats_used": int(out["n_used"]),
+                  "tied": int(out.get("tied") or 0),
+                  "p": float(out["p"]), "differs": bool(out["differs"]),
+                  "median": float(out["median"]),
+                  "q1": float(out["q1"]), "q3": float(out["q3"]),
+                  "median_difference": float(out["median_diff"]),
+                  "effect": float(out["effect"]),
+                  "effect_name": out["effect_name"],
+                  "results": {"p": float(out["p"]),
+                              "median": float(out["median"]),
+                              out["effect_name"]: float(out["effect"])}}
+        said = bta.signed_rank_word(out, what, unit)
+        table = pd.DataFrame([{k: v for k, v in record.items()
+                               if not isinstance(v, dict)}])
+        return record, db_test_files(record, said, table), said
+
+    with st.container(border=True):
+        st.markdown("**🧪 Keep this test in a cell**")
+        db_test_box(f"bt_srkeep_{sid}_", f"btb_srkeep_{sid}",
+                    f"Signed-rank, {label.lower()}, {name}", build,
+                    "The test, its p, the median it is about and what it "
+                    "was run against, on the cell's page in 🗂 Cells.")
 
 
 def bt_normal_shape(values, chosen, said):
@@ -43807,6 +44047,78 @@ def bt_normal_shape(values, chosen, said):
                "far out — either is why a mean ± SD would mislead.")
 
 
+def bt_burst_box(sid, got):
+    """
+    ⚡ Bursts and fibrillation, marked and kept out.
+
+    A run of fibrillation is not a set of unusually shaped beats; it is
+    a different thing happening. Averaged in with the rest it drags the
+    rate, widens every SD and makes the normality check fail for a
+    reason that has nothing to do with the beats being compared. So a
+    stretch can be named for what it is, and what is in it leaves the
+    ordinary analysis while staying counted under that name.
+    """
+    s = st.session_state
+    xu = got["x_unit"]
+    x = np.asarray(got["x"], float)
+    lo, hi = (float(np.nanmin(x)), float(np.nanmax(x))) if x.size else (0., 1.)
+    spans = bt_bursts(sid)
+    counts = bt_burst_count(got)
+    took = sum(counts.values())
+    with st.container(border=True):
+        st.markdown("#### ⚡ Bursts and fibrillation")
+        st.caption(
+            "Mark a stretch and what is in it stops being counted as an "
+            "ordinary beat: out of the rate, the amplitudes, the average "
+            "beat and the normality check, and counted under its own "
+            "name instead. Everything else is untouched.")
+        c1, c2, c3, c4 = st.columns([1.3, 1.3, 1.5, 1.2],
+                                    vertical_alignment="bottom")
+        akey, bkey, kkey = (f"bt_bu_a_{sid}", f"bt_bu_b_{sid}",
+                            f"bt_bu_k_{sid}")
+        s.setdefault(akey, round(lo, 3))
+        s.setdefault(bkey, round(min(hi, lo + 0.1 * (hi - lo)), 3))
+        if s.get(kkey) not in BT_BURST_KINDS:
+            s[kkey] = BT_BURST_KINDS[0]
+        c1.number_input(f"From ({xu})" if xu else "From", key=akey,
+                        step=0.1, format="%.6g")
+        c2.number_input(f"To ({xu})" if xu else "To", key=bkey,
+                        step=0.1, format="%.6g")
+        c3.selectbox("Call it", BT_BURST_KINDS, key=kkey)
+        c4.button("⚡ Mark it", key=f"btb_bumark_{sid}", **STRETCH,
+                  on_click=bt_burst_add,
+                  args=(sid, float(s[akey]), float(s[bkey]), str(s[kkey])),
+                  help="A peak counts as inside when its own highest "
+                       "point is, so the beats either side are kept.")
+        if not spans:
+            st.caption("Nothing marked. The times are the recording's "
+                       "own; read them off the plot above.")
+            return
+        for n, span in enumerate(spans):
+            r1, r2 = st.columns([5, 1], vertical_alignment="center")
+            inside = counts.get(span["kind"], 0)
+            r1.markdown(
+                f"{span['kind']} · **{span['from']:.4g} – "
+                f"{span['to']:.4g}{(' ' + xu) if xu else ''}** "
+                f"({span['to'] - span['from']:.4g}"
+                f"{(' ' + xu) if xu else ''} long)")
+            r2.button("✕", key=f"btb_budrop_{sid}_{n}", **STRETCH,
+                      on_click=bt_burst_drop, args=(sid, n),
+                      help="Unmark this stretch; its peaks go back into "
+                           "the ordinary analysis.")
+        if took:
+            st.info(
+                f"{took} peak(s) are in marked stretches and are out of "
+                "the ordinary analysis: "
+                + ", ".join(f"{n} in {kind.split(' ', 1)[-1].lower()}"
+                            for kind, n in sorted(counts.items()))
+                + f". The rest ({len(got['beats'])} beats) is what every "
+                  "number on this tab is from.", icon="⚡")
+        else:
+            st.caption("No peak falls inside what is marked, so nothing "
+                       "has been taken out.")
+
+
 def bt_set_name(sid, got=None):
     """What this recording is called: the analysis knows it under one
     name, the set it came from under another, and either may be blank.
@@ -43832,11 +44144,30 @@ def bt_keep_normal_box(sid, got, frame, line, chosen, said):
                   "not_alike": [str(r["Measure"]) for r in
                                 frame.to_dict("records")
                                 if not bool(r.get("Alike"))],
+                  # flat, so 🗂 Cells can show them in its list without
+                  # opening every cell's saved files
+                  "normal_of": int(len(frame)),
+                  "normal_pass": int(sum(bool(r.get("Alike")) for r in
+                                         frame.to_dict("records"))),
+                  "normal_p_line": float(line),
                   "in_words_for": chosen,
-                  "results": {str(r["Measure"]): {"W": float(r["W"]),
-                                                  "p": float(r["p"]),
-                                                  "alike": bool(r["Alike"])}
-                              for r in frame.to_dict("records")}}
+                  # Only `results` reaches the items index, and 📊 Across
+                  # cells reads those columns as numbers, so they are
+                  # flat: a dict in a cell is no use to either. The
+                  # per-measure detail is in `measures` above and in the
+                  # table saved beside this.
+                  "results": dict(
+                      {"Measures alike": int(sum(
+                          bool(r.get("Alike"))
+                          for r in frame.to_dict("records"))),
+                       "Measures tested": int(len(frame)),
+                       "normal_pass": int(sum(
+                           bool(r.get("Alike"))
+                           for r in frame.to_dict("records"))),
+                       "normal_of": int(len(frame)),
+                       "normal_p_line": float(line)},
+                      **{f"p, {r['Measure']}": float(r["p"])
+                         for r in frame.to_dict("records")})}
         lines = [f"Shapiro-Wilk on {name}, at p < {line:g}."]
         if said:
             lines.append(bta.normality_word(said)
@@ -43856,8 +44187,9 @@ def bt_keep_normal_box(sid, got, frame, line, chosen, said):
         db_test_box(f"bt_nmkeep_{sid}_", f"btb_nmkeep_{sid}",
                     f"Shapiro-Wilk, {name}", build,
                     "Every measure's W and p as they are here, on the "
-                    "cell's page in 🗂 Cells. The test behind a mean ± SD "
-                    "you publish, kept with the cell it came from.")
+                    "cell's page in 🗂 Cells, and the count in that "
+                    "tab's Normality column — keeping it is how a "
+                    "recording is marked as ready to report.")
 
 
 def bt_mean_beats(sid, got):
@@ -47538,7 +47870,34 @@ def cells_cover(card, pictures):
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
                  "Cell type", "Sample", "Condition", "Notes", "Analyses",
-                 "Saved", "Last saved", "Analysed by", "_card"]
+                 "Normality", "_normal_share", "Saved", "Last saved",
+                 "Analysed by", "_card"]
+
+
+def cells_normal_of(mine):
+    """
+    How many of a cell's measures scatter in the ordinary way, from the
+    newest Shapiro-Wilk run kept in it. -> (passed, of, share), or
+    (None, None, None) where no run has been kept.
+
+    It is read from the saved item's own row rather than fetched, so
+    the list of every cell costs nothing extra to draw. Keeping a run
+    from 💓 Beat analysis is what puts a cell in this column: that is
+    the moment somebody decided the recording was worth reporting.
+    """
+    if mine is None or getattr(mine, "empty", True):
+        return None, None, None
+    if "normal_of" not in mine.columns:
+        return None, None, None
+    rows = mine[pd.to_numeric(mine["normal_of"], errors="coerce").notna()]
+    if rows.empty:
+        return None, None, None
+    if "saved_at" in rows:
+        rows = rows.sort_values("saved_at")
+    last = rows.iloc[-1]
+    of = int(float(last["normal_of"]))
+    passed = int(float(last.get("normal_pass") or 0))
+    return passed, of, (float(passed) / of if of else None)
 
 
 def cells_stamp():
@@ -47599,6 +47958,7 @@ def cells_catalog():
             counts["fitting"] = fits[cell]
         who = sorted({str(v).strip() for v in mine.get("analysed_by", [])
                       if str(v).strip() not in ("", "nan", "None")})
+        passed, of, share = cells_normal_of(mine)
         rows.append({
             "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
@@ -47607,6 +47967,8 @@ def cells_catalog():
             "Condition": str(card.get("condition") or ""),
             "Notes": str(card.get("notes") or ""),
             "Analyses": int(sum(counts.values())),
+            "Normality": ("" if of is None else f"{passed} of {of}"),
+            "_normal_share": share,
             "Saved": " · ".join(f"{CELL_KIND_ICONS.get(kind, '•')} {n}"
                                 for kind, n in sorted(counts.items())),
             "Last saved": saved[-1][:16].replace("T", " ") if saved else "",
@@ -47767,7 +48129,8 @@ def cells_gallery(catalog):
     shown = catalog
     find = str(s.get("cells_find") or "").strip().lower()
     if find:
-        text = shown.drop(columns=["_card"]).astype(str).agg(
+        text = shown.drop(columns=["_card", "_normal_share"],
+                          errors="ignore").astype(str).agg(
             " ".join, axis=1).str.lower()
         shown = shown[text.str.contains(re.escape(find))]
     if s["cells_sort"] == CELLS_SORT[2]:
@@ -47780,9 +48143,19 @@ def cells_gallery(catalog):
         return
     if s["cells_view"] == CELLS_VIEW[1]:
         table = shown.drop(columns=["_card"])
-        event = st.dataframe(table, hide_index=True, **STRETCH,
-                             key="cells_table", on_select="rerun",
-                             selection_mode="single-row")
+        event = st.dataframe(
+            table, hide_index=True, **STRETCH, key="cells_table",
+            on_select="rerun", selection_mode="single-row",
+            column_order=[c for c in table.columns
+                          if not c.startswith("_")],
+            column_config={
+                "_normal_share": None,
+                "Normality": st.column_config.TextColumn(
+                    help="How many of the cell's measures scatter in the "
+                         "ordinary way, from the newest Shapiro-Wilk run "
+                         "kept in it. Blank means none has been kept: "
+                         "keep one from 📊 Normality in 💓 Beat analysis "
+                         "when the recording is ready to report.")})
         try:
             rows = list(event.selection.rows or [])
         except Exception:
@@ -47795,8 +48168,10 @@ def cells_gallery(catalog):
                       **STRETCH)
         else:
             t1.caption("Click a row to open its cell.")
-        t2.download_button("💾 This list (CSV)",
-                           table.to_csv(index=False).encode("utf-8"),
+        t2.download_button(
+            "💾 This list (CSV)",
+            table.drop(columns=["_normal_share"],
+                       errors="ignore").to_csv(index=False).encode("utf-8"),
                            file_name="cells.csv", mime="text/csv",
                            key="cellsb_listcsv", **STRETCH)
         return
