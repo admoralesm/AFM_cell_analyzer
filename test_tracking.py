@@ -492,6 +492,59 @@ def main():
           all(40 <= int(e["index"]) <= 119 for e in got_part),
           str([int(e["index"]) for e in got_part]))
 
+    # ---- the probe going in, holding, coming out ----
+    print()
+    print("presses are read off how deep the probe is, not off the length")
+    E = aa.AutoCellAnalysis.probe_episodes
+    tt = np.arange(0, 120, 0.1)
+
+    three = np.full(tt.size, 1.2)
+    for c0 in (20, 55, 90):
+        three[(tt >= c0) & (tt < c0 + 12)] = 11.0
+    got = E(tt, three)
+    check("three presses are found", len(got["episodes"]) == 3,
+          str(len(got["episodes"])))
+    check("each with its own going in, holding and coming out",
+          all(e["approach"][0] <= e["hold"][0] < e["hold"][1]
+              <= e["retreat"][1] for e in got["episodes"]))
+    check("and the hold is where it is actually deep",
+          all(abs(e["hold"][0] - c0) < 1.0
+              for e, c0 in zip(got["episodes"], (20, 55, 90))),
+          str([round(e["hold"][0], 1) for e in got["episodes"]]))
+
+    flat = E(tt, np.full(tt.size, 1.2))
+    check("a probe that just rests there gives no press, and says why",
+          not flat["episodes"] and "unbroken contact" in flat["note"],
+          flat["note"][:80])
+
+    # one spike must not pass for a press, nor hijack the plateau of a
+    # real one: on the real recording a single mis-measured frame read
+    # as 24.7 px and left the 632 s hold labelled "coming out"
+    spike = np.full(tt.size, 1.2)
+    spike[500] = 30.0
+    check("a single wild frame is not a press",
+          not E(tt, spike)["episodes"],
+          str(len(E(tt, spike)["episodes"])))
+
+    held = np.full(tt.size, 1.2)
+    held[tt >= 30] = 12.0
+    held[tt == tt[300]] = 25.0          # the glitch at the step
+    one = E(tt, held)
+    check("a step followed by a long hold is one press, and the hold is "
+          "the long part, not the glitch",
+          len(one["episodes"]) == 1
+          and one["episodes"][0]["hold_s"] > 60,
+          "" if not one["episodes"] else
+          f"{len(one['episodes'])} press, hold "
+          f"{one['episodes'][0]['hold_s']:.0f} s")
+    check("and it says it was still held when the clip ended",
+          bool(one["episodes"]) and one["episodes"][0]["held_to_the_end"])
+
+    check("too few frames is survived",
+          E(np.arange(3.0), np.ones(3))["episodes"] == [])
+    check("all-NaN depth is survived",
+          E(tt, np.full(tt.size, np.nan))["episodes"] == [])
+
     # ---- the probe must not drag the cell tracker ----
     print()
     print("the cell is followed on a picture with the probe painted out")
