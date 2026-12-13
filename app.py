@@ -15425,6 +15425,7 @@ def auto_results_panel(res):
                 mime="text/csv" if name.endswith(".csv") else "text/plain",
                 key=f"au_dl_{name.rsplit('_', 1)[-1]}", **STRETCH)
     au_send_box(res, sp, unit, stem)
+    au_episodes_box(res, sp, res.get("um_per_px"), stem)
     with st.expander("🔬 How the automatic analysis works, with this "
                      "video's numbers"):
         for kind, text in A.method_text(
@@ -15440,7 +15441,98 @@ def auto_results_panel(res):
                 st.markdown(text)
 
 
-def au_send_box(res, sp, unit, stem):
+def au_episodes_box(res, sp, um, stem):
+    """
+    🤏 Every time the probe pressed in, held, and let go.
+
+    Read off how deep the probe is into the cell, not off the length
+    trace, so it says what the PROBE did; the cell's length, width and
+    area in each part say what the CELL did about it. Each part carries
+    its own times on the video's clock, which is what a force recording
+    made alongside is lined up against.
+    """
+    tab = aa.AutoCellAnalysis.episode_table(res, um)
+    rows, eps = tab["rows"], tab["episodes"]
+    with st.container(border=True):
+        st.markdown("#### 🤏 The probe going in, holding, and coming out")
+        if not eps:
+            st.info(tab["note"] or "No press found.", icon="🤏")
+            st.caption(
+                "A recording where the probe simply rests against the "
+                "cell has nothing to split out. Nothing is invented from "
+                "the noise: the length and the beats above still stand.")
+            return
+        lu, au_ = tab["length_unit"], tab["area_unit"]
+        bits = []
+        for e in eps:
+            tail = (" and was still held when the clip ended"
+                    if e["held_to_the_end"] else
+                    f", let go over {e['retreat'][1] - e['retreat'][0]:.1f} s")
+            bits.append(
+                f"**#{e['n']}** went in at **{e['approach'][0]:.1f} s**, "
+                f"held **{e['hold_s']:.0f} s** at "
+                f"**{e['held_px']:.1f} px** in (deepest "
+                f"{e['deepest_px']:.1f}){tail}.")
+        st.markdown("\n\n".join(bits))
+        frame = pd.DataFrame([{
+            "Press": (f"#{r['episode']}" if r["episode"] else "—"),
+            "Part": r["part"],
+            "From (s)": round(r["from"], 2),
+            "To (s)": round(r["to"], 2),
+            "Lasts (s)": round(r["lasts"], 2),
+            f"Length ({lu})": round(r["length"], 2),
+            "Length change (%)": (round(r["length_change_pct"], 2)
+                                  if np.isfinite(r["length_change_pct"])
+                                  else None),
+            f"Width ({lu})": round(r["width"], 2),
+            f"Area ({au_})": round(r["area"], 1),
+            "Indent (px)": round(r["indent"], 2),
+            "Beats": r["beats"],
+        } for r in rows])
+        st.dataframe(frame, hide_index=True, **STRETCH)
+        st.caption(
+            f"Length and area are measured straight off each picture, "
+            f"not carried over from the first frame. The resting length "
+            f"is {tab['resting_length']:.1f} {lu}; **Length change** is "
+            "each part against that, **+ longer, − shorter** (a cell "
+            "pressed from the side usually bulges longer). Two things "
+            "to hold in mind about the absolute numbers. The edge is "
+            "cut at a grey level, and on single frames the cell's faint "
+            "tapering ends survive that cut more often than they do on "
+            "the averaged first seconds, so the absolute length runs "
+            "about 8% above the outline found there — a constant offset "
+            "that cancels out of the changes. And the probe is left out "
+            "of the area, because it is darker than any cell and would "
+            "be counted as one, so a deeper press lowers the area partly "
+            "by hiding more of the cell rather than by squashing it.")
+
+        db_data_box("auep_", "aub_epkeep",
+                    f"Probe presses, {stem}",
+                    "The probe's presses with the cell in each part",
+                    frame,
+                    record={"presses": len(eps),
+                            "resting_length": float(tab["resting_length"]),
+                            "length_unit": lu, "area_unit": au_,
+                            "video": stem})
+
+        st.markdown("**📤 Send a part's length to the analysis**")
+        pick = st.selectbox(
+            "Which part", list(range(len(rows))),
+            format_func=lambda i: (
+                f"{rows[i]['part']}"
+                + (f" · press {rows[i]['episode']}" if rows[i]["episode"]
+                   else "")
+                + f"  ({rows[i]['from']:.1f}–{rows[i]['to']:.1f} s, "
+                  f"{rows[i]['beats']} beat(s))"),
+            key="auep_part")
+        r = rows[int(pick)]
+        au_send_box(res, sp, lu, stem, only=(r["from"], r["to"]),
+                    label=(f"{r['part']}"
+                           + (f" {r['episode']}" if r["episode"] else "")
+                           + f", {stem}"))
+
+
+def au_send_box(res, sp, unit, stem, only=None, label=None):
     """
     📤 The video's own measurements sent to the analysis tabs.
 
@@ -15455,8 +15547,12 @@ def au_send_box(res, sp, unit, stem):
     if not traces:
         return
     names = list(traces)
-    with st.expander("📤 Send what the video measured to the analysis",
-                     expanded=False):
+    # Called a second time for one part of one press, so its widgets
+    # need keys of their own or Streamlit refuses the duplicates.
+    k = "" if only is None else f"_{only[0]:.0f}_{only[1]:.0f}"
+    title = ("📤 Send what the video measured to the analysis" if only is None
+             else f"📤 Send just this part ({only[0]:.1f}–{only[1]:.1f} s)")
+    with st.expander(title, expanded=False):
         st.caption(
             "The video's own readings, as a recording the analysis tabs "
             "can work on: 💓 Beat analysis counts their peaks, averages "
@@ -15464,21 +15560,24 @@ def au_send_box(res, sp, unit, stem):
             "in the ordinary way; 📚 Stack & compare puts one cell "
             "against another. The time is the video's own, from the "
             "start of the analysed range.")
-        if s.get("au_send_what") not in names:
-            s["au_send_what"] = names[0]
+        if s.get(f"au_send_what{k}") not in names:
+            s[f"au_send_what{k}"] = names[0]
         c1, c2 = st.columns([2, 2])
-        c1.selectbox("Which reading", names, key="au_send_what")
-        t, v, shown = traces[str(s["au_send_what"])]
-        base = f"{stem} {str(s['au_send_what']).split(' (')[0].lower()}"
-        s.setdefault("au_send_name", base)
-        if str(s.get("_au_send_auto") or "") != base:
-            s["au_send_name"] = base
-            s["_au_send_auto"] = base
-        c2.text_input("Call it", key="au_send_name")
-        name = str(s.get("au_send_name") or base).strip() or base
+        c1.selectbox("Which reading", names, key=f"au_send_what{k}")
+        t, v, shown = traces[str(s[f"au_send_what{k}"])]
+        base = (label or f"{stem} "
+                 f"{str(s[f'au_send_what{k}']).split(' (')[0].lower()}")
+        s.setdefault(f"au_send_name{k}", base)
+        if str(s.get(f"_au_send_auto{k}") or "") != base:
+            s[f"au_send_name{k}"] = base
+            s[f"_au_send_auto{k}"] = base
+        c2.text_input("Call it", key=f"au_send_name{k}")
+        name = str(s.get(f"au_send_name{k}") or base).strip() or base
         ok = np.isfinite(t) & np.isfinite(v)
+        if only is not None:
+            ok = ok & (t >= float(only[0])) & (t <= float(only[1]))
         frame = pd.DataFrame({"Time (s)": t[ok],
-                              str(s["au_send_what"]): v[ok]})
+                              str(s[f"au_send_what{k}"]): v[ok]})
         au_normal_note(res, sp, v[ok], shown)
         if frame.shape[0] < 3:
             st.caption("Too few frames in this reading to send.")
@@ -15491,28 +15590,28 @@ def au_send_box(res, sp, unit, stem):
                  ("Contractions found", int(res.get("n_events") or 0))]
         b1, b2, b3 = st.columns(3)
         went = None
-        if b1.button("💓 To beat analysis", key="aub_tobeats", **STRETCH,
+        if b1.button("💓 To beat analysis", key=f"aub_tobeats{k}", **STRETCH,
                      help="As a new recording there: its peaks one by "
                           "one, the average beat, and Shapiro-Wilk on "
                           "whether they scatter in the ordinary way."):
             send_to_analysis(name, frame, source="the video", stats=stats,
                              zero_mode="As in the file", meta=meta)
             went = "💓 Beat analysis"
-        if b2.button("📚 To stack & compare", key="aub_tostack", **STRETCH,
+        if b2.button("📚 To stack & compare", key=f"aub_tostack{k}", **STRETCH,
                      help="As a file there, to put beside another cell "
                           "or another time of this one."):
             send_to_stack(name, frame, source="the video", stats=stats,
                           zero_mode="As in the file", meta=meta)
             went = "📚 Stack & compare"
-        if b3.button("🔗 To series", key="aub_toseries", **STRETCH,
+        if b3.button("🔗 To series", key=f"aub_toseries{k}", **STRETCH,
                      help="As one line of a series graph."):
             send_to_series(name, frame, source="the video", stats=stats,
                            zero_mode="As in the file", meta=meta)
             went = "🔗 Series"
         if went:
-            s["_au_send_note"] = f"✅ “{name}” sent to {went}."
+            s[f"_au_send_note{k}"] = f"✅ “{name}” sent to {went}."
             app_rerun_here()
-        note = s.pop("_au_send_note", None)
+        note = s.pop(f"_au_send_note{k}", None)
         if note:
             st.success(note)
 
