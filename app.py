@@ -47585,6 +47585,11 @@ def fm_from_cell_box(cell, empty=False):
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**⚡ Force**")
+            st.caption(
+                "A force run already draws in **2️⃣ What to draw** "
+                "above, with no need for this. These buttons put one on "
+                "💓 Beat analysis, which 3️⃣ below needs to pair the "
+                "beats one by one.")
             if not force:
                 st.caption(
                     "Nothing from 💓 Beat analysis is kept in this cell "
@@ -47688,9 +47693,115 @@ def fm_drawn(cell, src):
     return got
 
 
-def fm_stack_figure(drawn):
+FM_BANDS = (("Before the press", "rgba(43,108,176,0.10)"),
+            ("Compression", "rgba(197,48,48,0.12)"),
+            ("After the press", "rgba(56,161,105,0.10)"))
+
+
+def fm_press_bands(cell, src):
+    """(from, to, what it is) for before / during / after the press, off
+    the video's own episodes, so every panel can be shaded the same and
+    a force run lined up against them by eye."""
+    got = fm_drawn(cell, src)
+    if isinstance(got, str):
+        return []
+    res = st.session_state.get("_fm_eps_res")
+    eps = st.session_state.get(f"_fm_eps_{cell}_{src['item_id']}")
+    if eps is None:
+        t = got[0]
+        eps = []
+        # The trace kept with an analysis has no probe depth in it, so
+        # the press is taken from the analysis open on 🎬 Video when it
+        # is the same recording; otherwise there is nothing to shade and
+        # the panels are drawn plain rather than guessed at.
+        live = st.session_state.get("au_result")
+        if isinstance(live, dict) and "gap_px" in live and "t" in live:
+            e = aa.AutoCellAnalysis.probe_episodes(
+                np.asarray(live["t"], float),
+                -np.asarray(live["gap_px"], float))
+            for x in e["episodes"]:
+                eps.append((float(x["approach"][0]),
+                            float(x["retreat"][1]),
+                            float(x["hold"][0])))
+        st.session_state[f"_fm_eps_{cell}_{src['item_id']}"] = eps
+    if not eps:
+        return []
+    t0, t1 = float(np.nanmin(got[0])), float(np.nanmax(got[0]))
+    a, b, held = eps[0]
+    # Where the probe is fully onto the cell, which is the moment a
+    # force recorded beside it starts reading: lining up on the START
+    # of the approach puts the force early by however long going in
+    # took.
+    st.session_state["_fm_touch_at"] = held
+    out = []
+    if a > t0:
+        out.append((t0, a, FM_BANDS[0][0], FM_BANDS[0][1]))
+    out.append((a, b, FM_BANDS[1][0], FM_BANDS[1][1]))
+    if b < t1:
+        out.append((b, t1, FM_BANDS[2][0], FM_BANDS[2][1]))
+    return out
+
+
+def fm_suggest_offset(video, other, bands):
+    """How far to move ``other`` so its quiet stretches fall where the
+    video's do. Returns (seconds, why) or (None, why).
+
+    The press is the one event both instruments saw. Matching it beat
+    by beat is step 3's job; here it only has to be close enough to
+    look right, so the two are lined up on where each becomes busy --
+    the moment the cell starts being pressed shows in a force trace as
+    plainly as in a length one.
+    """
+    if not bands or len(bands) < 2:
+        return None, "The press is not marked, so there is nothing to " \
+                     "line up against. Open this cell's video on 🎬 Video."
+    press0 = st.session_state.get("_fm_touch_at")
+    if press0 is None:
+        press0 = (bands[1][0] if bands[0][2].startswith("Before")
+                  else bands[0][0])
+    press0 = float(press0)
+
+    def busy_from(t, v):
+        """When a trace stops being quiet: the first time its local
+        spread passes a quarter of the way to its biggest."""
+        t = np.asarray(t, float)
+        v = np.asarray(v, float)
+        ok = np.isfinite(t) & np.isfinite(v)
+        t, v = t[ok], v[ok]
+        if t.size < 20:
+            return None
+        n = max(5, int(0.02 * t.size))
+        pad = np.r_[np.full(n, v[0]), v, np.full(n, v[-1])]
+        roll = np.array([pad[i:i + 2 * n].std() for i in range(v.size)])
+        lo = float(np.percentile(roll, 10))
+        hi = float(np.percentile(roll, 95))
+        if not np.isfinite(hi) or hi <= lo:
+            return None
+        over = np.nonzero(roll >= lo + 0.25 * (hi - lo))[0]
+        return float(t[over[0]]) if over.size else None
+
+    mine = busy_from(other["t"], other["v"])
+    if mine is None:
+        return None, "This recording never settles into a quiet stretch, " \
+                     "so there is no moment to line up on."
+    return press0 - mine, (
+        f"It becomes busy at {mine:.1f} s and the probe is fully onto "
+        f"the cell at {press0:.1f} s, so moving it {press0 - mine:+.2f} s "
+        "puts the two together. Check it by eye and adjust.")
+
+
+def fm_take_offset(key, value):
+    st.session_state[key] = float(value)
+
+
+def fm_stack_figure(drawn, bands=()):
     """One panel per recording, sharing a time axis, so several can be
-    read against each other without two scales on one pair of axes."""
+    read against each other without two scales on one pair of axes.
+
+    ``bands`` shades before / during / after the press across every
+    panel, which is what makes a force run and a length line up by eye:
+    the same stretch of time is the same colour on both.
+    """
     from plotly.subplots import make_subplots
     rows = len(drawn)
     fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
@@ -47704,6 +47815,11 @@ def fm_stack_figure(drawn):
             row=i, col=1)
         fig.update_yaxes(title_text=d["what"], row=i, col=1,
                          title_font=dict(size=11))
+    for b0, b1, what, colour in bands:
+        fig.add_vrect(x0=b0, x1=b1, fillcolor=colour, line_width=0,
+                      layer="below",
+                      annotation_text=what, annotation_position="top left",
+                      annotation_font_size=10, row="all", col=1)
     fig.update_xaxes(title_text="time (s)", row=rows, col=1)
     fig.update_layout(height=max(240, 190 * rows), showlegend=False,
                       margin=dict(l=10, r=10, t=34, b=10))
@@ -47767,8 +47883,13 @@ def fm_cell_first_box():
             bad.append((d, got))
             continue
         t, v, what = got
-        drawn.append({"t": t, "v": v, "what": what, "kind": d["kind"],
-                      "title": f"{d['icon']} {d['name']}  ·  {d['when']}"})
+        shift = float(s.get(f"fm_off_{d['item_id']}") or 0.0)
+        drawn.append({"t": np.asarray(t, float) + shift, "v": v,
+                      "what": what, "kind": d["kind"], "src": d,
+                      "shift": shift,
+                      "title": f"{d['icon']} {d['name']}  ·  {d['when']}"
+                               + (f"  (moved {shift:+.2f} s)"
+                                  if shift else "")})
     for d, why in bad:
         missing = "404" in why or "not found" in why.lower()
         if d["kind"] == "video" and missing:
@@ -47800,14 +47921,69 @@ def fm_cell_first_box():
     if fixed:
         (st.success if fixed.startswith("✅") else st.warning)(fixed)
     if drawn:
-        st.plotly_chart(fm_stack_figure(drawn), key="fmc_stack", **STRETCH)
-        st.caption(
-            "One panel each, sharing the time axis, rather than two "
-            "scales on one pair of axes: a force in nN and a length in "
-            "per cent cannot share a y without one of them being "
-            "misread. Below, a force and a length are lined up against "
-            "each other properly, with the offset between their clocks "
-            "worked out.")
+        # the press, shaded across every panel, from whichever video is
+        # drawn: the same stretch of time the same colour on each
+        bands = []
+        for d in drawn:
+            if d["kind"] == "video":
+                bands = fm_press_bands(cell, d["src"])
+                if bands:
+                    bands = [(b0 + d["shift"], b1 + d["shift"], w, c)
+                             for b0, b1, w, c in bands]
+                    break
+        st.plotly_chart(fm_stack_figure(drawn, bands), key="fmc_stack",
+                        **STRETCH)
+        if bands:
+            st.caption(
+                "Shaded the same on every panel: **before the press**, "
+                "**the compression**, **after the press**, taken from "
+                "the probe's own depth. A force recorded alongside "
+                "should have its own before and after falling in the "
+                "same places — that is the match, and it can be seen "
+                "rather than worked out.")
+        else:
+            st.caption(
+                "One panel each, sharing the time axis, rather than two "
+                "scales on one pair: a force in nN and a length in per "
+                "cent cannot share a y without one being misread. To "
+                "shade the press on every panel, open this cell's video "
+                "on 🎬 Video — the press is read off the probe's depth, "
+                "which the kept trace does not carry.")
+        if len(drawn) > 1:
+            with st.expander("⏱ Slide one to line it up", expanded=False):
+                st.caption(
+                    "Two instruments started at different moments read "
+                    "the same event at different times. Move one until "
+                    "its before and after sit in the shaded stretches. "
+                    "This moves the picture only; nothing saved changes.")
+                vid = next((x for x in drawn if x["kind"] == "video"),
+                           None)
+                for d in chosen:
+                    c1, c2 = st.columns([2, 1],
+                                        vertical_alignment="bottom")
+                    c1.number_input(
+                        f"{d['icon']} {d['name']}", value=float(
+                            s.get(f"fm_off_{d['item_id']}") or 0.0),
+                        step=0.1, format="%.2f",
+                        key=f"fm_off_{d['item_id']}",
+                        help="Seconds to move it by, + later, − earlier.")
+                    if d["kind"] == "video" or vid is None:
+                        continue
+                    me = next((x for x in drawn
+                               if x["src"]["item_id"] == d["item_id"]), None)
+                    if me is None:
+                        continue
+                    guess, why = fm_suggest_offset(vid, me, bands)
+                    if guess is None:
+                        c2.caption(why)
+                        continue
+                    c2.button(
+                        f"🎯 Suggest {guess:+.2f} s",
+                        key=f"fmb_guess_{d['item_id']}", **STRETCH,
+                        on_click=fm_take_offset,
+                        args=(f"fm_off_{d['item_id']}",
+                              float(me["shift"]) + guess),
+                        help=why)
     return cell
 
 
