@@ -83,6 +83,13 @@ class Config:
     AUTO_EVENT_MERGE_S = 0.25
     AUTO_PROBE_MOVE_MIN_PX = 3.0      # less than this = "probe did not move"
     AUTO_OVERLAP_MIN_FRAC = 0.05      # of the cell area under the probe
+    # Contact is the gap closing, not a share of the area. A probe
+    # touching the END of a long cell covers only a sliver of its area,
+    # well under the 5% above, so the area test alone reports "never
+    # came over the cell" through the whole of first contact. Both the
+    # contour and the tip are sub-pixel fits good to about a pixel, so
+    # a gap this small is touching as far as the picture can tell.
+    AUTO_CONTACT_GAP_PX = 1.5
     # The length is read from where the cell's two ends are. Once the
     # probe is over one of them that end's reading is the probe's edge,
     # not the cell's, and the "length" it gives is noise — which the
@@ -798,6 +805,41 @@ class AutoCellAnalysis:
     # ------------------------------ events ------------------------------
 
     @staticmethod
+    def runs_of(flag):
+        """The stretches where a boolean run is True, as (first, last)
+        index pairs, both ends inside the stretch."""
+        f = np.asarray(flag, dtype=bool)
+        if f.size == 0 or not f.any():
+            return []
+        edges = np.diff(f.astype(np.int8))
+        starts = list(np.nonzero(edges == 1)[0] + 1)
+        ends = list(np.nonzero(edges == -1)[0])
+        if f[0]:
+            starts.insert(0, 0)
+        if f[-1]:
+            ends.append(f.size - 1)
+        return list(zip(starts, ends))
+
+    @staticmethod
+    def marked_frames(t, spans):
+        """Which frames you said the cell was under the probe in. `spans`
+        is a list of (from_s, to_s) in the video's own seconds; a span
+        given the wrong way round is read either way."""
+        t = np.asarray(t, dtype=np.float64)
+        said = np.zeros(t.shape, dtype=bool)
+        for sp in (spans or []):
+            try:
+                a, b = float(sp[0]), float(sp[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if not (np.isfinite(a) and np.isfinite(b)):
+                continue
+            if b < a:
+                a, b = b, a
+            said |= (t >= a) & (t <= b)
+        return said
+
+    @staticmethod
     def detect_events(t: np.ndarray, pct: np.ndarray,
                       ok: Optional[np.ndarray] = None) -> dict:
         """Contractions = dips of the length trace below its own running
@@ -1082,7 +1124,8 @@ class AutoCellAnalysis:
                 probe_diameter_um: Optional[float] = None,
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
-                cell_outline=None, probe_hint=None) -> Optional[dict]:
+                cell_outline=None, probe_hint=None,
+                under_probe=None) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1430,8 +1473,18 @@ class AutoCellAnalysis:
             # probe's edge moving, not the cell's. Those frames are not
             # measured: the length is set aside, so no contraction is
             # found in them and nothing is averaged over them.
-            covered = (np.asarray(overlap, dtype=np.float64)
-                       >= float(Config.AUTO_COVERED_FRAC))
+            gap_a = np.asarray(gap, dtype=np.float64)
+            touching = (np.isfinite(gap_a)
+                        & (gap_a <= float(Config.AUTO_CONTACT_GAP_PX)))
+            covered = ((np.asarray(overlap, dtype=np.float64)
+                        >= float(Config.AUTO_COVERED_FRAC)) | touching)
+            # What you marked by hand wins. The overlap test can only see
+            # the probe come over the cell *in the picture*; a probe that
+            # comes down onto it, or a cell that slides under a probe the
+            # tracker then loses, both look like no contact at all. You can
+            # see it in the video, so your word settles it.
+            said = A.marked_frames(t, under_probe)
+            covered = covered | said
             measurable = np.isfinite(length_pct) & ~covered
             length_pct = np.where(measurable, length_pct, np.nan)
             ev = A.detect_events(t, length_pct, ok=measurable)
@@ -1500,10 +1553,14 @@ class AutoCellAnalysis:
                 cell_disp, float(Config.AUTO_EVENT_BASELINE_S) / dt_med)))
             max_overlap = float(np.max(overlap))
             ov_idx = np.nonzero(
-                overlap >= float(Config.AUTO_OVERLAP_MIN_FRAC))[0]
+                (np.asarray(overlap, dtype=np.float64)
+                 >= float(Config.AUTO_OVERLAP_MIN_FRAC)) | touching)[0]
             t_first_overlap = float(t[ov_idx[0]]) if ov_idx.size else None
             min_gap = float(np.nanmin(gap)) if np.isfinite(gap).any() \
                 else float("nan")
+            said_idx = np.nonzero(said)[0]
+            t_first_said = float(t[said_idx[0]]) if said_idx.size else None
+            n_said = int(len(A.runs_of(said)))
             move_thr = float(Config.AUTO_PROBE_MOVE_MIN_PX)
             probe_moved = bool(np.isfinite(max_disp) and max_disp > move_thr)
             cell_moved = bool(max_cell_disp > move_thr)
@@ -1513,26 +1570,57 @@ class AutoCellAnalysis:
                     return f"{v_px * um:.{nd}f} µm"
                 return f"{v_px:.{nd}f} px"
 
-            if probe is None:
-                verdict = ("No probe found in the picture, so compression "
-                           "cannot be judged.")
-                code = "no_probe"
-            elif (t_first_overlap is not None and not probe_moved
-                  and t_first_overlap <= float(t[0]) + 0.5):
+            if (probe is not None and t_first_overlap is not None
+                    and not probe_moved
+                    and t_first_overlap <= float(t[0]) + 0.5):
                 # v1.9.6: probe resting on top of the cell all along
+                rests = (f"covering up to {100 * max_overlap:.0f}% of it"
+                         if max_overlap >= 0.05 else
+                         f"just touching it, closest {_len(min_gap)}")
                 verdict = (f"The probe rests on top of the cell for the "
-                           f"whole range (covering up to "
-                           f"{100 * max_overlap:.0f}% of it; the cell under "
-                           f"it is rebuilt) and did not move (max "
+                           f"whole range ({rests}; the cell under it is "
+                           f"rebuilt) and did not move (max "
                            f"{max_disp:.2f} px): no pressing movement in "
                            "this range.")
                 code = "probe_on_cell"
             elif t_first_overlap is not None:
+                how_much = (f"up to {100 * max_overlap:.0f}% of the cell "
+                            "covered"
+                            if max_overlap >= 0.05 else
+                            f"touching it, closest {_len(min_gap)}, with "
+                            f"only {100 * max_overlap:.1f}% of its area "
+                            "under the tip")
                 verdict = (f"The probe is over the cell from t = "
-                           f"{t_first_overlap:.2f} s (up to "
-                           f"{100 * max_overlap:.0f}% of the cell covered): "
+                           f"{t_first_overlap:.2f} s ({how_much}): "
                            "compression is possible in this range.")
                 code = "probe_over_cell"
+            elif t_first_said is not None:
+                # You told it, and your word beats the picture test --
+                # including when no probe could be found at all. A probe
+                # coming DOWN onto the cell, and a cell sliding under a
+                # probe whose outline the tracker then loses, both look
+                # from above like no contact.
+                because = ("No probe could be found in the picture at all"
+                           if probe is None else
+                           "The picture itself did not show the probe come "
+                           "over the cell")
+                verdict = (
+                    f"You marked the cell as under the probe from t = "
+                    f"{t_first_said:.2f} s "
+                    f"({100 * float(np.mean(said)):.0f}% of this range, "
+                    f"{n_said} stretch(es)). Those frames are left out of "
+                    f"the length, so nothing is measured across them. "
+                    f"{because}, which is what you would expect if the "
+                    "probe comes down onto it rather than across it, or "
+                    "if the cell slid under and the outline could not "
+                    "follow.")
+                code = "probe_over_cell_said"
+            elif probe is None:
+                verdict = ("No probe found in the picture, so compression "
+                           "cannot be judged. If you can see the cell go "
+                           "under the probe, mark the stretch by hand and "
+                           "those frames are left out just the same.")
+                code = "no_probe"
             elif probe_moved or cell_moved:
                 verdict = ("Probe and cell moved relative to the picture "
                            f"(probe up to {_len(max_disp)}, cell up to "
@@ -1544,7 +1632,8 @@ class AutoCellAnalysis:
                            f"not move (max {max_disp:.2f} px) and stays "
                            f"{_len(min_gap)} from the cell.")
                 code = "no_compression"
-            if (code != "probe_over_cell" and np.isfinite(focus_ratio)
+            if (code not in ("probe_over_cell", "probe_over_cell_said")
+                    and np.isfinite(focus_ratio)
                     and focus_ratio > 1.4):
                 verdict += (" The probe edge changes sharpness by "
                             f"×{focus_ratio:.2f}, so it probably moved up "
@@ -1591,6 +1680,9 @@ class AutoCellAnalysis:
                 # which frames the length could actually be read on, and
                 # which were set aside because the probe was over the cell
                 "measurable": measurable, "covered": covered,
+                "covered_said": said,
+                "covered_said_frac": float(np.mean(said)) if said.size
+                else 0.0,
                 "covered_frac": float(np.mean(covered)) if covered.size
                 else 0.0,
                 "covered_cut": float(Config.AUTO_COVERED_FRAC),
@@ -2413,10 +2505,15 @@ class AutoCellAnalysis:
             # but when the probe is over the cell that is almost always
             # the reason, and it is the one the reader can act on.
             share = float(res.get("covered_frac") or 0.0)
+            said = float(res.get("covered_said_frac") or 0.0)
+            how = ("" if said < 0.005 else
+                   " (all of it marked by hand)" if said >= share - 0.005
+                   else f" ({100 * said:.0f}% of the frames marked by hand, "
+                        "the rest found)")
             why = ("the probe was over the cell on "
-                   f"{100 * share:.0f}% of them, where the length is the "
-                   "probe's edge moving rather than the cell's, so they "
-                   "are left out of everything above"
+                   f"{100 * share:.0f}% of them{how}, where the length is "
+                   "the probe's edge moving rather than the cell's, so "
+                   "they are left out of everything above"
                    if share >= 0.02 else
                    "hidden or too blurred on the rest")
             lines.append(
