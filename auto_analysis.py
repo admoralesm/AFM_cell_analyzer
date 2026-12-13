@@ -912,22 +912,31 @@ class AutoCellAnalysis:
             hi = max(lo + 1, start)
             win = L[lo:hi][ok[lo:hi]]
             win = win[np.isfinite(win)]
-            if win.size == 0 or not (ok[i] and np.isfinite(L[i])):
+            if win.size == 0:
                 prev_end = i
                 continue
-            # relaxed: how long it was before it pulled in, taken high
-            # in the window so a neighbouring dip cannot drag it down
-            relaxed = float(np.percentile(win, 80)) * scale
-            contracted = float(L[i]) * scale
+            # How far it pulled in comes from the beat's own amplitude,
+            # which is read off the smooth sub-pixel trace the beats are
+            # found on. The measured length sets the SCALE only. Taking
+            # both ends off the measured length instead differenced two
+            # noisy frames: on a real recording that gave 7.3 ± 14.2 px
+            # with 11 of 61 beats coming out negative, while the trace
+            # it is read against is steady.
+            amp = abs(float(e.get("amp_pct") or 0.0))
+            if not np.isfinite(amp):
+                prev_end = i
+                continue
+            relaxed = float(np.median(win)) * scale
+            shortening = relaxed * amp / 100.0
+            contracted = relaxed - shortening
             prev_end = i
             out["per_beat"].append({
                 "n": len(out["per_beat"]) + 1,
                 "t": float(t[i]),
                 "relaxed": relaxed,
                 "contracted": contracted,
-                "shortening": relaxed - contracted,
-                "shortening_pct": (100.0 * (relaxed - contracted) / relaxed
-                                   if relaxed > 0 else float("nan")),
+                "shortening": shortening,
+                "shortening_pct": amp,
             })
         if not out["per_beat"]:
             return out
@@ -1116,8 +1125,9 @@ class AutoCellAnalysis:
         return out
 
     @staticmethod
-    def _edge_level(wide, geo) -> float:
-        """Where the cell stops and the dish starts, as a grey level.
+    def _edge_level(wide, geo):
+        """(level, the cell is darker) where the cell stops and the dish
+        starts.
 
         Taken once on the reference so every frame is cut at the same
         place. The dish is the outer columns of the wide patch; the cell
@@ -1128,13 +1138,20 @@ class AutoCellAnalysis:
             return float(np.median(wide)) - 1e-3
         dish = float(np.median(np.c_[wide[:, :side], wide[:, -side:]]))
         mid = wide[:, side:-side]
-        body = float(np.percentile(mid, 20))
-        if not np.isfinite(dish) or not np.isfinite(body) or body >= dish:
-            return dish - 1e-3
-        return 0.5 * (dish + body)
+        dark = float(np.percentile(mid, 20))
+        light = float(np.percentile(mid, 80))
+        if not np.isfinite(dish):
+            return float(np.median(wide)) - 1e-3, True
+        # The cell is not always darker than the dish: in some
+        # recordings it is brighter. Whichever side of the dish it sits
+        # further from is the cell, and the edge is half way there.
+        below, above = dish - dark, light - dish
+        if above > below:
+            return 0.5 * (dish + light), False
+        return 0.5 * (dish + dark), True
 
     @staticmethod
-    def _width_of(wide, geo, cut, hide=None):
+    def _width_of(wide, geo, cut, hide=None, half=None, darker=True):
         """(mean width px, area px^2, length px, hidden px) of the cell
         in a wide patch, counting pixels darker than ``cut`` row by row.
 
@@ -1148,7 +1165,7 @@ class AutoCellAnalysis:
         It is mostly the probe itself, not hidden cell, so it is a
         diagnostic and not a measurement of the cell.
         """
-        on = wide < float(cut)
+        on = (wide < float(cut)) if darker else (wide > float(cut))
         hidden = 0.0
         if hide is not None:
             hide = np.asarray(hide, bool)
@@ -1160,9 +1177,40 @@ class AutoCellAnalysis:
             return (float("nan"),) * 3 + (hidden,)
         area = float(per_row.sum())
         idx = np.nonzero(rows)[0]
-        length = float(idx[-1] - idx[0] + 1)
-        return (float(per_row[idx[0]:idx[-1] + 1].mean()), area, length,
-                hidden)
+        a, b = int(idx[0]), int(idx[-1])
+        # Counting the rows that hold any cell makes the length a whole
+        # number of pixels. On a real recording the beats shorten the
+        # cell by about 3 px, so a 1 px step is a third of the signal
+        # and swamps it: 61 beats came out 2.57 ± 2.05 px, every value a
+        # round number. The ends are taken where the cell's width falls
+        # through half its own width instead, which is continuous.
+        # The level is fixed once on the reference and passed in. Worked
+        # out per frame it would move with the cell's own width, and a
+        # contraction thickens the cell: the width change would then be
+        # read as a length change. On a real recording that turned a
+        # 3 px shortening into 30.
+        if half is None or not np.isfinite(half) or half <= 0:
+            half = 0.5 * float(np.median(per_row[a:b + 1]))
+        half = float(half)
+
+        def edge(i0, step):
+            """Where per_row crosses `half` near index i0, going `step`."""
+            i = i0
+            while 0 <= i + step <= per_row.size - 1 and per_row[i] < half:
+                i += step
+            j = i - step
+            if j < 0 or j > per_row.size - 1 or per_row[i] == per_row[j]:
+                return float(i)
+            # linear crossing between the row below half and the one above
+            return float(j + (half - per_row[j]) / (per_row[i] - per_row[j])
+                         * step) if per_row[j] < half else float(i)
+
+        lo = edge(a, 1)
+        hi = edge(b, -1)
+        length = float(abs(hi - lo)) if np.isfinite(hi - lo) else float(b - a)
+        if not (length > 0):
+            length = float(b - a + 1)
+        return (float(per_row[a:b + 1].mean()), area, length, hidden)
 
     @staticmethod
     def _strip_geometry(cell: dict) -> dict:
@@ -1819,7 +1867,7 @@ class AutoCellAnalysis:
             # Where the cell's edge is, as a level between the dish and
             # the cell, fixed once on the reference so every frame is cut
             # at the same place rather than at its own Otsu.
-            cut_rel = A._edge_level(
+            cut_rel, cut_dark = A._edge_level(
                 A._strip(A.paint_out_probe(ref, probe), cell, geo,
                          0.0, 0.0, wide=True), geo)
             # the probe's own outline, with no padding: padding is for
@@ -1827,6 +1875,16 @@ class AutoCellAnalysis:
             pm_f = (np.asarray(probe["mask"], np.float32)
                     if probe is not None
                     else np.zeros_like(ref, dtype=np.float32))
+            # the width that counts as the cell's edge, from the
+            # reference, so every frame is measured against the same one
+            _ref_wide = A._strip(A.paint_out_probe(ref, probe), cell, geo,
+                                 0.0, 0.0, wide=True)
+            _ref_rows = ((_ref_wide < cut_rel) if cut_dark
+                         else (_ref_wide > cut_rel)
+                         ).sum(axis=1).astype(np.float64)
+            _on = np.nonzero(_ref_rows > 0)[0]
+            half_rel = (0.5 * float(np.median(
+                _ref_rows[_on[0]:_on[-1] + 1])) if _on.size else None)
 
             chg = np.full(n_total, np.nan)    # v1.9.5: change vs previous
             prev_small = None
@@ -1888,7 +1946,8 @@ class AutoCellAnalysis:
                 hide = A._strip(pm_f, cell, geo, cdx[i], cdy[i],
                                 wide=True) > 0.5
                 (wrow[i], arow[i], lrow[i],
-                 hrow[i]) = A._width_of(wide, geo, cut_rel, hide)
+                 hrow[i]) = A._width_of(wide, geo, cut_rel, hide,
+                                        half=half_rel, darker=cut_dark)
 
                 # -- probe tip --
                 small = cv2.resize(nrm, (w // 2, h // 2),
