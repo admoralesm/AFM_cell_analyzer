@@ -112,6 +112,9 @@ class Config:
     # of a single frame, that invented 135 of the 144 "beats". The run of
     # consecutively measured frames holding the bottom must be at least
     # this long, in samples and in seconds.
+    # How far past its own outline the probe is painted out when the
+    # cell is followed: enough to take the blurred halo with it.
+    AUTO_PROBE_PAINT_PAD = 4
     AUTO_EVENT_MIN_RUN = 5
     AUTO_EVENT_MIN_RUN_S = 0.30
     AUTO_BORDER_DARK_FRAC = 0.90
@@ -260,6 +263,42 @@ class AutoCellAnalysis:
             return np.array([np.median(yp[i:i + win]) for i in range(n)])
 
     # ------------------------------ probe ------------------------------
+
+    @staticmethod
+    def paint_out_probe(img, probe, cx=None, cy=None, grow=None):
+        """A copy of ``img`` with the probe replaced by flat background.
+
+        The cell is followed by template matching, and a match is driven
+        by whatever has the most contrast in the patch. The probe is far
+        darker than anything else in these pictures and it sits inside
+        the cell's box, so the match locks onto the probe: when the cell
+        moves and the probe does not, the outline stays with the probe
+        and stops following the cell -- worst exactly where the cell is
+        under the probe, which is where the measurement matters. Flat
+        paint leaves the probe no structure to lock onto, in the
+        reference and in every frame alike, so what drives the match is
+        the cell's own faint texture.
+
+        ``cx``/``cy`` place the probe's outline where the probe is in
+        THIS frame; without them the reference position is used.
+        """
+        if probe is None:
+            return img
+        pm = np.asarray(probe["mask"], bool)
+        if cx is not None and np.isfinite(cx):
+            sx = int(round(float(cx) - float(probe["center"][0])))
+            sy = int(round(float(cy) - float(probe["center"][1])))
+            if sx or sy:
+                pm = np.roll(pm, (sy, sx), axis=(0, 1))
+        grow = int(Config.AUTO_PROBE_PAINT_PAD if grow is None else grow)
+        if grow > 0:
+            pm = cv2.dilate(pm.astype(np.uint8),
+                            np.ones((2 * grow + 1,) * 2, np.uint8)).astype(bool)
+        out = img.copy()
+        keep = ~pm
+        out[pm] = float(np.median(img[keep])) if keep.any() \
+            else float(np.median(img))
+        return out
 
     @staticmethod
     def border_peel(norm: np.ndarray) -> dict:
@@ -1368,7 +1407,22 @@ class AutoCellAnalysis:
                 cuts = np.linspace(tx0, tx1, 4).round().astype(int)
                 for j in range(3):
                     parts.append((int(cuts[j]), ty0, int(cuts[j + 1]), ty1))
-            templs = [np.ascontiguousarray(ref[b_:d_, a_:c_])
+            # The cell is followed by matching these patches, and the
+            # match is driven by whatever has the most contrast in them.
+            # The probe's ball is far darker than anything else in the
+            # picture and it sits INSIDE the cell's box, so the match
+            # locks onto the probe: when the cell moves and the probe
+            # does not, the outline stays with the probe and stops
+            # following the cell -- worst exactly where the cell is
+            # under the probe. Painting the probe out with the local
+            # background leaves it no structure to lock onto, in the
+            # reference and in every frame alike, so the faint cell
+            # texture is what drives the match.
+            def paint_probe(img, cx_=None, cy_=None):
+                return A.paint_out_probe(img, probe, cx_, cy_)
+
+            ref_free = paint_probe(ref)
+            templs = [np.ascontiguousarray(ref_free[b_:d_, a_:c_])
                       for (a_, b_, c_, d_) in parts]
 
             def locate(nrm, templ, lx, ly, spad):
@@ -1465,12 +1519,30 @@ class AutoCellAnalysis:
                 frames_idx[i] = start_frame + i
                 nrm, _bg = A.norm_gray(frame)
 
+                # -- where the probe is now --
+                # Measured BEFORE the cell is followed, because the cell
+                # is followed on a copy with the probe painted out and
+                # the paint has to go where the probe actually is.
+                m = None
+                if probe is not None:
+                    if np.isfinite(pcx):
+                        m = A._measure_probe(nrm, probe, pcx, pcy)
+                    if m is None and i % 5 == 0:
+                        p2 = A.find_probe(nrm)
+                        if p2 is not None:
+                            m = A._measure_probe(nrm, probe, *p2["center"])
+
                 # -- cell position (rigid shift vs the reference) --
+                # On a copy with the probe painted out, so the ball's
+                # contrast cannot drag the match off the cell.
+                nrm_free = paint_probe(
+                    nrm, *(m[:2] if m is not None else (None, None)))
                 ndx, ndy, sc, nf = follow_cell(
-                    nrm, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
+                    nrm_free, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
                 if nf == 0:
                     ndx, ndy, sc, nf = follow_cell(
-                        nrm, ldx, ldy, int(Config.AUTO_CELL_RECOVER_PAD))
+                        nrm_free, ldx, ldy,
+                        int(Config.AUTO_CELL_RECOVER_PAD))
                 if nf > 0:
                     ldx, ldy = ndx, ndy
                 cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
@@ -1484,13 +1556,6 @@ class AutoCellAnalysis:
                 prev_small = small
                 pmask = small < dark_frac
                 if probe is not None:
-                    m = None
-                    if np.isfinite(pcx):
-                        m = A._measure_probe(nrm, probe, pcx, pcy)
-                    if m is None and i % 5 == 0:
-                        p2 = A.find_probe(nrm)
-                        if p2 is not None:
-                            m = A._measure_probe(nrm, probe, *p2["center"])
                     if m is not None:
                         pcx, pcy = m[0], m[1]
                         pxs[i], pys[i], psharp[i] = m
