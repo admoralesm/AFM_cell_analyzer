@@ -14851,6 +14851,131 @@ def auto_probe_edge(picture):
     return [np.round(c).astype(np.int32) for c in found if len(c) >= 3]
 
 
+AU_UNDER_KEY = "_au_under"
+
+
+def au_under_spans():
+    """The stretches you marked as the cell being under the probe, in the
+    video's own seconds, oldest first."""
+    out = []
+    for sp in st.session_state.get(AU_UNDER_KEY, []) or []:
+        try:
+            a, b = float(sp[0]), float(sp[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if not (np.isfinite(a) and np.isfinite(b)):
+            continue
+        out.append((min(a, b), max(a, b)))
+    return out
+
+
+def au_under_add(fps):
+    """Keep the stretch now typed in. Runs as a click callback, so the
+    two boxes can be cleared before they are drawn again."""
+    fps = float(fps) if fps and np.isfinite(fps) and fps > 0 else 1.0
+    a = int(st.session_state.get("au_under_from", 0) or 0)
+    b = int(st.session_state.get("au_under_to", 0) or 0)
+    if b < a:
+        a, b = b, a
+    spans = list(st.session_state.get(AU_UNDER_KEY, []) or [])
+    spans.append((a / fps, b / fps))
+    st.session_state[AU_UNDER_KEY] = spans
+
+
+def au_under_drop(i):
+    spans = list(st.session_state.get(AU_UNDER_KEY, []) or [])
+    if 0 <= i < len(spans):
+        spans.pop(i)
+    st.session_state[AU_UNDER_KEY] = spans
+
+
+def au_under_here(which, fps):
+    """Fill one end from the frame the viewer above is showing."""
+    st.session_state[f"au_under_{which}"] = int(
+        st.session_state.get("vw_frame", 0) or 0)
+
+
+def au_under_box(fps, start, end):
+    """
+    🩻 Say when the cell is under the probe.
+
+    The picture test can only see the probe come over the cell *in the
+    picture*. A probe that comes down onto the cell, and a cell that
+    slides under a probe whose outline the tracker then loses, both look
+    from above like no contact at all — so the run can report that the
+    probe never came over the cell while you can plainly see that it
+    did. You can see it, so your word settles it: the frames you mark
+    here are left out of the length exactly as found ones are.
+    """
+    fps = float(fps) if fps and np.isfinite(fps) and fps > 0 else 1.0
+    spans = au_under_spans()
+    title = "🩻 When is the cell under the probe?"
+    if spans:
+        title += f" — {len(spans)} stretch(es) marked"
+    with st.expander(title, expanded=bool(spans)):
+        st.caption(
+            "Leave this alone and the probe is found by itself. Mark a "
+            "stretch when you can see the cell go under the probe but the "
+            "run says it never came over it: from above, a probe pressing "
+            "**down** onto the cell looks the same as one that never "
+            "arrived. What you mark is left out of the length, so no "
+            "contraction is counted there and nothing is averaged over it.")
+        now = int(st.session_state.get("vw_frame", start) or start)
+        st.session_state["au_under_from"] = int(clamp_int(
+            st.session_state.get("au_under_from", start), 0, max(end, 0)))
+        st.session_state["au_under_to"] = int(clamp_int(
+            st.session_state.get("au_under_to", start), 0, max(end, 0)))
+        c1, c2 = st.columns(2)
+        with c1:
+            st.number_input("From frame", 0, max(end, 0), step=1,
+                            key="au_under_from")
+            st.button(f"⬆️ The frame showing ({now:,})", key="aub_under_from",
+                      on_click=au_under_here, args=("from", fps), **STRETCH,
+                      help="Takes the frame the viewer above is on.")
+        with c2:
+            st.number_input("To frame", 0, max(end, 0), step=1,
+                            key="au_under_to")
+            st.button(f"⬆️ The frame showing ({now:,})", key="aub_under_to",
+                      on_click=au_under_here, args=("to", fps), **STRETCH,
+                      help="Takes the frame the viewer above is on.")
+        a = int(st.session_state["au_under_from"])
+        b = int(st.session_state["au_under_to"])
+        lo, hi = min(a, b), max(a, b)
+        st.caption(f"That is {ct.format_time(lo / fps)} to "
+                   f"{ct.format_time(hi / fps)} — {hi - lo + 1:,} frames.")
+        st.button("🩻 Mark the cell as under the probe here",
+                  key="aub_under_add", on_click=au_under_add, args=(fps,),
+                  **STRETCH, type="secondary")
+        if spans:
+            st.markdown("**Marked:**")
+            for i, (sa, sb) in enumerate(spans):
+                r1, r2 = st.columns([5, 1])
+                r1.markdown(
+                    f"🩻 {ct.format_time(sa)} → {ct.format_time(sb)} "
+                    f"  ·  frames {int(round(sa * fps)):,}"
+                    f"–{int(round(sb * fps)):,}")
+                r2.button("✕", key=f"aub_under_x{i}", on_click=au_under_drop,
+                          args=(i,), help="Unmark this stretch.")
+            first = int(round(spans[0][0] * fps))
+            clear = max(0, first - 1)
+            st.button(
+                f"🧫 Re-pick the cell at frame {clear:,}, just before it "
+                "goes under", key="aub_under_outline", **STRETCH,
+                help="Opens 🧫 Cell definition on the last frame where the "
+                     "cell is still clear of the probe. The outline is "
+                     "found once and then carried, so picking it on a "
+                     "clear frame is what makes the carrying right.",
+                on_click=lambda f=clear: st.session_state.update(
+                    {"vs_mode": MENU_CELL, "vs_cell": CELL_DETECT,
+                     "vw_frame": int(f)}))
+            st.caption(
+                "Run the analysis again for these to take effect. To "
+                "measure the length *through* a compression instead of "
+                "setting it aside, track the markers: under the probe "
+                "they are carried by the cell's own movement, and 📤 "
+                "sends their length to the analysis.")
+
+
 def au_covered_box(res, t):
     """
     🩻 The stretches where the probe was over the cell.
@@ -14869,18 +14994,33 @@ def au_covered_box(res, t):
     share = float(res.get("covered_frac") or 0.0)
     cut = float(res.get("covered_cut") or 0.0)
     worst = max(b - a for a, b in runs)
+    said_share = float(res.get("covered_said_frac") or 0.0)
+    said_runs = au_covered_runs(t, res.get("covered_said"))
+    by_hand = (f" You marked {said_share:.0%} of the recording yourself "
+               f"({len(said_runs)} stretch(es)); the rest was found."
+               if said_runs else "")
     st.warning(
         f"🩻 The probe was over the cell for {share:.0%} of this "
-        f"recording — {len(runs)} stretch(es), the longest {worst:.1f} s. "
+        f"recording — {len(runs)} stretch(es), the longest {worst:.1f} s."
+        f"{by_hand} "
         "Those frames are left out: the length is not read there and no "
         "contraction is counted there, because what the ends do under "
         "the probe is the probe's edge moving, not the cell's. "
         f"Everything reported is from the other {1 - share:.0%}.",
         icon="🩻")
     with st.expander(f"🩻 When, exactly ({len(runs)} stretch(es))"):
+        said_set = au_covered_runs(t, res.get("covered_said"))
+
+        def _how(a, b):
+            mid = 0.5 * (a + b)
+            return ("you marked it" if any(sa <= mid <= sb
+                                           for sa, sb in said_set)
+                    else "found")
+
         st.dataframe(pd.DataFrame([
             {"From (s)": round(a, 2), "To (s)": round(b, 2),
-             "For (s)": round(b - a, 2)} for a, b in runs],
+             "For (s)": round(b - a, 2), "How": _how(a, b)}
+            for a, b in runs],
         ), hide_index=True, **STRETCH)
         st.caption(
             f"A frame counts as covered once more than {cut:.0%} of the "
@@ -15125,9 +15265,23 @@ def auto_results_panel(res):
                      f"{found['n_events']} contractions found taken out, "
                      f"{res.get('n_added', 0)} added.")
     verdict_kind = {"probe_over_cell": st.success,
+                    "probe_over_cell_said": st.success,
                     "probe_on_cell": st.info}.get(res["verdict_code"],
                                                   st.info)
     verdict_kind(f"**Probe:** {res['verdict']}", icon="🔎")
+    if res["verdict_code"] == "moved_no_contact":
+        # The commonest wrong verdict, and the one you can see is wrong.
+        # Say what to do about it right here, next to the claim, rather
+        # than leaving it to be found in a panel further up the tab.
+        st.caption(
+            "👉 If you can see the cell go under the probe in the video, "
+            "this is wrong and you can say so: **🩻 When is the cell "
+            "under the probe?** above the ▶️ button takes the stretch "
+            "(there is a button for the frame the viewer is on), and the "
+            "frames you mark are left out of the length just as found "
+            "ones are. Seen from above, a probe pressing **down** onto "
+            "the cell looks the same as one that never arrived, so this "
+            "test cannot tell them apart and you can.")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Contractions", f"{res['n_events']}")
@@ -15669,9 +15823,14 @@ def auto_panel(path, details):
                   {"vs_mode": MENU_CELL, "vs_cell": CELL_DETECT,
                    "vw_frame": int(start)}))
 
+    # ---- 🩻 the stretches you marked by hand, which beat the picture test
+    au_under_box(fps, int(start), int(end))
+    under = au_under_spans()
+
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
+    signature += repr([(round(a, 3), round(b, 3)) for a, b in under])
 
     if st.button("▶️ Run the automatic analysis", key="au_go",
                  type="primary", **STRETCH):
@@ -15692,7 +15851,8 @@ def auto_panel(path, details):
                 path, start_frame=int(start), end_frame=int(end),
                 um_per_px=um_per_px, probe_diameter_um=probe_um,
                 hint_xy=hint, progress_callback=_tick,
-                probe_hint=probe_hint, cell_outline=outline)
+                probe_hint=probe_hint, cell_outline=outline,
+                under_probe=under)
         except Exception as exc:
             bar.empty()
             st.error(f"{exc}", icon="🚫")
