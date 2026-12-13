@@ -14978,7 +14978,7 @@ def au_under_box(fps, start, end):
 
 def au_covered_box(res, t):
     """
-    🩻 The stretches where the probe was over the cell.
+    🩻 The stretches where an END of the cell was under the probe.
 
     The length is read from where the cell's two ends are. Once the
     probe is over one of them, that end's reading is the probe's edge
@@ -14987,6 +14987,11 @@ def au_covered_box(res, t):
     set aside instead: nothing is measured in them, nothing is counted
     in them, and they are said out loud here rather than left looking
     like a noisy patch of real data.
+
+    Only an END counts. A probe pressed into the cell's SIDE is the
+    ordinary experiment: on a real recording it kept a quarter of the
+    cell covered for all 752 s while both ends stayed clear, and
+    judging by the covered area instead threw the whole recording away.
     """
     runs = au_covered_runs(t, res.get("covered"))
     if not runs:
@@ -15000,8 +15005,9 @@ def au_covered_box(res, t):
                f"({len(said_runs)} stretch(es)); the rest was found."
                if said_runs else "")
     st.warning(
-        f"🩻 The probe was over the cell for {share:.0%} of this "
-        f"recording — {len(runs)} stretch(es), the longest {worst:.1f} s."
+        f"🩻 An END of the cell was under the probe for {share:.0%} of "
+        f"this recording — {len(runs)} stretch(es), the longest "
+        f"{worst:.1f} s."
         f"{by_hand} "
         "Those frames are left out: the length is not read there and no "
         "contraction is counted there, because what the ends do under "
