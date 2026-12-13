@@ -1377,7 +1377,7 @@ DEFAULTS = {
     "au_probe_um": 40.0,
     "au_hint": True,
     "au_smooth": 5,
-    "au_view": "Length change",
+    "au_view": "Shortening (%)",
     "au_um_typed": 0.3,
     # AFM images tab (the desktop AFM IBW Viewer's defaults).
     "ai_orient": "Rotate 90° CW",
@@ -13688,7 +13688,7 @@ def db_value_box(prefix, button, default_name, values, said="",
 
 
 def db_data_box(prefix, button, default_name, what, frame,
-                record=None, said="", button_text=""):
+                record=None, said="", button_text="", extra_files=None):
     """
     📎 Keep this table in the cell, as it stands.
 
@@ -13709,7 +13709,12 @@ def db_data_box(prefix, button, default_name, what, frame,
         keep.setdefault("columns", list(map(str, frame.columns)))
         line = said or (f"{what}: {rows} row(s) × {cols} column(s), kept "
                         "as it stood.")
-        return keep, db_test_files(keep, line, frame), line
+        files = db_test_files(keep, line, frame)
+        # anything the table alone cannot carry: for a video analysis,
+        # the length against time, so 🤝 Force and motion can draw it
+        # again instead of only reading the summary
+        files.update(extra_files or {})
+        return keep, files, line
 
     with st.container(border=True):
         st.markdown(f"**📎 Keep this in the cell** · {what}, {rows} row(s)")
@@ -14838,7 +14843,7 @@ def motion_results_panel(result, held, microns):
 # and lists every contraction. The engine is auto_analysis.py; this is the
 # page around it.
 
-AUTO_VIEWS = ("Length change", "Shortening speed", "Sarcomere length",
+AUTO_VIEWS = ("Shortening (%)", "Shortening speed", "Sarcomere length",
               "Probe and gap")
 
 def auto_signature(path, start, end, probe_um, um_per_px, hint):
@@ -15436,7 +15441,7 @@ def auto_results_panel(res):
     pick = auto_pick(res)
     view = st.radio("What to draw", AUTO_VIEWS, horizontal=True,
                     key="au_view", label_visibility="collapsed")
-    if view == "Length change":
+    if view == "Shortening (%)":
         video_chart(auto_trace_figure(
             t, [(res["length_pct"], "length change", "#4363D8", None),
                 (res["baseline_pct"], "running baseline", "#999999", "dot")],
@@ -15621,8 +15626,16 @@ def au_keep_box(res, stem):
                     if sh["n"] else ""))
         st.markdown(f"**📼 {title}**")
         st.dataframe(frame, hide_index=True, **STRETCH)
+        trace = pd.DataFrame({
+            "t_s": np.asarray(res.get("t"), dtype=np.float64),
+            "length_pct": np.asarray(res.get("length_pct"),
+                                     dtype=np.float64),
+            f"length_{lu}": np.asarray(res.get("length_seen_px"),
+                                       dtype=np.float64) * (k or 1.0),
+            "measurable": ok.astype(int)})
         db_data_box("auwhole_", "aub_wholekeep", title,
                     "Save video analysis to cell", frame,
+                    extra_files={"timeseries.csv": trace.to_csv(index=False)},
                     record={"video": stem,
                             "contractions": int(res.get("n_events") or 0),
                             "beats": sh["n"],
@@ -27038,15 +27051,15 @@ SHOW_DATABASE_TAB = False
 APP_TAB_LABELS = [
     # the cells first: where work starts, and is taken up again
     "🗂 Cells",
+    "🤝 Force and motion",
+    "🎬 Video: clip and analyze",
     "📊 Across cells",
     "⚖️ Compare",
     "🖼 Figure for publication",
     "💓 Beat analysis",
-    "🎬 Video: clip and analyze",
     "🔬 AFM output analysis",
     "📚 Stack & compare",
     "🔗 Series",
-    "🤝 Force and motion",
     "〰 Fourier",
     "📈 Single force curve",
     "🔧 Create force-ε file from ibw files",
@@ -46453,7 +46466,46 @@ FM_CLOCK = ("Match one beat by hand", "Find it: the best match anywhere",
 FM_CONDITIONS = ("Before compression", "After compression", "Control",
                  "Other")
 FM_SESSION = "This session's video analysis"
+FM_CELL = "A video analysis kept in a cell"
 FM_FILE = "A file (the video's _timeseries.csv, or any table)"
+
+
+def fm_cell_videos(cell):
+    """The video analyses kept in ``cell``, newest first."""
+    items = db_items()
+    if items is None or items.empty or "cell" not in items:
+        return []
+    mine = items[(items["cell"].astype(str) == str(cell))
+                 & (items["kind"].astype(str) == "data")]
+    if mine.empty or "name" not in mine:
+        return []
+    mine = mine[mine["name"].astype(str).str.contains(
+        "Video analysis", case=False, na=False)]
+    if "saved_at" in mine:
+        mine = mine.sort_values("saved_at", ascending=False)
+    return mine.to_dict("records")
+
+
+def fm_cell_trace(cell, item):
+    """(time s, length change %, unit) of a kept video analysis, read
+    from the timeseries.csv saved beside it."""
+    store = cell_store()
+    item_id = str(item.get("item_id") if isinstance(item, dict) else item)
+    raw = cells_item_file(store, cell, "data", item_id, "timeseries.csv")
+    frame = pd.read_csv(io.BytesIO(bytes(raw)))
+    cols = {str(c).lower(): c for c in frame.columns}
+    tcol = cols.get("t_s") or cols.get("time_s") or list(frame.columns)[0]
+    mcol = cols.get("length_pct") or next(
+        (c for lc, c in cols.items() if "length" in lc), None)
+    if mcol is None:
+        raise ValueError("no length column in timeseries.csv")
+    t = pd.to_numeric(frame[tcol], errors="coerce").to_numpy(float)
+    m = pd.to_numeric(frame[mcol], errors="coerce").to_numpy(float)
+    if "measurable" in cols:
+        keep = pd.to_numeric(frame[cols["measurable"]],
+                             errors="coerce").to_numpy(float) > 0.5
+        m = np.where(keep, m, np.nan)
+    return t, m, fm_motion_unit(mcol) or "%"
 FM_FORCE_COLOUR, FM_MOTION_COLOUR = "#222222", "#2a78d6"
 
 
@@ -46530,11 +46582,35 @@ def fm_motion(left):
     s = st.session_state
     res = s.get("au_result")
     have = isinstance(res, dict) and "length_pct" in res and "t" in res
-    choices = ([FM_SESSION] if have else []) + [FM_FILE]
+    cell = str(s.get("db_cell") or "")
+    kept = fm_cell_videos(cell) if cell else []
+    choices = ([FM_SESSION] if have else []) \
+        + ([FM_CELL] if kept else []) + [FM_FILE]
     if s.get("fm_src") not in choices:
         s["fm_src"] = choices[0]
     with left:
         st.radio("Length change from", choices, key="fm_src")
+        if s["fm_src"] == FM_CELL:
+            # Kept in the cell, so it opens here without the video tab
+            # having been run in this session: this is how a cell's
+            # video and its force are put side by side.
+            names = [str(r.get("name") or r.get("item_id")) for r in kept]
+            if s.get("fm_cellvid") not in names:
+                s["fm_cellvid"] = names[0]
+            st.selectbox("Which one", names, key="fm_cellvid")
+            row = kept[names.index(str(s["fm_cellvid"]))]
+            try:
+                t_, m_, u_ = fm_cell_trace(cell, row)
+            except Exception as exc:
+                st.warning(
+                    f"⚠️ Could not read its trace: {exc}. A video "
+                    "analysis saved before this version kept only the "
+                    "summary; save it again from 🎬 Video and it will "
+                    "carry the trace too.")
+                return None
+            st.caption(f"From {cells_md(cell)}, saved "
+                       f"{str(row.get('saved_at'))[:16].replace('T', ' ')}.")
+            return str(s["fm_cellvid"]), t_, m_, u_
         if s["fm_src"] == FM_SESSION:
             name = os.path.basename(str(res.get("video_path") or "video"))
             st.caption(f"The length change found on 🎬 Video for {name}.")
@@ -47310,17 +47386,129 @@ def fm_summary_rows(rows, fit, offset, how, sign, yu, mu, name):
     return out, sections
 
 
+def fm_cell_items(cell, kind):
+    """What ``cell`` holds of one kind, newest first."""
+    items = db_items()
+    if items is None or items.empty or "cell" not in items:
+        return []
+    mine = items[(items["cell"].astype(str) == str(cell))
+                 & (items["kind"].astype(str) == str(kind))]
+    if mine.empty:
+        return []
+    if "saved_at" in mine:
+        mine = mine.sort_values("saved_at", ascending=False)
+    return mine.to_dict("records")
+
+
+def fm_open_force(cell, item_id):
+    cells_open(cell, "beats", item_id)
+
+
+def fm_from_cell_box(cell, empty=False):
+    """
+    🧫 The cell's force and its video, opened from here.
+
+    Both halves of this tab used to have to be in place already: the
+    force put on 💓 Beat analysis and the video run on 🎬 Video, in this
+    session. A cell analysed last week could not be looked at at all.
+    Its recordings are in the cell, so they open from here.
+    """
+    if not cell:
+        st.info("Pick a cell in the ☁️ Database box, and its force and "
+                "video open from here.", icon="🧫")
+        return
+    force = fm_cell_items(cell, "beats")
+    afm = fm_cell_items(cell, "afm")
+    videos = fm_cell_videos(cell)
+    body = st.container() if empty else st.expander(
+        f"🧫 Open {cell}'s force and video from the cell", expanded=False)
+    with body:
+        if empty:
+            st.markdown(f"#### 🧫 Open {cells_md(cell)} from the cell")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**⚡ Force**")
+            if not force:
+                st.caption(
+                    "Nothing from 💓 Beat analysis is kept in this cell "
+                    "yet. Put its force there, find its beats, and save "
+                    "it into the cell; it then opens from here."
+                    + ("" if not afm else
+                       f" ({len(afm)} 🔬 AFM reading(s) are kept — open "
+                       "one on that tab and send it to 💓 Beat "
+                       "analysis.)"))
+            for r in force[:6]:
+                nm = str(r.get("name") or r.get("item_id"))
+                st.button(
+                    f"⚡ {nm}", key=f"fmb_force_{r.get('item_id')}",
+                    on_click=fm_open_force,
+                    args=(cell, str(r.get("item_id"))), **STRETCH,
+                    help=f"Saved {str(r.get('saved_at'))[:16]}. It opens "
+                         "on 💓 Beat analysis and appears in the Force "
+                         "picker here.")
+        with c2:
+            st.markdown("**📼 Video**")
+            if not videos:
+                st.caption(
+                    "No video analysis kept in this cell yet. Run one on "
+                    "🎬 Video and press **Save video analysis to cell**.")
+            else:
+                st.caption(
+                    f"{len(videos)} kept. Choose **{FM_CELL}** under "
+                    "*Length change from* and pick it there.")
+                for r in videos[:6]:
+                    st.markdown(
+                        f"· {r.get('name')}  \n"
+                        f"<span style='opacity:.6;font-size:.85em'>"
+                        f"{str(r.get('saved_at'))[:16]}</span>",
+                        unsafe_allow_html=True)
+        note = st.session_state.pop("_cells_note", None)
+        if note:
+            (st.success if note.startswith("✅") else st.warning)(note)
+
+
 def fm_tab():
     s = st.session_state
     sets = s.get("_bt_sets") or {}
-    left, right = st.columns([1, 2.5], gap="medium")
+    cell = str(s.get("db_cell") or "")
     if not sets:
-        with right:
-            st.info("First put the cell's force on **💓 Beat analysis** (send "
-                    "it there, or add its file) and find its beats. Then "
-                    "come back with the length change of the same cell from "
-                    "the video, recorded at the same time.", icon="🤝")
+        st.info("This tab puts a cell's force beside the length change "
+                "from its video, recorded at the same time. Open both "
+                "from the cell below, or put the force on **💓 Beat "
+                "analysis** and run the video on **🎬 Video** first.",
+                icon="🤝")
+        fm_from_cell_box(cell, empty=True)
+        # Even with no force yet, the length change is worth showing on
+        # its own: it is half the tab, and waiting for the other half
+        # before drawing anything is why a cell analysed last week
+        # looked empty here.
+        st.divider()
+        only_left, only_right = st.columns([1, 2.5], gap="medium")
+        got = fm_motion(only_left)
+        with only_right:
+            if not got:
+                st.caption("Pick a length change on the left and it is "
+                           "drawn here, with or without the force.")
+            else:
+                mname, tm, m, mu = got
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=tm, y=m, mode="lines", name=mname,
+                    line=dict(color="#4363D8", width=1.4)))
+                fig.update_layout(
+                    height=330, margin=dict(l=8, r=8, t=28, b=8),
+                    title=f"{mname} — length change ({mu})",
+                    xaxis_title="time (s)",
+                    yaxis_title=f"length change ({mu})")
+                st.plotly_chart(fig, key="fmc_only", **STRETCH)
+                st.caption(
+                    "This is the video half. Open the cell's force "
+                    "above, or put it on 💓 Beat analysis, and the two "
+                    "are drawn against each other with everything this "
+                    "tab offers.")
         return
+    fm_from_cell_box(cell)
+    left, right = st.columns([1, 2.5], gap="medium")
     ids = list(sets)
     if s.get("fm_sig") not in ids:
         s["fm_sig"] = s.get("bt_pick") if s.get("bt_pick") in ids else ids[-1]
