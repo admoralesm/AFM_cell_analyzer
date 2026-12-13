@@ -15527,6 +15527,129 @@ def auto_results_panel(res):
                 st.markdown(text)
 
 
+def fm_when(row):
+    """When a saved thing was saved, short enough for a label."""
+    return str(row.get("saved_at") or "")[:16].replace("T", " ")
+
+
+def fm_cell_videos(cell):
+    """The video analyses kept in ``cell``, newest first."""
+    items = db_items()
+    if items is None or items.empty or "cell" not in items:
+        return []
+    mine = items[(items["cell"].astype(str) == str(cell))
+                 & (items["kind"].astype(str) == "data")]
+    if mine.empty or "name" not in mine:
+        return []
+    mine = mine[mine["name"].astype(str).str.contains(
+        "Video analysis", case=False, na=False)]
+    if "saved_at" in mine:
+        mine = mine.sort_values("saved_at", ascending=False)
+    return mine.to_dict("records")
+
+
+def fm_trace_csv(res, um):
+    """The length against time of an analysis, as a CSV to keep."""
+    k = float(um) if (um and np.isfinite(um) and um > 0) else None
+    L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
+    ok = (np.asarray(res.get("measurable"), dtype=bool)
+          if res.get("measurable") is not None else np.isfinite(L))
+    return pd.DataFrame({
+        "t_s": np.asarray(res.get("t"), dtype=np.float64),
+        "length_pct": np.asarray(res.get("length_pct"), dtype=np.float64),
+        f"length_{'µm' if k else 'px'}": L * (k or 1.0),
+        "measurable": ok.astype(int)}).to_csv(index=False)
+
+
+def fm_add_trace(cell, item_id):
+    """Put the trace into a video analysis that was saved before traces
+    were kept, instead of saving the whole thing again as a duplicate."""
+    s = st.session_state
+    res = s.get("au_result")
+    store = cell_store()
+    try:
+        if not isinstance(res, dict) or "t" not in res:
+            raise RuntimeError("no video analysis is open on 🎬 Video")
+        if not hasattr(store, "upload") or not hasattr(store, "_item_folder"):
+            raise RuntimeError("the onedrive_store.py in use cannot add a "
+                               "file to a saved analysis; update it")
+        folder = store._item_folder(cell, "data", item_id)
+        store.upload(folder, "timeseries.csv",
+                     fm_trace_csv(res, res.get("um_per_px")))
+        s.pop(f"_fm_drawn_{cell}_video_{item_id}", None)
+        s.pop(f"_au_hastrace_{cell}_{item_id}", None)
+        s["_fm_fixed"] = "✅ Its trace is in the cell now — 🤝 Force and " \
+                         "motion can draw it."
+    except Exception as exc:
+        s["_fm_fixed"] = f"⚠️ Could not add it: {exc}"
+
+
+def au_traceless(cell, stem):
+    """Video analyses kept in ``cell`` that have no trace saved with
+    them, so they cannot be drawn. The one for THIS video first."""
+    s = st.session_state
+    store = cell_store()
+    out = []
+    for r in fm_cell_videos(cell):
+        item_id = str(r.get("item_id"))
+        key = f"_au_hastrace_{cell}_{item_id}"
+        if key not in s:
+            try:
+                names = store.item_files(cell, "data", item_id)
+                s[key] = any(str(n).rsplit("/", 1)[-1] == "timeseries.csv"
+                             for n in names)
+            except Exception:
+                s[key] = True        # cannot tell: do not nag about it
+        if not s[key]:
+            out.append(r)
+    mine = [r for r in out if stem and stem in str(r.get("name") or "")]
+    rest = [r for r in out if r not in mine]
+    return mine + rest
+
+
+def au_fix_trace_box(res, stem):
+    """
+    📼 Add the trace to an analysis already kept in this cell.
+
+    An analysis saved before traces were kept holds only its summary,
+    so 🤝 Force and motion has nothing to draw. Saving again from here
+    would work and leave two copies of the same recording; this writes
+    the trace into the one already there. It sits next to the save
+    button because this is where the trace is, and being sent to
+    another tab to repair it is a detour.
+    """
+    s = st.session_state
+    cell = str(s.get("db_cell") or "")
+    if not cell:
+        return
+    # Said before the early return: a repair that worked takes the last
+    # item off the list, and the news of it would go with it.
+    note = s.pop("_fm_fixed", None)
+    if note:
+        (st.success if note.startswith("✅") else st.warning)(note)
+    kept = au_traceless(cell, stem)
+    if not kept:
+        return
+    with st.expander(
+            f"🔧 Add the trace to an analysis already in {cell} "
+            f"({len(kept)})", expanded=False):
+        st.caption(
+            "An analysis kept before this version holds only its "
+            "summary numbers, so it cannot be drawn on 🤝 Force and "
+            "motion. This writes **this** video's trace into the one "
+            "you pick, leaving one copy rather than two. Check the "
+            "name matches the video open here.")
+        names = [f"{r.get('name')}  ·  {fm_when(r)}" for r in kept]
+        if s.get("au_fixpick") not in names:
+            s["au_fixpick"] = names[0]
+        st.selectbox("Which one", names, key="au_fixpick")
+        row = kept[names.index(str(s["au_fixpick"]))]
+        st.button(
+            "🔧 Add this video's trace to it", key="aub_fixtrace",
+            on_click=fm_add_trace, args=(cell, str(row.get("item_id"))),
+            **STRETCH, type="secondary")
+
+
 def au_keep_box(res, stem):
     """
     🧫 The cell's own numbers, and the whole video analysis, kept in the
@@ -15646,6 +15769,7 @@ def au_keep_box(res, stem):
                             "contracted": sh["contracted"][0]},
                     said=title + ".",
                     button_text="📼 Save video analysis to cell")
+        au_fix_trace_box(res, stem)
 
 
 def au_episodes_box(res, sp, um, stem):
@@ -46470,22 +46594,6 @@ FM_CELL = "A video analysis kept in a cell"
 FM_FILE = "A file (the video's _timeseries.csv, or any table)"
 
 
-def fm_cell_videos(cell):
-    """The video analyses kept in ``cell``, newest first."""
-    items = db_items()
-    if items is None or items.empty or "cell" not in items:
-        return []
-    mine = items[(items["cell"].astype(str) == str(cell))
-                 & (items["kind"].astype(str) == "data")]
-    if mine.empty or "name" not in mine:
-        return []
-    mine = mine[mine["name"].astype(str).str.contains(
-        "Video analysis", case=False, na=False)]
-    if "saved_at" in mine:
-        mine = mine.sort_values("saved_at", ascending=False)
-    return mine.to_dict("records")
-
-
 def fm_cell_trace(cell, item):
     """(time s, length change %, unit) of a kept video analysis, read
     from the timeseries.csv saved beside it."""
@@ -47467,11 +47575,6 @@ def fm_from_cell_box(cell, empty=False):
             (st.success if note.startswith("✅") else st.warning)(note)
 
 
-def fm_when(row):
-    """When a saved thing was saved, short enough for a label."""
-    return str(row.get("saved_at") or "")[:16].replace("T", " ")
-
-
 def fm_cell_sources(cell):
     """Everything in ``cell`` that can be drawn against time: its video
     analyses and its force runs, newest first, each with its date."""
@@ -47507,40 +47610,6 @@ def fm_force_trace(cell, item_id):
     y = pd.to_numeric(frame[ycol], errors="coerce").to_numpy(float)
     per = bta.seconds_per(bta.unit_of(str(tcol))) or 1.0
     return t * per, y, str(ycol)
-
-
-def fm_trace_csv(res, um):
-    """The length against time of an analysis, as a CSV to keep."""
-    k = float(um) if (um and np.isfinite(um) and um > 0) else None
-    L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
-    ok = (np.asarray(res.get("measurable"), dtype=bool)
-          if res.get("measurable") is not None else np.isfinite(L))
-    return pd.DataFrame({
-        "t_s": np.asarray(res.get("t"), dtype=np.float64),
-        "length_pct": np.asarray(res.get("length_pct"), dtype=np.float64),
-        f"length_{'µm' if k else 'px'}": L * (k or 1.0),
-        "measurable": ok.astype(int)}).to_csv(index=False)
-
-
-def fm_add_trace(cell, item_id):
-    """Put the trace into a video analysis that was saved before traces
-    were kept, instead of saving the whole thing again as a duplicate."""
-    s = st.session_state
-    res = s.get("au_result")
-    store = cell_store()
-    try:
-        if not isinstance(res, dict) or "t" not in res:
-            raise RuntimeError("no video analysis is open on 🎬 Video")
-        if not hasattr(store, "upload") or not hasattr(store, "_item_folder"):
-            raise RuntimeError("the onedrive_store.py in use cannot add a "
-                               "file to a saved analysis; update it")
-        folder = store._item_folder(cell, "data", item_id)
-        store.upload(folder, "timeseries.csv",
-                     fm_trace_csv(res, res.get("um_per_px")))
-        s.pop(f"_fm_drawn_{cell}_video_{item_id}", None)
-        s["_fm_fixed"] = f"✅ Its trace is in the cell now."
-    except Exception as exc:
-        s["_fm_fixed"] = f"⚠️ Could not add it: {exc}"
 
 
 def fm_drawn(cell, src):
