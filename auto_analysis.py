@@ -961,6 +961,35 @@ class AutoCellAnalysis:
             return fmt.format(mean) + tail
         return f"{fmt.format(mean)} ± {fmt.format(sd)}{tail}"
 
+    # How far in, as a share of the cell's own width, tells contact
+    # from compression. A probe resting on a 36 px cell dents it a
+    # pixel; one compressing it goes a third of the way in.
+    PRESS_TOUCHING = 0.05
+    PRESS_LIGHT = 0.15
+
+    @staticmethod
+    def press_depth(indent_px, width_px):
+        """(strain, what it is) for how far the probe is into the cell.
+
+        An indentation in pixels says nothing on its own: 12 px into a
+        36 px cell is a third of it, and 12 px into a 300 px cell is
+        hardly a dent. What matters is the share of the cell's WIDTH --
+        the dimension being squashed -- so that is what is reported,
+        with a plain word for it.
+        """
+        if (indent_px is None or width_px is None
+                or not np.isfinite(indent_px) or not np.isfinite(width_px)
+                or width_px <= 0):
+            return float("nan"), "not measured"
+        strain = float(indent_px) / float(width_px)
+        if strain <= 0:
+            return strain, "not touching"
+        if strain < AutoCellAnalysis.PRESS_TOUCHING:
+            return strain, "resting on it"
+        if strain < AutoCellAnalysis.PRESS_LIGHT:
+            return strain, "pressing lightly"
+        return strain, "compressing it"
+
     @staticmethod
     def episode_table(res, um=None):
         """What the cell was doing in each part of each press.
@@ -993,11 +1022,15 @@ class AutoCellAnalysis:
                 return {"length": float("nan"), "area": float("nan"),
                         "width": float("nan"), "indent": float("nan"),
                         "beats": n_in, "frames": 0}
+            ind_px = float(np.nanmedian(-gap[s]))
+            wid_px = float(np.nanmedian(Wd[s][good]))
+            strain, says = AutoCellAnalysis.press_depth(ind_px, wid_px)
             return {
                 "length": float(np.nanmedian(L[s][good])) * (k or 1.0),
                 "area": float(np.nanmedian(Ar[s][good])) * (k * k if k else 1.0),
-                "width": float(np.nanmedian(Wd[s][good])) * (k or 1.0),
-                "indent": float(np.nanmedian(-gap[s])) * (k or 1.0),
+                "width": wid_px * (k or 1.0),
+                "indent": ind_px * (k or 1.0),
+                "strain": strain, "press": says,
                 "beats": n_in, "frames": int(good.sum())}
 
         rows = []
@@ -1005,7 +1038,7 @@ class AutoCellAnalysis:
                  if eps["episodes"] else None)
         if first is not None and first > 2:
             r = over(0, first - 1)
-            r.update(part="Resting contact", episode=0,
+            r.update(part="Before the press", episode=0,
                      **{"from": float(t[0]), "to": float(t[first - 1])})
             rows.append(r)
         base = rows[0]["length"] if rows else float("nan")
@@ -2242,6 +2275,20 @@ class AutoCellAnalysis:
                            "movement was seen in this range.")
                 code = "probe_on_cell"
             elif t_first_overlap is not None:
+                # How far in it went, as a share of the cell's width,
+                # so the verdict says whether this was a compression or
+                # the probe merely sitting against the cell.
+                # The 95th deepest frame, not the single deepest: one
+                # mis-measured tip read as 95% of the way through this
+                # cell when the press actually held at 46%.
+                deep_px = (float(np.nanpercentile(-gap_a, 95))
+                           if np.isfinite(gap_a).any() else float("nan"))
+                wid_px = float(np.nanmedian(wrow[np.isfinite(wrow)])) \
+                    if np.isfinite(wrow).any() else float("nan")
+                strain, says = A.press_depth(deep_px, wid_px)
+                depth = ("" if not np.isfinite(strain) else
+                         f" At its deepest it goes {100 * strain:.0f}% "
+                         f"into the cell's width, which is {says}.")
                 how_much = (f"up to {100 * max_overlap:.0f}% of the cell "
                             "covered"
                             if max_overlap >= 0.05 else
@@ -2250,7 +2297,7 @@ class AutoCellAnalysis:
                             "under the tip")
                 verdict = (f"The probe is over the cell from t = "
                            f"{t_first_overlap:.2f} s ({how_much}): "
-                           "compression is possible in this range.")
+                           f"compression is possible in this range.{depth}")
                 code = "probe_over_cell"
             elif t_first_said is not None:
                 # You told it, and your word beats the picture test --
