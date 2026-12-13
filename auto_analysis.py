@@ -90,6 +90,34 @@ class Config:
     # contour and the tip are sub-pixel fits good to about a pixel, so
     # a gap this small is touching as far as the picture can tell.
     AUTO_CONTACT_GAP_PX = 1.5
+    # A frame is unreadable when an END is buried, not when the probe is
+    # merely on the cell. On a real recording the probe presses the cell's
+    # side and keeps ~24% of it covered for all 752 s while both ends stay
+    # clear: judging by the whole area set aside every frame and found no
+    # beats at all. These are the share of the cell's length counted as
+    # "the end", and how much of that end has to be under the probe.
+    # Some recordings have a solid black band down one edge of the frame.
+    # It touches the probe rod where the rod enters, so the two fuse into
+    # one dark object: the probe is then fitted to a 576 px vertical strip
+    # instead of a horizontal rod, its tip is put off-frame, and every
+    # per-frame measurement of it fails. A border band is a full-length
+    # line hugging an edge; a probe never is. Lines at least this dark
+    # along their whole length are peeled off the edge before looking.
+    # A contraction is a shape: it falls, bottoms and comes back. You
+    # cannot see one in a single sample. Gaps in the length trace are
+    # bridged by interpolation so the baseline carries across them, and
+    # the bottom of a dip only had to land on a measured frame -- so one
+    # readable frame between two long gaps counted as a beat. On a real
+    # recording where end tracking collapsed to 15% of frames in islands
+    # of a single frame, that invented 135 of the 144 "beats". The run of
+    # consecutively measured frames holding the bottom must be at least
+    # this long, in samples and in seconds.
+    AUTO_EVENT_MIN_RUN = 5
+    AUTO_EVENT_MIN_RUN_S = 0.30
+    AUTO_BORDER_DARK_FRAC = 0.90
+    AUTO_BORDER_MAX_PX = 40
+    AUTO_END_BAND_FRAC = 0.18
+    AUTO_END_COVERED_FRAC = 0.15
     # The length is read from where the cell's two ends are. Once the
     # probe is over one of them that end's reading is the probe's edge,
     # not the cell's, and the "length" it gives is noise — which the
@@ -234,6 +262,59 @@ class AutoCellAnalysis:
     # ------------------------------ probe ------------------------------
 
     @staticmethod
+    def border_peel(norm: np.ndarray) -> dict:
+        """How many lines of solid dark band hug each edge of a picture."""
+        g = cv2.GaussianBlur(norm, (0, 0), 2.0)
+        dark = (g < float(Config.AUTO_PROBE_DARK_FRAC)).astype(np.uint8)
+        return AutoCellAnalysis.strip_border(dark)[1]
+
+    @staticmethod
+    def strip_border(mask: np.ndarray) -> Tuple[np.ndarray, dict]:
+        """Peel solid dark bands off the picture's edges.
+
+        Returns the cleaned mask and how many lines came off each side,
+        so that "reaches the border" can still be asked of the picture's
+        real edge: a rod that entered through a peeled band would
+        otherwise read as a free disk and lose its tip.
+
+        Some recordings carry a black band down one side of the frame.
+        Where the probe rod enters it touches that band, so the two are
+        one connected dark object and the probe gets fitted to the band:
+        a full-height vertical strip whose tip is off-frame, which no
+        frame can then measure. A border band is a line that is dark
+        along its WHOLE length and sits at an edge; a probe never is, so
+        peeling them off costs nothing and is done before looking.
+        """
+        out = mask.copy()
+        h, w = out.shape[:2]
+        peel = {"left": 0, "right": 0, "top": 0, "bottom": 0}
+        thr = float(Config.AUTO_BORDER_DARK_FRAC)
+        cap_c = min(int(Config.AUTO_BORDER_MAX_PX), max(1, w // 4))
+        cap_r = min(int(Config.AUTO_BORDER_MAX_PX), max(1, h // 4))
+        for _ in range(2):            # columns, then rows
+            for lo in range(cap_c):   # from the left
+                if out[:, lo].mean() < thr:
+                    break
+                out[:, lo] = 0
+                peel["left"] = max(peel["left"], lo + 1)
+            for hi in range(cap_c):   # from the right
+                if out[:, w - 1 - hi].mean() < thr:
+                    break
+                out[:, w - 1 - hi] = 0
+                peel["right"] = max(peel["right"], hi + 1)
+            for lo in range(cap_r):   # from the top
+                if out[lo, :].mean() < thr:
+                    break
+                out[lo, :] = 0
+                peel["top"] = max(peel["top"], lo + 1)
+            for hi in range(cap_r):   # from the bottom
+                if out[h - 1 - hi, :].mean() < thr:
+                    break
+                out[h - 1 - hi, :] = 0
+                peel["bottom"] = max(peel["bottom"], hi + 1)
+        return out, peel
+
+    @staticmethod
     def find_probe(norm: np.ndarray) -> Optional[dict]:
         """Largest dark object. If it reaches the picture border it is a
         rod with a round tip at its free end ('rod'); otherwise a free
@@ -242,6 +323,7 @@ class AutoCellAnalysis:
         g = cv2.GaussianBlur(norm, (0, 0), 2.0)
         mask = (g < float(Config.AUTO_PROBE_DARK_FRAC)).astype(np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask, peel = AutoCellAnalysis.strip_border(mask)
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
         if n <= 1:
             return None
@@ -251,7 +333,11 @@ class AutoCellAnalysis:
             return None
         comp = (lab == k)
         ys, xs = np.nonzero(comp)
-        on_border = (xs == 0) | (ys == 0) | (xs == w - 1) | (ys == h - 1)
+        # A rod that came in through a peeled band still reaches the
+        # picture's edge, so the test is taken at the peeled margin.
+        on_border = ((xs <= peel["left"]) | (ys <= peel["top"])
+                     | (xs >= w - 1 - peel["right"])
+                     | (ys >= h - 1 - peel["bottom"]))
         dt = cv2.distanceTransform(comp.astype(np.uint8), cv2.DIST_L2, 5)
         if on_border.any():
             bx = float(xs[on_border].mean())
@@ -474,6 +560,15 @@ class AutoCellAnalysis:
                     thr[ring] = max(base_thr, 3.0 * float(np.median(en[ring])))
                 d += 2.0
         coarse = en > thr
+        # The same solid band down the edge that can be mistaken for the
+        # probe can be mistaken for the cell: it is strongly off the dish
+        # and its edge is sharp, so it scores well. Peel it here too.
+        edge = AutoCellAnalysis.border_peel(norm)
+        if any(edge.values()):
+            coarse[:edge["top"], :] = False
+            coarse[h - edge["bottom"]:, :] = False
+            coarse[:, :edge["left"]] = False
+            coarse[:, w - edge["right"]:] = False
         if pm is not None:
             coarse &= ~pm
         coarse = cv2.morphologyEx(
@@ -805,6 +900,43 @@ class AutoCellAnalysis:
     # ------------------------------ events ------------------------------
 
     @staticmethod
+    def _why_unreadable(res) -> str:
+        """Name the thing that actually stopped the length being read.
+
+        "Hidden or too blurred" is the old catch-all and tells nobody
+        what to do. Usually it is ONE of the two ends whose match has
+        fallen below what it needs, which is worth saying: that end can
+        be re-picked, or the outline redrawn, where a vague note cannot
+        be acted on at all.
+        """
+        w = res.get("why_end") or {}
+        names = res.get("end_names") or ("first", "second")
+        if not w:
+            return "hidden or too blurred on the rest"
+        need_e = float(w.get("need_end", 0.45))
+        ok = w.get("end_ok", (1.0, 1.0))
+        sc = w.get("end_score", (1.0, 1.0))
+        bad = [i for i in (0, 1) if ok[i] < 0.9]
+        if float(w.get("cell_ok", 1.0)) < 0.9:
+            return (f"the cell as a whole could be followed on only "
+                    f"{100 * float(w['cell_ok']):.0f}% of them "
+                    f"(match {float(w['cell_score']):.2f}, needs "
+                    f"{float(w.get('need_cell', 0.45)):.2f})")
+        if len(bad) == 1:
+            i = bad[0]
+            return (f"the {names[i]} end could be matched on only "
+                    f"{100 * ok[i]:.0f}% of them (match "
+                    f"{sc[i]:.2f}, needs {need_e:.2f}), while the "
+                    f"{names[1 - i]} end managed {100 * ok[1 - i]:.0f}% "
+                    "— so it is that one end, not the picture as a "
+                    "whole, and re-picking the cell there would help")
+        if len(bad) == 2:
+            return (f"neither end could be matched often enough "
+                    f"({100 * ok[0]:.0f}% and {100 * ok[1]:.0f}% of "
+                    f"them, needing {need_e:.2f})")
+        return "hidden or too blurred on the rest"
+
+    @staticmethod
     def runs_of(flag):
         """The stretches where a boolean run is True, as (first, last)
         index pairs, both ends inside the stretch."""
@@ -896,6 +1028,16 @@ class AutoCellAnalysis:
             else:
                 merged.append(r)
 
+        # How many measured frames in a row sit around each sample. A dip
+        # whose bottom is an island of one or two readings is not a
+        # contraction anyone saw; it is the interpolation above joined up.
+        need = max(int(Config.AUTO_EVENT_MIN_RUN),
+                   int(math.ceil(float(Config.AUTO_EVENT_MIN_RUN_S)
+                                 / dt_med)))
+        run_len = np.zeros(n, dtype=np.int64)
+        for a_, b_ in AutoCellAnalysis.runs_of(valid):
+            run_len[a_:b_ + 1] = b_ - a_ + 1
+
         vel = np.gradient(y, t) if n > 2 else np.zeros(n)
         events = []
         for i0, i1 in merged:
@@ -903,6 +1045,8 @@ class AutoCellAnalysis:
             if float(-d[ip]) < thr:
                 continue
             if not valid[ip]:
+                continue
+            if int(run_len[ip]) < need:
                 continue
             events.append(AutoCellAnalysis._event_at(t, d, vel, ip))
         for k, ev in enumerate(events):
@@ -1279,6 +1423,16 @@ class AutoCellAnalysis:
             sub = slice(None, None, 2)
             cys = cell["ys"][sub].astype(np.float32)
             cxs = cell["xs"][sub].astype(np.float32)
+            # The length is read from the two ENDS, so only an end being
+            # buried makes a frame unreadable. A probe pressed into the
+            # cell's SIDE -- which is the ordinary experiment, and keeps a
+            # quarter of the cell under it for the whole recording -- hides
+            # neither end and must not throw the recording away.
+            _ax, _ay = cell["axis"]
+            _s = ((cxs - float(np.mean(cxs))) * _ax
+                  + (cys - float(np.mean(cys))) * _ay)
+            _band = float(Config.AUTO_END_BAND_FRAC) * (_s.max() - _s.min())
+            end_sel = (_s <= _s.min() + _band, _s >= _s.max() - _band)
             cont = cell["contour"][::2]
 
             frames_idx = np.zeros(n_total, dtype=np.int64)
@@ -1292,6 +1446,7 @@ class AutoCellAnalysis:
             psharp = np.full(n_total, np.nan)
             gap = np.full(n_total, np.nan)
             overlap = np.zeros(n_total)
+            end_cov = np.zeros((n_total, 2))
 
             chg = np.full(n_total, np.nan)    # v1.9.5: change vs previous
             prev_small = None
@@ -1347,7 +1502,12 @@ class AutoCellAnalysis:
                              0, pmask.shape[0] - 1)
                 xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),
                              0, pmask.shape[1] - 1)
-                overlap[i] = float(pmask[yy, xx].mean())
+                hit = pmask[yy, xx]
+                overlap[i] = float(hit.mean())
+                for _e in (0, 1):
+                    sel = end_sel[_e]
+                    end_cov[i, _e] = float(hit[sel].mean()) if sel.any() \
+                        else 0.0
 
                 n_done = i + 1
                 if progress_callback is not None and (
@@ -1361,7 +1521,7 @@ class AutoCellAnalysis:
             frames_idx, t_ms, prof = frames_idx[sl], t_ms[sl], prof[sl]
             cdx, cdy, cscore = cdx[sl], cdy[sl], cscore[sl]
             pxs, pys, psharp = pxs[sl], pys[sl], psharp[sl]
-            gap, overlap = gap[sl], overlap[sl]
+            gap, overlap, end_cov = gap[sl], overlap[sl], end_cov[sl]
 
             # v1.9.4: frames the file would not give us (damaged spot) were
             # stood in for by the last good picture: leave them out.
@@ -1404,6 +1564,7 @@ class AutoCellAnalysis:
                 cdx, cdy, cscore = cdx[keep], cdy[keep], cscore[keep]
                 pxs, pys, psharp = pxs[keep], pys[keep], psharp[keep]
                 gap, overlap = gap[keep], overlap[keep]
+                end_cov = end_cov[keep]
                 span = max(3, int(keep[:span].sum()))
                 n_done = int(keep.sum())
                 pos = np.cumsum(keep) - 1           # old index -> new index
@@ -1457,6 +1618,22 @@ class AutoCellAnalysis:
             min_conf = float(Config.AUTO_END_MIN_CONF)
             ok_len = ((scores[:, 0] >= min_conf) & (scores[:, 1] >= min_conf)
                       & (cscore >= conf))
+            # Why a frame was unreadable, kept so it can be said rather
+            # than lumped into "hidden or too blurred". On a real
+            # recording one end matched on 99% of frames and the whole
+            # cell tracked at 0.90, while the OTHER end sat at 0.33
+            # against the 0.45 it needs -- 85% of the recording lost to
+            # one end, which is worth naming because it is actionable.
+            why_end = {
+                "ok_frac": float(np.mean(ok_len)),
+                "end_ok": (float(np.mean(scores[:, 0] >= min_conf)),
+                           float(np.mean(scores[:, 1] >= min_conf))),
+                "end_score": (float(np.median(scores[:, 0])),
+                              float(np.median(scores[:, 1]))),
+                "cell_ok": float(np.mean(cscore >= conf)),
+                "cell_score": float(np.median(cscore)),
+                "need_end": min_conf, "need_cell": conf,
+            }
             length_pct = np.where(
                 ok_len, 100.0 * (shifts[:, 1] - shifts[:, 0]) / L, np.nan)
             # movement of each end in the picture, along the long axis
@@ -1474,10 +1651,15 @@ class AutoCellAnalysis:
             # measured: the length is set aside, so no contraction is
             # found in them and nothing is averaged over them.
             gap_a = np.asarray(gap, dtype=np.float64)
+            # Touching is CONTACT, for the verdict. It is not the same
+            # question as whether the length can still be read: a probe
+            # resting against the cell's side touches it in every frame.
             touching = (np.isfinite(gap_a)
                         & (gap_a <= float(Config.AUTO_CONTACT_GAP_PX)))
-            covered = ((np.asarray(overlap, dtype=np.float64)
-                        >= float(Config.AUTO_COVERED_FRAC)) | touching)
+            # Unreadable = an end is buried, so the "end" being followed
+            # is the probe's edge rather than the cell's.
+            covered = (end_cov >= float(Config.AUTO_END_COVERED_FRAC)
+                       ).any(axis=1)
             # What you marked by hand wins. The overlap test can only see
             # the probe come over the cell *in the picture*; a probe that
             # comes down onto it, or a cell that slides under a probe the
@@ -1577,11 +1759,17 @@ class AutoCellAnalysis:
                 rests = (f"covering up to {100 * max_overlap:.0f}% of it"
                          if max_overlap >= 0.05 else
                          f"just touching it, closest {_len(min_gap)}")
+                # Never quote a NaN as a measurement. If the probe could
+                # not be re-measured frame by frame, say that, because
+                # "did not move" would be a claim nothing supports.
+                moved_said = (f"did not move (max {max_disp:.2f} px)"
+                              if np.isfinite(max_disp) else
+                              "could not be measured again frame by frame, "
+                              "so whether it moved is unknown")
                 verdict = (f"The probe rests on top of the cell for the "
                            f"whole range ({rests}; the cell under it is "
-                           f"rebuilt) and did not move (max "
-                           f"{max_disp:.2f} px): no pressing movement in "
-                           "this range.")
+                           f"rebuilt) and {moved_said}: no pressing "
+                           "movement was seen in this range.")
                 code = "probe_on_cell"
             elif t_first_overlap is not None:
                 how_much = (f"up to {100 * max_overlap:.0f}% of the cell "
@@ -1680,6 +1868,7 @@ class AutoCellAnalysis:
                 # which frames the length could actually be read on, and
                 # which were set aside because the probe was over the cell
                 "measurable": measurable, "covered": covered,
+                "end_covered": end_cov, "why_end": why_end,
                 "covered_said": said,
                 "covered_said_frac": float(np.mean(said)) if said.size
                 else 0.0,
@@ -2510,12 +2699,12 @@ class AutoCellAnalysis:
                    " (all of it marked by hand)" if said >= share - 0.005
                    else f" ({100 * said:.0f}% of the frames marked by hand, "
                         "the rest found)")
-            why = ("the probe was over the cell on "
-                   f"{100 * share:.0f}% of them{how}, where the length is "
-                   "the probe's edge moving rather than the cell's, so "
-                   "they are left out of everything above"
+            why = ("an end of the cell was under the probe on "
+                   f"{100 * share:.0f}% of them{how}, where that end's "
+                   "reading is the probe's edge moving rather than the "
+                   "cell's, so they are left out of everything above"
                    if share >= 0.02 else
-                   "hidden or too blurred on the rest")
+                   AutoCellAnalysis._why_unreadable(res))
             lines.append(
                 f"Note: the cell length could be measured on only "
                 f"{100 * res['valid_frac']:.0f}% of the frames ({why}).")
