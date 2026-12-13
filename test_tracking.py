@@ -492,6 +492,80 @@ def main():
           all(40 <= int(e["index"]) <= 119 for e in got_part),
           str([int(e["index"]) for e in got_part]))
 
+    # ---- the probe must not drag the cell tracker ----
+    print()
+    print("the cell is followed on a picture with the probe painted out")
+    # The cell is followed by template-matching patches of its box, and
+    # a match is driven by whatever has the most contrast in the patch.
+    # The probe is far darker than anything else and sits INSIDE that
+    # box, so the match locked onto the probe: on a real 752 s recording
+    # the cell moved 55 px and the tracker reported 3, the outline sat on
+    # empty background from frame 1800 on, and only 15% of frames gave a
+    # length at all. Painting the probe flat fixed all three.
+    AP = aa.AutoCellAnalysis.paint_out_probe
+    hh, ww = 160, 220
+    yg, xg = np.mgrid[0:hh, 0:ww]
+    pic = np.full((hh, ww), 0.85, np.float32)
+    pic[((xg - 70) ** 2 + (yg - 80) ** 2) < 18 ** 2] = 0.05
+    pmask = np.zeros((hh, ww), bool)
+    pmask[((xg - 70) ** 2 + (yg - 80) ** 2) < 18 ** 2] = True
+    fake_probe = {"mask": pmask, "center": (70.0, 80.0), "radius": 18.0,
+                  "kind": "disk", "axis": (0.0, 0.0)}
+
+    painted = AP(pic, fake_probe)
+    check("the probe is gone from the painted copy",
+          float(painted[80, 70]) > 0.5, f"{float(painted[80, 70]):.3f}")
+    check("and the rest of the picture is untouched",
+          float(painted[10, 200]) == float(pic[10, 200]))
+    check("no probe means no change",
+          AP(pic, None) is pic)
+    far_paint = AP(pic, fake_probe, 150.0, 40.0)
+    check("the paint follows the probe when it has moved",
+          float(far_paint[40, 150]) > 0.5 and float(far_paint[80, 70]) < 0.5,
+          f"moved {float(far_paint[40,150]):.2f}, "
+          f"old spot {float(far_paint[80,70]):.2f}")
+
+    # the mechanism itself: a faint moving object beside a bright fixed
+    # one. Matching the raw patch follows the fixed thing; painting it
+    # out follows the faint one, which is the whole point.
+    rng_p = np.random.default_rng(12)
+    grain = rng_p.normal(0, 0.02, (hh, ww)).astype(np.float32)
+
+    def scene(shift):
+        im = np.full((hh, ww), 0.85, np.float32)
+        band = (np.abs(xg - (120 + shift)) < 18) & (np.abs(yg - 80) < 50)
+        im[band] = 0.80
+        im += np.roll(grain, int(shift), axis=1) * band
+        im[((xg - 70) ** 2 + (yg - 80) ** 2) < 18 ** 2] = 0.05
+        return cv2.GaussianBlur(im, (0, 0), 1.0)
+
+    box = (52, 30, 160, 130)          # holds the faint band AND the probe
+
+    def best_shift(use_paint, move):
+        a_, b_, c_, d_ = box
+        r0 = scene(0.0)
+        r1 = scene(move)
+        if use_paint:
+            r0, r1 = AP(r0, fake_probe), AP(r1, fake_probe)
+        tm = np.ascontiguousarray(r0[b_:d_, a_:c_])
+        pad_ = 30
+        sx0 = max(0, a_ - pad_); sy0 = max(0, b_ - pad_)
+        sx1 = min(ww, c_ + pad_); sy1 = min(hh, d_ + pad_)
+        rr = cv2.matchTemplate(r1[sy0:sy1, sx0:sx1], tm, cv2.TM_CCOEFF_NORMED)
+        _, _, _, loc = cv2.minMaxLoc(rr)
+        return (sx0 + loc[0]) - a_
+
+    MOVE = 14
+    raw = best_shift(False, MOVE)
+    pnt = best_shift(True, MOVE)
+    check("matching the raw patch is dragged by the probe and under-reports "
+          "how far the cell went",
+          abs(raw - MOVE) > abs(pnt - MOVE),
+          f"raw said {raw:+.0f} px, painted said {pnt:+.0f} px, "
+          f"the cell moved {MOVE:+d}")
+    check("painted, it follows the cell",
+          abs(pnt - MOVE) <= 2, f"{pnt:+.0f} against {MOVE:+d}")
+
     # ---- a black band down the edge is not the probe, and not the cell ----
     print()
     print("a solid band down the edge of the picture is peeled off")
