@@ -15591,24 +15591,26 @@ def fm_add_trace(cell, item_id):
         s["_fm_fixed"] = f"⚠️ Could not add it: {exc}"
 
 
+def fm_has_trace(cell, item_id):
+    """Whether a kept video analysis carries its trace, so it can be
+    drawn. Asked once per analysis and kept."""
+    s = st.session_state
+    key = f"_au_hastrace_{cell}_{item_id}"
+    if key not in s:
+        try:
+            names = cell_store().item_files(cell, "data", str(item_id))
+            s[key] = any(str(n).rsplit("/", 1)[-1] == "timeseries.csv"
+                         for n in names)
+        except Exception:
+            s[key] = True            # cannot tell: do not nag about it
+    return bool(s[key])
+
+
 def au_traceless(cell, stem):
     """Video analyses kept in ``cell`` that have no trace saved with
     them, so they cannot be drawn. The one for THIS video first."""
-    s = st.session_state
-    store = cell_store()
-    out = []
-    for r in fm_cell_videos(cell):
-        item_id = str(r.get("item_id"))
-        key = f"_au_hastrace_{cell}_{item_id}"
-        if key not in s:
-            try:
-                names = store.item_files(cell, "data", item_id)
-                s[key] = any(str(n).rsplit("/", 1)[-1] == "timeseries.csv"
-                             for n in names)
-            except Exception:
-                s[key] = True        # cannot tell: do not nag about it
-        if not s[key]:
-            out.append(r)
+    out = [r for r in fm_cell_videos(cell)
+           if not fm_has_trace(cell, str(r.get("item_id")))]
     mine = [r for r in out if stem and stem in str(r.get("name") or "")]
     rest = [r for r in out if r not in mine]
     return mine + rest
@@ -15703,7 +15705,14 @@ def au_keep_box(res, stem):
         "area": (ar_m, au_, ar_s),
     }
     with st.container(border=True):
-        st.markdown("#### 🧫 Keep this with the cell")
+        cellnow = str(st.session_state.get("db_cell") or "")
+        st.markdown("### 💾 Save this analysis into the cell"
+                    + (f" — {cells_md(cellnow)}" if cellnow else ""))
+        if not cellnow:
+            st.warning(
+                "No cell is chosen, so there is nowhere to save. Pick "
+                "one in the ☁️ Database box and the buttons below "
+                "become live.", icon="🧫")
         if sh["n"]:
             st.markdown(
                 f"**Relaxed {pm(*sh['relaxed'], '{:.2f}', lu)}**  ·  "
@@ -15817,17 +15826,31 @@ def au_episodes_box(res, sp, um, stem):
                 "the noise: the length and the beats above still stand.")
             return
         lu, au_ = tab["length_unit"], tab["area_unit"]
+        held_rows = {r["episode"]: r for r in rows
+                     if r["part"] == "Holding"}
         bits = []
         for e in eps:
             tail = (" and was still held when the clip ended"
                     if e["held_to_the_end"] else
                     f", let go over {e['retreat'][1] - e['retreat'][0]:.1f} s")
+            hr = held_rows.get(e["n"]) or {}
+            how = ""
+            if np.isfinite(hr.get("strain", np.nan)):
+                how = (f" — **{100 * hr['strain']:.0f}% of the cell's "
+                       f"width**, which is **{hr['press']}**")
             bits.append(
                 f"**#{e['n']}** went in at **{e['approach'][0]:.1f} s**, "
                 f"held **{e['hold_s']:.0f} s** at "
                 f"**{e['held_px']:.1f} px** in (deepest "
-                f"{e['deepest_px']:.1f}){tail}.")
+                f"{e['deepest_px']:.1f}){how}{tail}.")
         st.markdown("\n\n".join(bits))
+        st.caption(
+            "How deep is the indentation as a share of the cell's own "
+            "**width** — the dimension being squashed. A pixel count "
+            "alone says nothing: 12 px into a 36 µm-wide cell is a "
+            "third of it, and the same 12 px into a wide cell is barely "
+            "a dent. Under 5% is resting on it, under 15% pressing "
+            "lightly, above that compressing it.")
         frame = pd.DataFrame([{
             "Press": (f"#{r['episode']}" if r["episode"] else "—"),
             "Part": r["part"],
@@ -15841,6 +15864,10 @@ def au_episodes_box(res, sp, um, stem):
             f"Width ({lu})": round(r["width"], 2),
             f"Area ({au_})": round(r["area"], 1),
             "Indent (px)": round(r["indent"], 2),
+            "How deep (% of width)": (round(100 * r["strain"], 1)
+                                      if np.isfinite(r.get("strain", np.nan))
+                                      else None),
+            "What that is": r.get("press", ""),
             "Beats": r["beats"],
         } for r in rows])
         st.dataframe(frame, hide_index=True, **STRETCH)
@@ -47602,18 +47629,25 @@ def fm_cell_sources(cell):
     analyses and its force runs, newest first, each with its date."""
     out = []
     for r in fm_cell_videos(cell):
-        out.append({"kind": "video", "icon": "📼",
-                    "item_id": str(r.get("item_id")),
-                    "name": str(r.get("name") or r.get("item_id")),
-                    "when": fm_when(r), "row": r})
+        item_id = str(r.get("item_id"))
+        out.append({"kind": "video", "icon": "📼", "item_id": item_id,
+                    "name": str(r.get("name") or item_id),
+                    "when": fm_when(r), "row": r,
+                    "drawable": fm_has_trace(cell, item_id)})
     for r in fm_cell_items(cell, "beats"):
         out.append({"kind": "force", "icon": "⚡",
                     "item_id": str(r.get("item_id")),
                     "name": str(r.get("name") or r.get("item_id")),
-                    "when": fm_when(r), "row": r})
+                    "when": fm_when(r), "row": r, "drawable": True})
     out.sort(key=lambda d: d["when"], reverse=True)
     for d in out:
-        d["label"] = f"{d['icon']} {d['name']}  ·  {d['when'] or 'no date'}"
+        # Say on the label itself when one cannot be drawn. Saving a new
+        # analysis leaves the old one in the list, and the old one stays
+        # ticked, so "no trace" kept coming back after a save that had
+        # in fact worked.
+        d["label"] = (f"{d['icon']} {d['name']}  ·  "
+                      f"{d['when'] or 'no date'}"
+                      + ("" if d["drawable"] else "   ⚠ no trace saved"))
     return out
 
 
@@ -47709,8 +47743,13 @@ def fm_cell_first_box():
     labels = [d["label"] for d in srcs]
     by_label = {d["label"]: d for d in srcs}
     keep = [x for x in (s.get("fm_draw") or []) if x in labels]
+    drawable = [d["label"] for d in srcs if d["drawable"]]
     if not keep:
-        keep = labels[:1]
+        keep = drawable[:1] or labels[:1]
+    elif not any(x in drawable for x in keep) and drawable:
+        # everything ticked is undrawable, and something drawable
+        # exists: almost always a fresh save sitting beside the old one
+        keep = drawable[:1]
     s["fm_draw"] = keep
     st.multiselect(
         "Recordings in this cell", labels, key="fm_draw",
