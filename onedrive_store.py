@@ -236,7 +236,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 5
+STORE_VERSION = 7
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -279,10 +279,38 @@ def _missing(exc):
     return "404" in text or "not found" in text or "itemnotfound" in text
 
 
+# Graph answers 429 while it is throttling, and 500, 502, 503 or 504
+# when something at its own end went wrong or timed out. None of them
+# says the call was wrong, and they come and go on their own, so a call
+# that meets one waits and goes again instead of being handed to the
+# person as a failure. Folder creation asks for "replace" and every
+# upload writes to a known path, so going again cannot leave two of
+# anything behind.
+RETRY_ON = (429, 500, 502, 503, 504)
+RETRY_TIMES = 4
+RETRY_GAP = 1.5
+RETRY_GAP_MOST = 30.0
+# a network that cannot be reached at all is tried fewer times: each go
+# has a whole timeout to sit through first
+RETRY_UNREACHABLE = 2
+
+
+def _retry_gap(attempt, exc=None):
+    """How long to wait before going again: what Graph asks for if it
+    asked, and otherwise a gap that doubles each time."""
+    asked = 0.0
+    try:
+        asked = float(getattr(exc, "headers", {}).get("Retry-After") or 0)
+    except (AttributeError, TypeError, ValueError):
+        asked = 0.0
+    return max(min(asked, RETRY_GAP_MOST), RETRY_GAP * (2 ** attempt))
+
+
 def _request(method, url, token=None, data=None, headers=None, timeout=60,
-             raw=False):
+             raw=False, tries=None):
     """
-    One Graph call, with errors turned into something readable.
+    One Graph call, with errors turned into something readable, and a
+    passing fault at Microsoft's end waited out rather than raised.
 
     ``raw`` returns the bytes untouched. Downloads must use it: a stored
     record.json is valid JSON, so parsing by content would hand back a dict
@@ -291,32 +319,48 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            body = response.read()
-            if raw:
-                return body
-            if not body:
-                return {}
-            try:
-                return json.loads(body.decode("utf-8"))
-            except ValueError:
-                return {"_raw": body}
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
+    most = RETRY_TIMES if tries is None else max(0, int(tries))
+    for attempt in range(most + 1):
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method=method)
         try:
-            parsed = json.loads(detail)
-            message = parsed.get("error", {})
-            if isinstance(message, dict):
-                detail = message.get("message", detail)
-            else:
-                detail = parsed.get("error_description", detail)
-        except ValueError:
-            pass
-        raise OneDriveError(f"OneDrive said {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise OneDriveError(f"Could not reach OneDrive: {exc.reason}") from exc
+            with _OPENER.open(request, timeout=timeout) as response:
+                body = response.read()
+                if raw:
+                    return body
+                if not body:
+                    return {}
+                try:
+                    return json.loads(body.decode("utf-8"))
+                except ValueError:
+                    return {"_raw": body}
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_ON and attempt < most:
+                time.sleep(_retry_gap(attempt, exc))
+                continue
+            detail = exc.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(detail)
+                message = parsed.get("error", {})
+                if isinstance(message, dict):
+                    detail = message.get("message", detail)
+                else:
+                    detail = parsed.get("error_description", detail)
+            except ValueError:
+                pass
+            if exc.code in RETRY_ON:
+                detail = (f"{detail} — OneDrive was busy or out of sorts, "
+                          f"and {most + 1} goes over "
+                          f"{int(sum(_retry_gap(n) for n in range(most)))}s "
+                          "all met the same answer. Nothing is wrong with "
+                          "what you saved: try it again in a minute.")
+            raise OneDriveError(f"OneDrive said {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < min(most, RETRY_UNREACHABLE):
+                time.sleep(_retry_gap(attempt))
+                continue
+            raise OneDriveError(
+                f"Could not reach OneDrive: {exc.reason}") from exc
 
 
 # --------------------------------------------------------- device sign-in ---
@@ -507,8 +551,14 @@ class OneDriveStore:
     def ensure_folder(self, name, parent_path=""):
         """Create a folder if it is not already there; return its path."""
         path = f"{parent_path.strip('/')}/{name}".strip("/")
+        # a folder seen once is not asked about again (each lookup was a
+        # request: reading one saved file took three)
+        known = self.__dict__.setdefault("_folders_seen", set())
+        if path in known:
+            return path
         try:
             _request("GET", self._by_path(path), token=self.token())
+            known.add(path)
             return path
         except OneDriveError as exc:
             if "404" not in str(exc) and "not found" not in str(exc).lower():
@@ -523,6 +573,7 @@ class OneDriveStore:
                               else f"{parent}/children", name)
         except OneDriveError as exc:
             raise OneDriveError(f"{exc} (making the folder {path})") from exc
+        known.add(path)
         return path
 
     def _make_folder(self, children, name):
@@ -895,9 +946,10 @@ class OneDriveStore:
     ITEM_FOLDERS = {"afm": "AFM output", "stack": "Stack",
                     "series": "Series", "beats": "Beat analysis",
                     "fourier": "Fourier", "force": "Force curve",
-                    "across": "Across cells"}
-    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "analysed_by",
-                   "saved_at", "notes", "source", "file"]
+                    "across": "Across cells", "figure": "Figures"}
+    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "tag",
+                   "analysed_by", "saved_at", "notes", "window", "source",
+                   "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
 
     def cell_folder(self, cell):
@@ -905,8 +957,14 @@ class OneDriveStore:
             raise OneDriveError("Name the cell first.")
         return self.ensure_folder(safe_name(cell), self.cells_folder())
 
-    def items_index_path(self):
-        return f"{self.ensure_folder(self.root_folder)}/cell_items_index.csv"
+    def items_index_path(self, make=True):
+        # Reading does not need the folder made: a download from a path
+        # that is not there answers 404, which every reader already
+        # treats as "nothing saved yet". Skipping the check saves a
+        # round trip on every cold start, which is one of four.
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/cell_items_index.csv"
 
     def item_row(self, record):
         """Its line in the index: which cell, what and when, then its
@@ -951,6 +1009,175 @@ class OneDriveStore:
         self.append_to_items_index(record)
         return record
 
+    def delete_item(self, cell, kind, item_id):
+        """An analysis taken out of its cell: its folder to OneDrive's
+        recycle bin (from where it can be restored), its line out of the
+        list of analyses."""
+        folder = self._item_folder(cell, kind, item_id)
+        self.__dict__.setdefault("_folders_seen", set()).discard(folder)
+        try:
+            _request("DELETE", self._by_path(folder), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        frame = self.load_items_index()
+        if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+            gone = ((frame["item_id"].astype(str) == str(item_id))
+                    & (frame["cell"].astype(str) == str(cell))
+                    & (frame["kind"].astype(str) == str(kind)))
+            self._put_items_index(frame[~gone])
+
+    def item_files(self, cell, kind, item_id):
+        """The files of a saved analysis (one folder down too: each
+        signal's of a group), as paths inside its folder."""
+        folder = self._item_folder(cell, kind, item_id)
+        out = []
+        for entry in self._children(folder):
+            if "folder" in entry:
+                out += [f"{entry['name']}/{e['name']}"
+                        for e in self._children(f"{folder}/{entry['name']}")
+                        if "file" in e]
+            elif "file" in entry:
+                out.append(entry["name"])
+        return sorted(out)
+
+    def delete_cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files to OneDrive's recycle bin."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        _request("DELETE", self._by_path(path), token=self.token())
+
+    # ------------------------------------------------ two cells in one
+
+    def move_item(self, path, into, name=None):
+        """
+        One file or folder moved into the folder ``into`` (both paths from
+        the drive's root), under ``name`` when it needs another one:
+        OneDrive moves it where it stands, so nothing is read and written
+        again, however large it is.
+        """
+        target = _request("GET", self._by_path(into), token=self.token())
+        body = {"parentReference": {"id": target.get("id")}}
+        if name:
+            body["name"] = name
+        answer = _request("PATCH", self._by_path(path), token=self.token(),
+                          data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        seen = self.__dict__.setdefault("_folders_seen", set())
+        for known in [f for f in seen
+                      if f == path or f.startswith(f"{path}/")]:
+            seen.discard(known)
+        return answer
+
+    def _merge_into(self, source, target, cell, counts, items=False):
+        """
+        Everything inside the folder ``source`` moved into ``target``: a
+        name free there is moved as it stands (one request, a whole
+        analysis's folder included), a folder in both is merged folder by
+        folder, and anything whose name is taken lands as
+        "name (from <cell>)". ``items`` marks a folder of analyses, whose
+        folders are each one analysis and so are never merged into each
+        other.
+        """
+        kinds = set(self.ITEM_FOLDERS.values())
+        taken = {e["name"] for e in self._children(target)}
+        for entry in self._children(source):
+            name = entry["name"]
+            if name == "cell.json":
+                continue                     # the cards are merged below
+            if name not in taken:
+                self.move_item(f"{source}/{name}", target)
+                taken.add(name)
+                counts["moved"] += 1
+            elif "folder" in entry and not items:
+                self._merge_into(f"{source}/{name}",
+                                 self.ensure_folder(name, target), cell,
+                                 counts, items=name in kinds)
+            else:
+                stem, dot, ext = name.rpartition(".")
+                new = (f"{stem} (from {plain_name(cell)}){dot}{ext}" if dot
+                       else f"{name} (from {plain_name(cell)})")
+                self.move_item(f"{source}/{name}", target, name=new)
+                taken.add(new)
+                counts["moved"] += 1
+                counts["renamed"].append(new)
+
+    def merge_cells(self, cell, into):
+        """
+        One cell emptied into another: every analysis, plot and figure,
+        every raw file and picture moved over (OneDrive moves them where
+        they stand), the other's card filled in from this one wherever it
+        was blank and their notes joined, this cell's folder sent to
+        OneDrive's recycle bin, and the lists of analyses, cells and
+        fitted moduli written again. -> what moved and the card kept.
+        """
+        cell, into = str(cell or "").strip(), str(into or "").strip()
+        if not cell or not into:
+            raise OneDriveError("Name both cells.")
+        if safe_name(cell) == safe_name(into):
+            raise OneDriveError("That is the same cell.")
+        source = f"{self.cells_folder()}/{safe_name(cell)}"
+        try:
+            _request("GET", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if _missing(exc):
+                raise OneDriveError(f"{cell} has no folder in OneDrive "
+                                    "to merge.") from exc
+            raise
+        target = self.cell_folder(into)
+        counts = {"moved": 0, "renamed": [], "items": 0}
+        self._merge_into(source, target, cell, counts)
+        # every analysis moved over belongs to the other cell now
+        for where in sorted(set(self.ITEM_FOLDERS.values())):
+            base = f"{target}/{where}"
+            for item in self._children(base):
+                if "folder" not in item:
+                    continue
+                folder = f"{base}/{item['name']}"
+                try:
+                    record = json.loads(
+                        self._download(f"{folder}/item.json").decode("utf-8"))
+                except Exception:
+                    continue
+                if str(record.get("cell") or "") == into:
+                    continue
+                record["cell"] = into
+                self.upload(folder, "item.json", json.dumps(record, indent=2))
+                counts["items"] += 1
+        # the cards: whatever the other cell has not got, and both notes
+        old = self.load_cell_info(cell) or {}
+        card = dict(self.load_cell_info(into) or {}, cell=into)
+        for field in self.CELL_FIELDS:
+            if field in ("cell", "updated_at", "notes"):
+                continue
+            if not str(card.get(field) or "").strip():
+                card[field] = old.get(field, "")
+        notes = [str(c.get("notes") or "").strip() for c in (card, old)]
+        if notes[1] and notes[1] not in notes[0]:
+            card["notes"] = "\n".join(n for n in notes if n)
+        self.save_cell_info(card)
+        # the emptied folder to the recycle bin, from where it can come back
+        try:
+            _request("DELETE", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        self.__dict__.setdefault("_folders_seen", set()).discard(source)
+        # the fitted moduli follow the cell
+        try:
+            frame = self.load_index()
+            if not frame.empty and "cell_id" in frame.columns:
+                hit = frame["cell_id"].astype(str) == cell
+                if hit.any():
+                    frame.loc[hit, "cell_id"] = into
+                    self.upload(self.ensure_folder(self.root_folder),
+                                self.INDEX_NAME, frame.to_csv(index=False))
+        except OneDriveError:
+            pass
+        self.rebuild_items_index()
+        counts["card"] = card
+        return counts
+
     def load_item(self, cell, kind, item_id):
         """An analysis's record (item.json), or None."""
         try:
@@ -971,7 +1198,8 @@ class OneDriveStore:
         import pandas as pd
 
         try:
-            text = self._download(self.items_index_path()).decode("utf-8")
+            text = self._download(
+                self.items_index_path(make=False)).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text))
         except OneDriveError as exc:
             if not _missing(exc):
@@ -1082,19 +1310,42 @@ class OneDriveStore:
     # line in cells_index.csv so every cell is listed in one read.
 
     CELLS_INDEX = "cells_index.csv"
-    CELL_FIELDS = ["cell", "date", "cantilever", "k", "cell_type",
-                   "sample", "condition", "notes", "cover", "video",
+    CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
+                   "sample", "condition", "tags", "notes", "cover", "video",
                    "updated_at"]
 
-    def cells_index_path(self):
-        return f"{self.ensure_folder(self.root_folder)}/{self.CELLS_INDEX}"
+    def cells_index_path(self, make=True):
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/{self.CELLS_INDEX}"
+
+    def load_indexes(self):
+        """
+        Both indexes at once: the cells and what is saved in them.
+        -> (cells, items).
+
+        They are two separate downloads with nothing to do with each
+        other, so waiting for the first before asking for the second
+        wastes one round trip's worth of waiting on every cold start.
+        The access token is fetched first, deliberately: two threads
+        arriving at an expired token would otherwise both go and
+        refresh it.
+        """
+        import concurrent.futures as futures
+
+        self.token()
+        with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            cells = pool.submit(self.load_cells_index)
+            items = pool.submit(self.load_items_index)
+            return cells.result(), items.result()
 
     def load_cells_index(self):
         """Every cell's card, one line each (text); empty if none yet."""
         import pandas as pd
 
         try:
-            text = self._download(self.cells_index_path()).decode("utf-8")
+            text = self._download(
+                self.cells_index_path(make=False)).decode("utf-8")
             frame = pd.read_csv(io.StringIO(text), dtype=str,
                                 keep_default_na=False)
         except OneDriveError as exc:
@@ -1117,6 +1368,46 @@ class OneDriveStore:
                 .decode("utf-8"))
         except Exception:
             return None
+
+    def save_many_cells(self, cards):
+        """
+        Write several cells' cards at once, rewriting the index once
+        rather than once each. -> how many were written.
+
+        ``save_cell_info`` uploads cell.json and then rewrites the whole
+        index; doing that for twenty edited cells is twenty index
+        rewrites of the same file, each one slower than the last as the
+        list grows. This writes every card, then the index once.
+        """
+        import pandas as pd
+
+        cards = [dict(c) for c in cards
+                 if str(c.get("cell") or "").strip()]
+        if not cards:
+            return 0
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        done = []
+        for info in cards:
+            cell = str(info["cell"]).strip()
+            card = {key: ("" if info.get(key) is None
+                          else str(info.get(key)))
+                    for key in self.CELL_FIELDS}
+            card["cell"] = cell
+            card["updated_at"] = stamp
+            self.upload(self.cell_folder(cell), "cell.json",
+                        json.dumps(card, indent=2))
+            done.append(card)
+        frame = self.load_cells_index()
+        names = {c["cell"] for c in done}
+        if not frame.empty:
+            frame = frame[~frame["cell"].astype(str).isin(names)]
+        frame = pd.concat([frame, pd.DataFrame(done)], ignore_index=True)
+        for column in self.CELL_FIELDS:
+            if column not in frame:
+                frame[column] = ""
+        self.upload(self.root_folder, self.CELLS_INDEX,
+                    frame[self.CELL_FIELDS].to_csv(index=False))
+        return len(done)
 
     def save_cell_info(self, info):
         """
