@@ -868,6 +868,90 @@ class AutoCellAnalysis:
     EPISODE_PLATEAU = 0.80      # the hold is where it is this deep
     EPISODE_FOOT = 0.10         # approach/retreat run out at this depth
 
+    # How far back to look for the relaxed length before a beat, when
+    # the beat's own onset was not pinned down.
+    RELAXED_LOOK_S = 1.0
+
+    @staticmethod
+    def shortening_table(res, um=None):
+        """How long the cell is relaxed, how long contracted, and the
+        difference -- beat by beat, in length units rather than per cent.
+
+        A per cent needs a baseline to be a per cent OF, and that
+        baseline drifts over a long recording. Lengths do not: each beat
+        carries its own relaxed length (what the cell had just before it
+        contracted) and its own contracted length (the bottom of the
+        dip), so the shortening is a distance that stands on its own and
+        can be averaged with a spread that means something.
+        """
+        t = np.asarray(res.get("t"), dtype=np.float64)
+        L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
+        ok = (np.asarray(res.get("measurable"), dtype=bool)
+              if res.get("measurable") is not None else np.isfinite(L))
+        k = float(um) if (um and np.isfinite(um) and um > 0) else None
+        unit = "µm" if k else "px"
+        out = {"per_beat": [], "unit": unit, "n": 0,
+               "relaxed": (float("nan"),) * 2,
+               "contracted": (float("nan"),) * 2,
+               "shortening": (float("nan"),) * 2,
+               "shortening_pct": (float("nan"),) * 2}
+        evs = res.get("events") or []
+        if t.size < 3 or not evs:
+            return out
+        dt = float(np.median(np.diff(t))) if t.size > 1 else 0.0
+        look = int(max(2, round(AutoCellAnalysis.RELAXED_LOOK_S
+                                / max(dt, 1e-6))))
+        scale = k or 1.0
+        prev_end = 0
+        for j, e in enumerate(evs):
+            i = int(e["index"])
+            start = i
+            if e.get("t_onset") is not None:
+                start = int(np.searchsorted(t, float(e["t_onset"])))
+            lo = max(prev_end, start - look, 0)
+            hi = max(lo + 1, start)
+            win = L[lo:hi][ok[lo:hi]]
+            win = win[np.isfinite(win)]
+            if win.size == 0 or not (ok[i] and np.isfinite(L[i])):
+                prev_end = i
+                continue
+            # relaxed: how long it was before it pulled in, taken high
+            # in the window so a neighbouring dip cannot drag it down
+            relaxed = float(np.percentile(win, 80)) * scale
+            contracted = float(L[i]) * scale
+            prev_end = i
+            out["per_beat"].append({
+                "n": len(out["per_beat"]) + 1,
+                "t": float(t[i]),
+                "relaxed": relaxed,
+                "contracted": contracted,
+                "shortening": relaxed - contracted,
+                "shortening_pct": (100.0 * (relaxed - contracted) / relaxed
+                                   if relaxed > 0 else float("nan")),
+            })
+        if not out["per_beat"]:
+            return out
+        out["n"] = len(out["per_beat"])
+        for key in ("relaxed", "contracted", "shortening",
+                    "shortening_pct"):
+            v = np.array([b[key] for b in out["per_beat"]], dtype=np.float64)
+            v = v[np.isfinite(v)]
+            out[key] = ((float(v.mean()),
+                         float(v.std(ddof=1)) if v.size > 1 else 0.0)
+                        if v.size else (float("nan"),) * 2)
+        return out
+
+    @staticmethod
+    def pm(mean, sd, fmt="{:.2f}", unit=""):
+        """"12.3 ± 0.4 µm", or "12.3 µm" when there is no spread to
+        quote, or "—" when there is no number at all."""
+        if mean is None or not np.isfinite(mean):
+            return "—"
+        tail = f" {unit}" if unit else ""
+        if sd is None or not np.isfinite(sd) or sd <= 0:
+            return fmt.format(mean) + tail
+        return f"{fmt.format(mean)} ± {fmt.format(sd)}{tail}"
+
     @staticmethod
     def episode_table(res, um=None):
         """What the cell was doing in each part of each press.
