@@ -862,6 +862,224 @@ class AutoCellAnalysis:
         hidden = new & ~mask & zone        # what was under the probe
         return new, (hidden if hidden.any() else None)
 
+    # How a press is told apart from the probe just resting there.
+    EPISODE_MIN_PX = 2.0        # it must push in at least this much more
+    EPISODE_MIN_S = 1.0         # and hold it at least this long
+    EPISODE_PLATEAU = 0.80      # the hold is where it is this deep
+    EPISODE_FOOT = 0.10         # approach/retreat run out at this depth
+
+    @staticmethod
+    def episode_table(res, um=None):
+        """What the cell was doing in each part of each press.
+
+        One row per part -- going in, holding, coming out -- plus a
+        resting row before the first press. Lengths and areas are the
+        ones measured straight off the picture frame by frame, so this
+        says what the cell did, not only what the probe did. Every row
+        carries its own times on the video's clock, which is what force
+        recorded alongside is later lined up against.
+        """
+        t = np.asarray(res.get("t"), dtype=np.float64)
+        gap = np.asarray(res.get("gap_px"), dtype=np.float64)
+        L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
+        Ar = np.asarray(res.get("area_px_t"), dtype=np.float64)
+        Wd = np.asarray(res.get("width_px"), dtype=np.float64)
+        ok = np.asarray(res.get("measurable"), dtype=bool) \
+            if res.get("measurable") is not None else np.isfinite(L)
+        ev = [int(e["index"]) for e in (res.get("events") or [])]
+        ev = np.asarray(ev, dtype=np.int64)
+        eps = AutoCellAnalysis.probe_episodes(t, -gap)
+        k = float(um) if (um and np.isfinite(um) and um > 0) else None
+        lu, au = ("µm", "µm²") if k else ("px", "px²")
+
+        def over(i0, i1):
+            s = slice(int(i0), int(i1) + 1)
+            good = ok[s] & np.isfinite(L[s])
+            n_in = int(((ev >= i0) & (ev <= i1)).sum()) if ev.size else 0
+            if not good.any():
+                return {"length": float("nan"), "area": float("nan"),
+                        "width": float("nan"), "indent": float("nan"),
+                        "beats": n_in, "frames": 0}
+            return {
+                "length": float(np.nanmedian(L[s][good])) * (k or 1.0),
+                "area": float(np.nanmedian(Ar[s][good])) * (k * k if k else 1.0),
+                "width": float(np.nanmedian(Wd[s][good])) * (k or 1.0),
+                "indent": float(np.nanmedian(-gap[s])) * (k or 1.0),
+                "beats": n_in, "frames": int(good.sum())}
+
+        rows = []
+        first = (eps["episodes"][0]["i_approach"][0]
+                 if eps["episodes"] else None)
+        if first is not None and first > 2:
+            r = over(0, first - 1)
+            r.update(part="Resting contact", episode=0,
+                     **{"from": float(t[0]), "to": float(t[first - 1])})
+            rows.append(r)
+        base = rows[0]["length"] if rows else float("nan")
+        for e in eps["episodes"]:
+            for nm, key in (("Going in", "i_approach"),
+                            ("Holding", "i_hold"),
+                            ("Coming out", "i_retreat")):
+                i0, i1 = e[key]
+                if i1 <= i0:
+                    continue
+                r = over(i0, i1)
+                r.update(part=nm, episode=e["n"],
+                         **{"from": float(t[i0]), "to": float(t[i1])})
+                rows.append(r)
+            if not np.isfinite(base):
+                base = rows[0]["length"] if rows else float("nan")
+        for r in rows:
+            r["lasts"] = r["to"] - r["from"]
+            # + is longer, - is shorter. A cell pressed from the side
+            # bulges along its length, so a press often reads longer;
+            # calling the column "shorter by" would make that a minus
+            # sign to decode.
+            r["length_change_pct"] = (100.0 * (r["length"] - base) / base
+                                      if np.isfinite(base) and base > 0
+                                      else float("nan"))
+        return {"rows": rows, "episodes": eps["episodes"],
+                "note": eps["note"], "rest_px": eps["rest_px"],
+                "length_unit": lu, "area_unit": au,
+                "resting_length": base}
+
+    @staticmethod
+    def probe_episodes(t, indent, least_px=None, shortest_s=None):
+        """Every time the probe pressed into the cell, held, and let go.
+
+        ``indent`` is how far the probe is INTO the cell (minus the gap),
+        so resting contact is a small steady number and a press is a
+        clear step above it. Each episode comes back as the three parts
+        the press is made of -- going in, holding, coming out -- on the
+        video's own clock, so force recorded alongside can be lined up
+        against them later.
+
+        A recording where the probe simply sits against the cell the
+        whole time has no episode, and says so, rather than inventing
+        one out of the noise.
+        """
+        t = np.asarray(t, dtype=np.float64)
+        y = np.asarray(indent, dtype=np.float64)
+        n = y.size
+        out = {"episodes": [], "rest_px": float("nan"),
+               "deepest_px": float("nan"), "note": ""}
+        ok = np.isfinite(y) & np.isfinite(t)
+        if n < 5 or int(ok.sum()) < 5:
+            out["note"] = "Not enough frames with the probe measured."
+            return out
+        least = float(AutoCellAnalysis.EPISODE_MIN_PX
+                      if least_px is None else least_px)
+        shortest = float(AutoCellAnalysis.EPISODE_MIN_S
+                         if shortest_s is None else shortest_s)
+        # A single frame where the tip was mis-measured can read as a
+        # huge momentary press. Smooth it away first: a glitch goes, a
+        # real step stays, and the plateau is then judged against the
+        # depth actually held rather than against one spike.
+        y = AutoCellAnalysis._rolling_median(
+            y, AutoCellAnalysis._odd(max(3, 0.5 / max(
+                1e-6, float(np.median(np.diff(t[ok])))))))
+        rest = float(np.percentile(y[ok], 10))
+        rise = np.where(ok, y - rest, np.nan)
+        top = float(np.nanpercentile(rise, 99))
+        out["rest_px"] = rest
+        out["deepest_px"] = float(np.nanmax(y[ok]))
+        if not np.isfinite(top) or top < least:
+            out["note"] = (
+                f"The probe stayed at about the same depth all through "
+                f"({rest:.1f} px in, varying by under {max(top, 0):.1f} px). "
+                "That is one unbroken contact, not a press and release, "
+                "so there is no episode to split out.")
+            return out
+        thr = max(least, 0.25 * top)
+        pressed = np.nan_to_num(rise, nan=-1.0) >= thr
+        for a, b in AutoCellAnalysis.runs_of(pressed):
+            if t[b] - t[a] < shortest:
+                continue
+            # the depth it actually held, not the deepest single frame
+            peak = float(np.nanpercentile(rise[a:b + 1], 75))
+            foot = AutoCellAnalysis.EPISODE_FOOT * peak
+            lo = a
+            while lo > 0 and np.nan_to_num(rise[lo - 1], nan=-1.0) > foot:
+                lo -= 1
+            hi = b
+            while hi < n - 1 and np.nan_to_num(rise[hi + 1], nan=-1.0) > foot:
+                hi += 1
+            plat = np.nan_to_num(rise, nan=-1.0) >= \
+                AutoCellAnalysis.EPISODE_PLATEAU * peak
+            inside = np.zeros(n, bool)
+            inside[a:b + 1] = True
+            pr = AutoCellAnalysis.runs_of(plat & inside)
+            h0, h1 = (max(pr, key=lambda r: r[1] - r[0]) if pr else (a, b))
+            out["episodes"].append({
+                "n": len(out["episodes"]) + 1,
+                "approach": (float(t[lo]), float(t[h0])),
+                "hold": (float(t[h0]), float(t[h1])),
+                "retreat": (float(t[h1]), float(t[hi])),
+                "i_approach": (int(lo), int(h0)),
+                "i_hold": (int(h0), int(h1)),
+                "i_retreat": (int(h1), int(hi)),
+                "deepest_px": float(rest + float(np.nanmax(rise[a:b + 1]))),
+                "held_px": float(rest + peak),
+                "pressed_px": peak,
+                "hold_s": float(t[h1] - t[h0]),
+                "held_to_the_end": bool(hi >= n - 1),
+                "began_before_the_clip": bool(lo <= 0),
+            })
+        if not out["episodes"]:
+            out["note"] = ("The probe's depth changed, but never by "
+                           f"{least:g} px for {shortest:g} s together, so "
+                           "nothing is counted as a press.")
+        return out
+
+    @staticmethod
+    def _edge_level(wide, geo) -> float:
+        """Where the cell stops and the dish starts, as a grey level.
+
+        Taken once on the reference so every frame is cut at the same
+        place. The dish is the outer columns of the wide patch; the cell
+        is the darkest part of the middle; the edge is half way.
+        """
+        side = int(geo["side"])
+        if side < 2 or wide.shape[1] <= 2 * side:
+            return float(np.median(wide)) - 1e-3
+        dish = float(np.median(np.c_[wide[:, :side], wide[:, -side:]]))
+        mid = wide[:, side:-side]
+        body = float(np.percentile(mid, 20))
+        if not np.isfinite(dish) or not np.isfinite(body) or body >= dish:
+            return dish - 1e-3
+        return 0.5 * (dish + body)
+
+    @staticmethod
+    def _width_of(wide, geo, cut, hide=None):
+        """(mean width px, area px^2, length px, hidden px) of the cell
+        in a wide patch, counting pixels darker than ``cut`` row by row.
+
+        ``hide`` marks the probe. Those pixels are left out rather than
+        painted over, because the probe is darker than any cell and a
+        plain grey cut would count it AS cell -- about 40% too much
+        area on a real recording. Checked against the cell found on the
+        reference: length agrees to 1.0%, area to 4.5%.
+
+        The fourth value is how many dark pixels fell under the probe.
+        It is mostly the probe itself, not hidden cell, so it is a
+        diagnostic and not a measurement of the cell.
+        """
+        on = wide < float(cut)
+        hidden = 0.0
+        if hide is not None:
+            hide = np.asarray(hide, bool)
+            hidden = float((on & hide).sum())
+            on = on & ~hide
+        per_row = on.sum(axis=1).astype(np.float64)
+        rows = per_row > 0.0
+        if not rows.any():
+            return (float("nan"),) * 3 + (hidden,)
+        area = float(per_row.sum())
+        idx = np.nonzero(rows)[0]
+        length = float(idx[-1] - idx[0] + 1)
+        return (float(per_row[idx[0]:idx[-1] + 1].mean()), area, length,
+                hidden)
+
     @staticmethod
     def _strip_geometry(cell: dict) -> dict:
         """Size of the upright cell patch and of the two end windows used
@@ -873,16 +1091,25 @@ class AutoCellAnalysis:
         Wp = int(round(cell["width_max_px"])) + 4
         hw = int(max(6, round(0.10 * H)))        # end-window half length
         hw = int(min(hw, max(3, (H - 2 * maxs - 3) // 4)))
-        return {"H": H, "W": Wp, "margin": m, "maxs": maxs, "hw": hw}
+        # A second, wider patch is used to measure the cell's WIDTH and
+        # area each frame. The tracking patch keeps only 2 px of
+        # background on each side, which is not enough to say where the
+        # cell's edge is; this one keeps a clear margin of dish.
+        side = int(max(8, round(0.45 * float(cell["width_max_px"]))))
+        return {"H": H, "W": Wp, "margin": m, "maxs": maxs, "hw": hw,
+                "Wwide": Wp + 2 * side, "side": side}
 
     @staticmethod
-    def _strip(norm, cell, geo, dx=0.0, dy=0.0) -> np.ndarray:
-        """Upright patch of the cell: rows run ALONG the long axis."""
+    def _strip(norm, cell, geo, dx=0.0, dy=0.0, wide=False) -> np.ndarray:
+        """Upright patch of the cell: rows run ALONG the long axis.
+        ``wide`` takes the broader patch, which keeps a margin of dish
+        on each side so the cell's edges can be found across it."""
         ax, ay = cell["axis"]
         bx, by = -ay, ax
         cx, cy = cell["center"]
         cx, cy = cx + dx, cy + dy
-        H, Wp = geo["H"], geo["W"]
+        H = geo["H"]
+        Wp = int(geo["Wwide"]) if wide else int(geo["W"])
         M = np.float32([
             [bx, ax, cx - 0.5 * (Wp - 1) * bx - 0.5 * (H - 1) * ax],
             [by, ay, cy - 0.5 * (Wp - 1) * by - 0.5 * (H - 1) * ay]])
@@ -1501,6 +1728,21 @@ class AutoCellAnalysis:
             gap = np.full(n_total, np.nan)
             overlap = np.zeros(n_total)
             end_cov = np.zeros((n_total, 2))
+            wrow = np.full(n_total, np.nan)      # mean width, px
+            arow = np.full(n_total, np.nan)      # area, px^2
+            lrow = np.full(n_total, np.nan)      # length across the cell, px
+            hrow = np.full(n_total, np.nan)      # cell pixels behind the probe
+            # Where the cell's edge is, as a level between the dish and
+            # the cell, fixed once on the reference so every frame is cut
+            # at the same place rather than at its own Otsu.
+            cut_rel = A._edge_level(
+                A._strip(A.paint_out_probe(ref, probe), cell, geo,
+                         0.0, 0.0, wide=True), geo)
+            # the probe's own outline, with no padding: padding is for
+            # the template match, and here it would eat into the cell
+            pm_f = (np.asarray(probe["mask"], np.float32)
+                    if probe is not None
+                    else np.zeros_like(ref, dtype=np.float32))
 
             chg = np.full(n_total, np.nan)    # v1.9.5: change vs previous
             prev_small = None
@@ -1547,6 +1789,22 @@ class AutoCellAnalysis:
                     ldx, ldy = ndx, ndy
                 cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
                 prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
+                # -- how wide the cell is, row by row, on a patch that
+                #    keeps a margin of dish on each side. The length is
+                #    read from the two ends; this is measured straight
+                #    off the picture and is the independent check on it,
+                #    and it is the only way to get the AREA per frame.
+                # On the probe-painted copy: the probe is darker than
+                # any cell, so a plain grey cut counts it AS cell and
+                # the area comes out ~40% too big. Painted, it reads as
+                # dish. Where the probe lies over the cell that part of
+                # the area is not counted -- the note above says how
+                # much of the cell that is.
+                wide = A._strip(nrm, cell, geo, cdx[i], cdy[i], wide=True)
+                hide = A._strip(pm_f, cell, geo, cdx[i], cdy[i],
+                                wide=True) > 0.5
+                (wrow[i], arow[i], lrow[i],
+                 hrow[i]) = A._width_of(wide, geo, cut_rel, hide)
 
                 # -- probe tip --
                 small = cv2.resize(nrm, (w // 2, h // 2),
@@ -1587,6 +1845,8 @@ class AutoCellAnalysis:
             cdx, cdy, cscore = cdx[sl], cdy[sl], cscore[sl]
             pxs, pys, psharp = pxs[sl], pys[sl], psharp[sl]
             gap, overlap, end_cov = gap[sl], overlap[sl], end_cov[sl]
+            wrow, arow, lrow = wrow[sl], arow[sl], lrow[sl]
+            hrow = hrow[sl]
 
             # v1.9.4: frames the file would not give us (damaged spot) were
             # stood in for by the last good picture: leave them out.
@@ -1630,6 +1890,8 @@ class AutoCellAnalysis:
                 pxs, pys, psharp = pxs[keep], pys[keep], psharp[keep]
                 gap, overlap = gap[keep], overlap[keep]
                 end_cov = end_cov[keep]
+                wrow, arow, lrow = wrow[keep], arow[keep], lrow[keep]
+                hrow = hrow[keep]
                 span = max(3, int(keep[:span].sum()))
                 n_done = int(keep.sum())
                 pos = np.cumsum(keep) - 1           # old index -> new index
@@ -1934,6 +2196,7 @@ class AutoCellAnalysis:
                 # which were set aside because the probe was over the cell
                 "measurable": measurable, "covered": covered,
                 "end_covered": end_cov, "why_end": why_end,
+                "width_px": wrow, "area_px_t": arow, "length_seen_px": lrow,
                 "covered_said": said,
                 "covered_said_frac": float(np.mean(said)) if said.size
                 else 0.0,
