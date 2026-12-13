@@ -11342,10 +11342,22 @@ CELL_KINDS = {"afm": "🔬 AFM output analysis", "stack": "📚 Stack & compare"
               "fourier": "〰 Fourier", "force": "📈 Single force curve",
               "force_motion": "🤝 Force and motion",
               "across": "📊 Across cells", "figure": "📌 Figure",
-              "test": "🧪 Test", "data": "📎 Data"}
+              "test": "🧪 Test", "data": "📎 Data",
+              "value": "📏 Measurement"}
 # where an item of a kind opens, when not on the tab of its name
 CELL_TAB_OF = {"figure": "🗂 Cells", "test": "🗂 Cells",
-               "data": "🗂 Cells"}
+               "data": "🗂 Cells", "value": "🗂 Cells"}
+# Single numbers a cell can carry, as against a whole analysis: things
+# like how long the cell is. Each becomes a column of 🗂 Cells → 📋
+# Table, so cells can be read against each other at a glance, and each
+# is saved from wherever it was measured. key -> (column, how to show).
+CELL_VALUES = {
+    "length": ("Length", "{:.1f}"),
+    "width": ("Width", "{:.1f}"),
+    "area": ("Area", "{:.0f}"),
+}
+
+
 DB_NEW_CELL = "➕ New cell…"
 
 
@@ -13609,6 +13621,58 @@ def cells_tags(cell, refresh=False):
     return dict(s[key])
 
 
+def db_value_box(prefix, button, default_name, values, said="",
+                 record=None, help_text=""):
+    """
+    📏 Keep single numbers in the cell: how long it is, how wide, its
+    area.
+
+    A cell can hold a whole analysis — a table, a time series — and it
+    can hold plain facts about itself. These are the facts. Each one
+    becomes a column of 🗂 Cells → 📋 Table, so every cell's length can
+    be read down a list and compared, which a table buried inside an
+    analysis cannot be.
+
+    ``values`` is {key: (number, unit)} using the keys of CELL_VALUES.
+    """
+    keep = {k: v for k, (v, _u) in values.items()
+            if v is not None and np.isfinite(v)}
+    if not keep:
+        return
+    shown = ", ".join(
+        f"{CELL_VALUES[k][0].lower()} {CELL_VALUES[k][1].format(v)}"
+        f"{(' ' + values[k][1]) if values[k][1] else ''}"
+        for k, v in keep.items() if k in CELL_VALUES)
+
+    def build():
+        rec = dict(record or {})
+        # Only what is under "results" becomes a column of the index,
+        # and that is the whole point of a measurement: to be read down
+        # a list of cells. Flat numbers, not nested.
+        out = dict(rec.get("results") or {})
+        for k, v in keep.items():
+            out[f"value_{k}"] = float(v)
+            if values[k][1]:
+                out[f"unit_{k}"] = str(values[k][1])
+        rec["results"] = out
+        line = said or f"Measured: {shown}."
+        frame = pd.DataFrame([
+            {"Measurement": CELL_VALUES[k][0] if k in CELL_VALUES else k,
+             "Value": float(v), "Unit": values[k][1] or ""}
+            for k, v in keep.items()])
+        return rec, db_test_files(rec, line, frame), line
+
+    with st.container(border=True):
+        st.markdown(f"**📏 Keep these numbers in the cell** · {shown}")
+        db_test_box(prefix, button, default_name, build,
+                    help_text=help_text or
+                    ("Each becomes a column of 🗂 Cells → 📋 Table, so "
+                     "you can read every cell's length down the list "
+                     "and compare them. Also on the cell's page and in "
+                     "the ☁️ menu."),
+                    kind="value", icon="📏", noun="measurement")
+
+
 def db_data_box(prefix, button, default_name, what, frame,
                 record=None, said=""):
     """
@@ -15425,6 +15489,7 @@ def auto_results_panel(res):
                 mime="text/csv" if name.endswith(".csv") else "text/plain",
                 key=f"au_dl_{name.rsplit('_', 1)[-1]}", **STRETCH)
     au_send_box(res, sp, unit, stem)
+    au_keep_box(res, stem)
     au_episodes_box(res, sp, res.get("um_per_px"), stem)
     with st.expander("🔬 How the automatic analysis works, with this "
                      "video's numbers"):
@@ -15439,6 +15504,70 @@ def auto_results_panel(res):
                             unsafe_allow_html=True)
             else:
                 st.markdown(text)
+
+
+def au_keep_box(res, stem):
+    """
+    📏 and 📎 next to the video's own results: the cell's size as plain
+    numbers, and the whole analysis, kept in the cell.
+
+    Opening a cell should show what the video found without re-running
+    anything, and a list of cells should show every cell's length side
+    by side. The first needs the analysis kept; the second needs the
+    length kept as a number, not buried in a table.
+    """
+    L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
+    W = np.asarray(res.get("width_px"), dtype=np.float64)
+    Ar = np.asarray(res.get("area_px_t"), dtype=np.float64)
+    ok = np.asarray(res.get("measurable"), dtype=bool) \
+        if res.get("measurable") is not None else np.isfinite(L)
+    um = res.get("um_per_px")
+    k = float(um) if (um and np.isfinite(um) and um > 0) else None
+    lu, au_ = ("µm", "µm²") if k else ("px", "px²")
+
+    def mid(a, scale):
+        good = ok & np.isfinite(a)
+        return float(np.median(a[good])) * scale if good.any() else None
+
+    vals = {"length": (mid(L, k or 1.0), lu),
+            "width": (mid(W, k or 1.0), lu),
+            "area": (mid(Ar, (k * k) if k else 1.0), au_)}
+    with st.container(border=True):
+        st.markdown("#### 🧫 Keep this with the cell")
+        st.caption(
+            "The cell's size is the **middle of every frame it could be "
+            "measured on**, not one frame's reading, so a beat does not "
+            "decide it. " + ("Pixels, because no scale is set: set one "
+                             "in Step 2 to keep these in µm."
+                             if k is None else
+                             f"In {lu}, from the scale set in Step 2."))
+        db_value_box("auval_", "aub_valkeep", f"Cell size, {stem}", vals,
+                     record={"video": stem, "frames": int(ok.sum()),
+                             "from": "video analysis"})
+        n_ev = int(res.get("n_events") or 0)
+        frame = pd.DataFrame([{
+            "What": "Contractions", "Value": n_ev, "Unit": ""}, {
+            "What": "Rate", "Value": round(float(res.get("rate_per_min")
+                                                 or float("nan")), 2),
+            "Unit": "per min"}, {
+            "What": f"Length ({lu})",
+            "Value": (round(vals["length"][0], 2)
+                      if vals["length"][0] is not None else None),
+            "Unit": lu}, {
+            "What": f"Width ({lu})",
+            "Value": (round(vals["width"][0], 2)
+                      if vals["width"][0] is not None else None),
+            "Unit": lu}, {
+            "What": f"Area ({au_})",
+            "Value": (round(vals["area"][0], 1)
+                      if vals["area"][0] is not None else None),
+            "Unit": au_}, {
+            "What": "Frames measured", "Value": int(ok.sum()), "Unit": ""}])
+        db_data_box("auwhole_", "aub_wholekeep",
+                    f"Video analysis, {stem}",
+                    "What the video analysis found", frame,
+                    record={"video": stem, "contractions": n_ev,
+                            "length_unit": lu, "area_unit": au_})
 
 
 def au_episodes_box(res, sp, um, stem):
@@ -48206,8 +48335,9 @@ def cells_cover(card, pictures):
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
                  "Cell type", "Sample", "Condition", "Tags", "Notes",
-                 "Analyses", "Normality", "_normal_share", "Saved",
-                 "Last saved", "Analysed by", "_card"]
+                 "Analyses", "Normality", "_normal_share"]
+CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
+CELLS_COLUMNS += ["Saved", "Last saved", "Analysed by", "_card"]
 
 
 # What can be changed from the list, and the card field each writes to.
@@ -48356,6 +48486,30 @@ def cells_edit_lost(store, changed):
             "Update it and set them again.")
 
 
+def cells_value_of(mine, key):
+    """A cell's newest saved number for ``key`` -> (value, unit), or
+    (None, None).
+
+    Read from the saved item's own index row rather than fetched, so
+    drawing every cell costs nothing extra. Saving it is what puts a
+    cell in the column: that is the moment somebody decided the
+    measurement was worth reporting.
+    """
+    if mine is None or getattr(mine, "empty", True):
+        return None, None
+    col = f"value_{key}"
+    if col not in mine.columns:
+        return None, None
+    rows = mine[pd.to_numeric(mine[col], errors="coerce").notna()]
+    if rows.empty:
+        return None, None
+    if "saved_at" in rows:
+        rows = rows.sort_values("saved_at")
+    last = rows.iloc[-1]
+    unit = str(last.get(f"unit_{key}") or "").strip()
+    return float(pd.to_numeric(last[col])), (unit or None)
+
+
 def cells_normal_of(mine):
     """
     How many of a cell's measures scatter in the ordinary way, from the
@@ -48444,6 +48598,11 @@ def cells_catalog():
         who = sorted({str(v).strip() for v in mine.get("analysed_by", [])
                       if str(v).strip() not in ("", "nan", "None")})
         passed, of, share = cells_normal_of(mine)
+        vals = {}
+        for vkey, (vlabel, vfmt) in CELL_VALUES.items():
+            v, vunit = cells_value_of(mine, vkey)
+            vals[vlabel] = ("" if v is None else
+                            vfmt.format(v) + (f" {vunit}" if vunit else ""))
         rows.append({
             "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
@@ -48454,7 +48613,7 @@ def cells_catalog():
             "Notes": str(card.get("notes") or ""),
             "Analyses": int(sum(counts.values())),
             "Normality": ("" if of is None else f"{passed} of {of}"),
-            "_normal_share": share,
+            "_normal_share": share, **vals,
             "Saved": " · ".join(f"{CELL_KIND_ICONS.get(kind, '•')} {n}"
                                 for kind, n in sorted(counts.items())),
             "Last saved": saved[-1][:16].replace("T", " ") if saved else "",
@@ -50207,6 +50366,11 @@ CELLS_SMALL = (
      "average beat, the rhythm, whatever was on screen. Saved with the "
      "settings that made them, so the same numbers can be read again "
      "without re-running the analysis."),
+    ("value", "📏", "Measurements",
+     "Single numbers about the cell itself, not about a recording: how "
+     "long it is, how wide, its area. Each is a column of 📋 Table "
+     "above, so every cell's length can be read down the list and "
+     "compared, which a number inside an analysis cannot be."),
 )
 
 
