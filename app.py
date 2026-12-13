@@ -14801,6 +14801,14 @@ def auto_overlay(res, row=None, picture=None):
     cv.line(image, p, q, (255, 255, 255), 1, line)
     probe = res.get("probe")
     if probe is not None:
+        # The probe's own dark shape, found again on the picture being
+        # shown. This is the evidence the overlap test is made of: the
+        # circle below is only the model of its tip, and when the app
+        # says the probe never reached the cell while the video plainly
+        # shows it did, the answer is which of these two is wrong.
+        for pts in auto_probe_edge(base):
+            cv.polylines(image, [pts], True, (0, 0, 0), 4, line)
+            cv.polylines(image, [pts], True, (249, 118, 36), 2, line)
         px, py = probe["center"]
         if row is not None and np.isfinite(res["probe_x"][row]):
             px, py = float(res["probe_x"][row]), float(res["probe_y"][row])
@@ -14810,6 +14818,37 @@ def auto_overlay(res, row=None, picture=None):
         cv.circle(image, centre, radius, (36, 202, 249), 2, line)
         cv.drawMarker(image, centre, (36, 202, 249), cv.MARKER_CROSS, 12, 2)
     return cv.cvtColor(image, cv.COLOR_BGR2RGB)
+
+
+def auto_probe_edge(picture):
+    """
+    The outline of the probe's dark shape on one picture.
+
+    The app decides the probe is over the cell by asking whether the
+    cell's outline falls on these pixels. Drawing them turns "it says
+    they never touched" from something to argue with into something to
+    look at: either this shape stops short of where the probe really
+    ends, or the cell's outline is not where the cell is.
+    """
+    cv = ct.cv2
+    g = np.asarray(picture, dtype=np.float32)
+    if g.ndim == 3:
+        g = cv.cvtColor(g.astype(np.uint8), cv.COLOR_BGR2GRAY).astype(
+            np.float32)
+    lo, hi = float(np.percentile(g, 1)), float(np.percentile(g, 99))
+    if hi - lo < 1e-6:
+        return []
+    norm = np.clip((g - lo) / (hi - lo), 0.0, 1.0)
+    dark = (cv.GaussianBlur(norm, (0, 0), 2.0)
+            < float(aa.Config.AUTO_PROBE_DARK_FRAC)).astype(np.uint8)
+    dark = cv.morphologyEx(dark, cv.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, stats, _ = cv.connectedComponentsWithStats(dark, 8)
+    if n <= 1:
+        return []
+    big = 1 + int(np.argmax(stats[1:, cv.CC_STAT_AREA]))
+    found, _ = cv.findContours((lab == big).astype(np.uint8),
+                               cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    return [np.round(c).astype(np.int32) for c in found if len(c) >= 3]
 
 
 def au_covered_box(res, t):
