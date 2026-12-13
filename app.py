@@ -11353,6 +11353,9 @@ CELL_TAB_OF = {"figure": "🗂 Cells", "test": "🗂 Cells",
 # is saved from wherever it was measured. key -> (column, how to show).
 CELL_VALUES = {
     "length": ("Length", "{:.1f}"),
+    "relaxed": ("Relaxed", "{:.1f}"),
+    "contracted": ("Contracted", "{:.1f}"),
+    "shortening": ("Shortening", "{:.2f}"),
     "width": ("Width", "{:.1f}"),
     "area": ("Area", "{:.0f}"),
 }
@@ -13635,14 +13638,20 @@ def db_value_box(prefix, button, default_name, values, said="",
 
     ``values`` is {key: (number, unit)} using the keys of CELL_VALUES.
     """
-    keep = {k: v for k, (v, _u) in values.items()
-            if v is not None and np.isfinite(v)}
-    if not keep:
+    # values: {key: (mean, unit)} or {key: (mean, unit, sd)}
+    norm = {}
+    for k, v in values.items():
+        mean, unit = v[0], v[1]
+        sd = v[2] if len(v) > 2 else None
+        if mean is not None and np.isfinite(mean):
+            norm[k] = (float(mean), unit, sd)
+    if not norm:
         return
-    shown = ", ".join(
-        f"{CELL_VALUES[k][0].lower()} {CELL_VALUES[k][1].format(v)}"
-        f"{(' ' + values[k][1]) if values[k][1] else ''}"
-        for k, v in keep.items() if k in CELL_VALUES)
+    shown = " · ".join(
+        f"{CELL_VALUES[k][0].lower()} "
+        + aa.AutoCellAnalysis.pm(m, sd, CELL_VALUES[k][1], u or "")
+        for k, (m, u, sd) in norm.items() if k in CELL_VALUES)
+    keep = norm
 
     def build():
         rec = dict(record or {})
@@ -13650,16 +13659,21 @@ def db_value_box(prefix, button, default_name, values, said="",
         # and that is the whole point of a measurement: to be read down
         # a list of cells. Flat numbers, not nested.
         out = dict(rec.get("results") or {})
-        for k, v in keep.items():
-            out[f"value_{k}"] = float(v)
-            if values[k][1]:
-                out[f"unit_{k}"] = str(values[k][1])
+        for k, (m, u, sd) in keep.items():
+            out[f"value_{k}"] = float(m)
+            if u:
+                out[f"unit_{k}"] = str(u)
+            if sd is not None and np.isfinite(sd):
+                out[f"sd_{k}"] = float(sd)
         rec["results"] = out
         line = said or f"Measured: {shown}."
         frame = pd.DataFrame([
             {"Measurement": CELL_VALUES[k][0] if k in CELL_VALUES else k,
-             "Value": float(v), "Unit": values[k][1] or ""}
-            for k, v in keep.items()])
+             "Value": float(m),
+             "± SD": (float(sd) if sd is not None and np.isfinite(sd)
+                      else None),
+             "Unit": u or ""}
+            for k, (m, u, sd) in keep.items()])
         return rec, db_test_files(rec, line, frame), line
 
     with st.container(border=True):
@@ -13674,7 +13688,7 @@ def db_value_box(prefix, button, default_name, values, said="",
 
 
 def db_data_box(prefix, button, default_name, what, frame,
-                record=None, said=""):
+                record=None, said="", button_text=""):
     """
     📎 Keep this table in the cell, as it stands.
 
@@ -13704,11 +13718,12 @@ def db_data_box(prefix, button, default_name, what, frame,
                               "that made it, on the cell's page in 🗂 "
                               "Cells under 📎 Data. The ☁️ menu reaches "
                               "it from any tab.",
-                    kind="data", icon="📎", noun="table")
+                    kind="data", icon="📎", noun="table",
+                    button_text=button_text)
 
 
 def db_test_box(prefix, button, default_name, build, help_text="",
-                kind="test", icon="🧪", noun="test"):
+                kind="test", icon="🧪", noun="test", button_text=""):
     """
     🧪 Keep this test, or 📎 this table, in a cell. Either is small — a
     sentence, a table
@@ -13744,7 +13759,8 @@ def db_test_box(prefix, button, default_name, build, help_text="",
                        "time are added to its folder's name.")
     cell = str(s[f"{prefix}cell"])
     name = str(s.get(f"{prefix}name") or "").strip()
-    if k3.button(f"{icon} Keep the {noun}", key=button, **STRETCH,
+    if k3.button(button_text or f"{icon} Keep the {noun}",
+                 key=button, **STRETCH,
                  disabled=not name,
                  help=help_text or f"Saved in the cell: the numbers and "
                                    f"what they came from. 🗂 Cells lists "
@@ -15508,66 +15524,115 @@ def auto_results_panel(res):
 
 def au_keep_box(res, stem):
     """
-    📏 and 📎 next to the video's own results: the cell's size as plain
-    numbers, and the whole analysis, kept in the cell.
+    🧫 The cell's own numbers, and the whole video analysis, kept in the
+    cell.
 
     Opening a cell should show what the video found without re-running
     anything, and a list of cells should show every cell's length side
     by side. The first needs the analysis kept; the second needs the
-    length kept as a number, not buried in a table.
+    numbers kept as numbers, not buried in a table.
+
+    Everything is a length, not a per cent. A per cent needs a baseline
+    to be a per cent OF, and that baseline drifts across a long
+    recording; a distance stands on its own. Each is the mean over the
+    beats, or over the frames, with the spread beside it.
     """
     L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
     W = np.asarray(res.get("width_px"), dtype=np.float64)
     Ar = np.asarray(res.get("area_px_t"), dtype=np.float64)
-    ok = np.asarray(res.get("measurable"), dtype=bool) \
-        if res.get("measurable") is not None else np.isfinite(L)
+    ok = (np.asarray(res.get("measurable"), dtype=bool)
+          if res.get("measurable") is not None else np.isfinite(L))
     um = res.get("um_per_px")
     k = float(um) if (um and np.isfinite(um) and um > 0) else None
     lu, au_ = ("µm", "µm²") if k else ("px", "px²")
+    pm = aa.AutoCellAnalysis.pm
 
-    def mid(a, scale):
-        good = ok & np.isfinite(a)
-        return float(np.median(a[good])) * scale if good.any() else None
+    def mid(a_, scale):
+        good = ok & np.isfinite(a_)
+        if not good.any():
+            return None, None
+        v = a_[good] * scale
+        return float(np.mean(v)), (float(np.std(v, ddof=1))
+                                   if v.size > 1 else 0.0)
 
-    vals = {"length": (mid(L, k or 1.0), lu),
-            "width": (mid(W, k or 1.0), lu),
-            "area": (mid(Ar, (k * k) if k else 1.0), au_)}
+    sh = aa.AutoCellAnalysis.shortening_table(res, um)
+    len_m, len_s = mid(L, k or 1.0)
+    wid_m, wid_s = mid(W, k or 1.0)
+    ar_m, ar_s = mid(Ar, (k * k) if k else 1.0)
+    vals = {
+        "length": (len_m, lu, len_s),
+        "relaxed": (sh["relaxed"][0], lu, sh["relaxed"][1]),
+        "contracted": (sh["contracted"][0], lu, sh["contracted"][1]),
+        "shortening": (sh["shortening"][0], lu, sh["shortening"][1]),
+        "width": (wid_m, lu, wid_s),
+        "area": (ar_m, au_, ar_s),
+    }
     with st.container(border=True):
         st.markdown("#### 🧫 Keep this with the cell")
+        if sh["n"]:
+            st.markdown(
+                f"**Relaxed {pm(*sh['relaxed'], '{:.2f}', lu)}**  ·  "
+                f"**contracted {pm(*sh['contracted'], '{:.2f}', lu)}**  ·  "
+                f"**shortening {pm(*sh['shortening'], '{:.2f}', lu)}** "
+                f"({pm(*sh['shortening_pct'], '{:.2f}', '%')}), "
+                f"over {sh['n']} beat(s).")
         st.caption(
-            "The cell's size is the **middle of every frame it could be "
-            "measured on**, not one frame's reading, so a beat does not "
-            "decide it. " + ("Pixels, because no scale is set: set one "
-                             "in Step 2 to keep these in µm."
-                             if k is None else
-                             f"In {lu}, from the scale set in Step 2."))
-        db_value_box("auval_", "aub_valkeep", f"Cell size, {stem}", vals,
+            "Relaxed is how long the cell was just before each "
+            "contraction, contracted is the bottom of the dip, and "
+            "shortening is the difference — a distance each time, "
+            "averaged over the beats with its spread, not a per cent "
+            "of a baseline that drifts. Length, width and area are over "
+            "every frame that could be measured. "
+            + ("Pixels, because no scale is set: set one in Step 2 to "
+               "keep these in µm." if k is None else
+               f"In {lu}, from the scale set in Step 2."))
+        db_value_box("auval_", "aub_valkeep",
+                     f"Cell size, {stem}", vals,
                      record={"video": stem, "frames": int(ok.sum()),
-                             "from": "video analysis"})
-        n_ev = int(res.get("n_events") or 0)
-        frame = pd.DataFrame([{
-            "What": "Contractions", "Value": n_ev, "Unit": ""}, {
-            "What": "Rate", "Value": round(float(res.get("rate_per_min")
-                                                 or float("nan")), 2),
-            "Unit": "per min"}, {
-            "What": f"Length ({lu})",
-            "Value": (round(vals["length"][0], 2)
-                      if vals["length"][0] is not None else None),
-            "Unit": lu}, {
-            "What": f"Width ({lu})",
-            "Value": (round(vals["width"][0], 2)
-                      if vals["width"][0] is not None else None),
-            "Unit": lu}, {
-            "What": f"Area ({au_})",
-            "Value": (round(vals["area"][0], 1)
-                      if vals["area"][0] is not None else None),
-            "Unit": au_}, {
-            "What": "Frames measured", "Value": int(ok.sum()), "Unit": ""}])
-        db_data_box("auwhole_", "aub_wholekeep",
-                    f"Video analysis, {stem}",
-                    "What the video analysis found", frame,
-                    record={"video": stem, "contractions": n_ev,
-                            "length_unit": lu, "area_unit": au_})
+                             "beats": sh["n"], "from": "video analysis"})
+
+        rows = [
+            ("Contractions", float(res.get("n_events") or 0), None, ""),
+            ("Rate", float(res.get("rate_per_min") or float("nan")),
+             None, "per min"),
+            (f"Relaxed length", sh["relaxed"][0], sh["relaxed"][1], lu),
+            (f"Contracted length", sh["contracted"][0],
+             sh["contracted"][1], lu),
+            (f"Shortening", sh["shortening"][0], sh["shortening"][1], lu),
+            (f"Shortening", sh["shortening_pct"][0],
+             sh["shortening_pct"][1], "%"),
+            (f"Length, all frames", len_m, len_s, lu),
+            (f"Width", wid_m, wid_s, lu),
+            (f"Area", ar_m, ar_s, au_),
+            ("Frames measured", float(ok.sum()), None, ""),
+            ("Beats used for shortening", float(sh["n"]), None, ""),
+        ]
+        frame = pd.DataFrame([
+            {"What": nm,
+             "Value": (round(v, 3) if v is not None and np.isfinite(v)
+                       else None),
+             "± SD": (round(s, 3) if s is not None and np.isfinite(s)
+                      else None),
+             "Unit": u,
+             "As written": pm(v, s, "{:.2f}", u)}
+            for nm, v, s, u in rows])
+        title = (f"Video analysis, {stem}"
+                 + (f" — shortening {pm(*sh['shortening'], '{:.2f}', lu)}"
+                    if sh["n"] else ""))
+        st.markdown(f"**📼 {title}**")
+        st.dataframe(frame, hide_index=True, **STRETCH)
+        db_data_box("auwhole_", "aub_wholekeep", title,
+                    "Save video analysis to cell", frame,
+                    record={"video": stem,
+                            "contractions": int(res.get("n_events") or 0),
+                            "beats": sh["n"],
+                            "length_unit": lu, "area_unit": au_,
+                            "shortening": sh["shortening"][0],
+                            "shortening_sd": sh["shortening"][1],
+                            "relaxed": sh["relaxed"][0],
+                            "contracted": sh["contracted"][0]},
+                    said=title + ".",
+                    button_text="📼 Save video analysis to cell")
 
 
 def au_episodes_box(res, sp, um, stem):
@@ -48487,8 +48552,8 @@ def cells_edit_lost(store, changed):
 
 
 def cells_value_of(mine, key):
-    """A cell's newest saved number for ``key`` -> (value, unit), or
-    (None, None).
+    """A cell's newest saved number for ``key`` -> (value, unit, sd),
+    or (None, None, None).
 
     Read from the saved item's own index row rather than fetched, so
     drawing every cell costs nothing extra. Saving it is what puts a
@@ -48496,18 +48561,20 @@ def cells_value_of(mine, key):
     measurement was worth reporting.
     """
     if mine is None or getattr(mine, "empty", True):
-        return None, None
+        return None, None, None
     col = f"value_{key}"
     if col not in mine.columns:
-        return None, None
+        return None, None, None
     rows = mine[pd.to_numeric(mine[col], errors="coerce").notna()]
     if rows.empty:
-        return None, None
+        return None, None, None
     if "saved_at" in rows:
         rows = rows.sort_values("saved_at")
     last = rows.iloc[-1]
     unit = str(last.get(f"unit_{key}") or "").strip()
-    return float(pd.to_numeric(last[col])), (unit or None)
+    sd = pd.to_numeric(last.get(f"sd_{key}"), errors="coerce")
+    return (float(pd.to_numeric(last[col])), (unit or None),
+            (float(sd) if pd.notna(sd) else None))
 
 
 def cells_normal_of(mine):
@@ -48600,9 +48667,10 @@ def cells_catalog():
         passed, of, share = cells_normal_of(mine)
         vals = {}
         for vkey, (vlabel, vfmt) in CELL_VALUES.items():
-            v, vunit = cells_value_of(mine, vkey)
+            v, vunit, vsd = cells_value_of(mine, vkey)
             vals[vlabel] = ("" if v is None else
-                            vfmt.format(v) + (f" {vunit}" if vunit else ""))
+                            aa.AutoCellAnalysis.pm(v, vsd, vfmt,
+                                                   vunit or ""))
         rows.append({
             "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
@@ -50374,6 +50442,70 @@ CELLS_SMALL = (
 )
 
 
+def cells_at_a_glance(store, cell, card, mine):
+    """
+    What a cell is, the moment it opens: its picture on the left, what
+    the video measured in the middle.
+
+    Opening a cell used to mean scrolling to find out whether anything
+    had been measured at all. The two things worth knowing first are
+    what it looked like and what it did, so they go side by side at the
+    top and everything else keeps its place below. The sections that
+    will sit around this — before, after, the force run — slot into the
+    same row later.
+    """
+    pics = db_pictures([cell]).get(cell, []) or []
+    shot = next((p for p in pics
+                 if p.get("kind") == "image" and p.get("thumb")), None)
+    vals = {k: cells_value_of(mine, k) for k in CELL_VALUES}
+    has_vals = any(v[0] is not None for v in vals.values())
+    video = pd.DataFrame()
+    if mine is not None and not getattr(mine, "empty", True):
+        data = mine[mine["kind"].astype(str) == "data"] \
+            if "kind" in mine else mine.iloc[0:0]
+        if not data.empty and "name" in data:
+            video = data[data["name"].astype(str).str.contains(
+                "Video analysis", case=False, na=False)]
+    if not (shot or has_vals or not video.empty):
+        return
+
+    left, mid = st.columns([1, 3], gap="medium")
+    with left:
+        if shot:
+            st.image(shot["thumb"], use_container_width=True,
+                     caption=str(shot.get("name") or "")[:40])
+        else:
+            st.caption("No picture yet — add one below and it shows here.")
+    with mid:
+        if has_vals:
+            pm = aa.AutoCellAnalysis.pm
+            bits = []
+            for key, (label, fmt) in CELL_VALUES.items():
+                v, unit, sd = vals[key]
+                if v is None:
+                    continue
+                bits.append(f"**{label}** {pm(v, sd, fmt, unit or '')}")
+            st.markdown("  ·  ".join(bits))
+        if not video.empty:
+            last = video.sort_values("saved_at").iloc[-1] \
+                if "saved_at" in video else video.iloc[-1]
+            st.caption(f"📼 {last.get('name')} · saved "
+                       f"{str(last.get('saved_at'))[:16].replace('T', ' ')}")
+            if st.button("📼 Open the video analysis", key="cellsb_openvid",
+                         help="The table as it was saved, without "
+                              "re-running anything."):
+                st.session_state["_cells_open_video"] = str(
+                    last.get("item_id") or "")
+            if st.session_state.get("_cells_open_video"):
+                cells_test_read(store, cell, dict(last), kind="data")
+        elif has_vals:
+            st.caption(
+                "📼 No video analysis kept yet. Run one in 🎬 Video and "
+                "press **Save video analysis to cell**, and it opens "
+                "here.")
+    st.divider()
+
+
 def cells_tests_box(store, cell, rows):
     """🧪 Tests and 📎 tables kept in this cell, on its page."""
     for kind, icon, title, caption in CELLS_SMALL:
@@ -50692,6 +50824,7 @@ def cells_one(store, items):
              card.get("condition") or ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
+    cells_at_a_glance(store, cell, card, mine)
     if not mine.empty:
         st.button("▶️ Pick up where I left off", key="cellsb_resume",
                   type="primary", on_click=cells_resume, args=(cell,),
