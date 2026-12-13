@@ -12248,7 +12248,14 @@ def cells_item_file(store, cell, kind, item, rel):
     One file of a saved analysis. An older onedrive_store.py had no folder
     of its own for some kinds and wrote them under the kind's plain name,
     so what is not in the folder used now is looked for there.
+
+    ``item`` may be the id or the whole index row: callers have both to
+    hand, and passing the row read as a folder name whose files were
+    then all 404 -- a failure that looked like the files were missing.
     """
+    if isinstance(item, dict):
+        item = item.get("item_id") or item.get("id") or ""
+    item = str(item)
     try:
         return store.item_file(cell, kind, item, rel)
     except Exception:
@@ -15719,6 +15726,22 @@ def au_keep_box(res, stem):
                      record={"video": stem, "frames": int(ok.sum()),
                              "beats": sh["n"], "from": "video analysis"})
 
+        # Everything the analysis puts out goes in, not only the
+        # summary: the same three files the 💾 buttons above hand you,
+        # plus the trace other tabs draw from. Saved under plain names
+        # so anything reading the item knows where to look.
+        keep_files = {"timeseries.csv": fm_trace_csv(res, um)}
+        try:
+            for nm, data in auto_files(res, "v").items():
+                tail = str(nm).rsplit("_", 1)[-1]
+                if tail == "timeseries.csv":
+                    continue        # already written, in its own shape
+                keep_files.setdefault(
+                    tail if tail in ("events.csv", "report.txt") else nm,
+                    data)
+        except Exception:
+            pass
+
         rows = [
             ("Contractions", float(res.get("n_events") or 0), None, ""),
             ("Rate", float(res.get("rate_per_min") or float("nan")),
@@ -15744,21 +15767,21 @@ def au_keep_box(res, stem):
              "Unit": u,
              "As written": pm(v, s, "{:.2f}", u)}
             for nm, v, s, u in rows])
+        kept_names = ", ".join(sorted(keep_files))
         title = (f"Video analysis, {stem}"
                  + (f" — shortening {pm(*sh['shortening'], '{:.2f}', lu)}"
                     if sh["n"] else ""))
         st.markdown(f"**📼 {title}**")
         st.dataframe(frame, hide_index=True, **STRETCH)
-        trace = pd.DataFrame({
-            "t_s": np.asarray(res.get("t"), dtype=np.float64),
-            "length_pct": np.asarray(res.get("length_pct"),
-                                     dtype=np.float64),
-            f"length_{lu}": np.asarray(res.get("length_seen_px"),
-                                       dtype=np.float64) * (k or 1.0),
-            "measurable": ok.astype(int)})
+        st.caption(
+            f"Saving keeps this table and the analysis's own output "
+            f"files — **{kept_names}** — in the cell, the same ones the "
+            "💾 buttons above hand you. From there 🤝 Force and motion "
+            "draws them, 🗂 Cells lists them, and they can be "
+            "downloaded again without re-running the video.")
         db_data_box("auwhole_", "aub_wholekeep", title,
                     "Save video analysis to cell", frame,
-                    extra_files={"timeseries.csv": trace.to_csv(index=False)},
+                    extra_files=keep_files,
                     record={"video": stem,
                             "contractions": int(res.get("n_events") or 0),
                             "beats": sh["n"],
@@ -46598,8 +46621,7 @@ def fm_cell_trace(cell, item):
     """(time s, length change %, unit) of a kept video analysis, read
     from the timeseries.csv saved beside it."""
     store = cell_store()
-    item_id = str(item.get("item_id") if isinstance(item, dict) else item)
-    raw = cells_item_file(store, cell, "data", item_id, "timeseries.csv")
+    raw = cells_item_file(store, cell, "data", item, "timeseries.csv")
     frame = pd.read_csv(io.BytesIO(bytes(raw)))
     cols = {str(c).lower(): c for c in frame.columns}
     tcol = cols.get("t_s") or cols.get("time_s") or list(frame.columns)[0]
@@ -51044,6 +51066,41 @@ def cells_test_read(store, cell, item, kind="test"):
                      hide_index=True, **STRETCH)
     except Exception:
         pass
+    cells_item_downloads(store, cell, kind, item)
+
+
+def cells_item_downloads(store, cell, kind, item):
+    """📥 The analysis's own output files, to take away again.
+
+    What was saved with an analysis is the point of saving it: the time
+    series, the contractions one by one, the written report. They were
+    only ever reachable by re-running the video, which is the one thing
+    keeping them was meant to avoid.
+    """
+    item_id = str(item.get("item_id") if isinstance(item, dict) else item)
+    s = st.session_state
+    key = f"_cells_files_{cell}_{kind}_{item_id}"
+    if key not in s:
+        try:
+            s[key] = [str(n) for n in store.item_files(cell, kind, item_id)]
+        except Exception:
+            s[key] = []
+    inside = [n for n in s[key]
+              if n not in ("item.json", "test.json", "test.txt")]
+    if not inside:
+        return
+    st.markdown("**📥 Files kept with it**")
+    cols = st.columns(min(4, len(inside)))
+    for j, n in enumerate(inside):
+        column = cols[j % len(cols)]
+        try:
+            data = bytes(cells_item_file(store, cell, kind, item_id, n))
+        except Exception:
+            continue
+        column.download_button(
+            f"📥 {n}", data=data, file_name=f"{cell}_{n}",
+            key=f"cellsb_dl_{item_id}_{j}", **STRETCH,
+            mime="text/csv" if n.endswith(".csv") else "text/plain")
 
 
 CELL_OPENERS["test"] = cells_test_open
