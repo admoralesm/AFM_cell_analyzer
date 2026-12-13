@@ -47509,6 +47509,40 @@ def fm_force_trace(cell, item_id):
     return t * per, y, str(ycol)
 
 
+def fm_trace_csv(res, um):
+    """The length against time of an analysis, as a CSV to keep."""
+    k = float(um) if (um and np.isfinite(um) and um > 0) else None
+    L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
+    ok = (np.asarray(res.get("measurable"), dtype=bool)
+          if res.get("measurable") is not None else np.isfinite(L))
+    return pd.DataFrame({
+        "t_s": np.asarray(res.get("t"), dtype=np.float64),
+        "length_pct": np.asarray(res.get("length_pct"), dtype=np.float64),
+        f"length_{'µm' if k else 'px'}": L * (k or 1.0),
+        "measurable": ok.astype(int)}).to_csv(index=False)
+
+
+def fm_add_trace(cell, item_id):
+    """Put the trace into a video analysis that was saved before traces
+    were kept, instead of saving the whole thing again as a duplicate."""
+    s = st.session_state
+    res = s.get("au_result")
+    store = cell_store()
+    try:
+        if not isinstance(res, dict) or "t" not in res:
+            raise RuntimeError("no video analysis is open on 🎬 Video")
+        if not hasattr(store, "upload") or not hasattr(store, "_item_folder"):
+            raise RuntimeError("the onedrive_store.py in use cannot add a "
+                               "file to a saved analysis; update it")
+        folder = store._item_folder(cell, "data", item_id)
+        store.upload(folder, "timeseries.csv",
+                     fm_trace_csv(res, res.get("um_per_px")))
+        s.pop(f"_fm_drawn_{cell}_video_{item_id}", None)
+        s["_fm_fixed"] = f"✅ Its trace is in the cell now."
+    except Exception as exc:
+        s["_fm_fixed"] = f"⚠️ Could not add it: {exc}"
+
+
 def fm_drawn(cell, src):
     """(time, value, what it is) for one chosen recording, or an error
     string. Kept per item, because a rerun must not fetch it again."""
@@ -47606,11 +47640,35 @@ def fm_cell_first_box():
         drawn.append({"t": t, "v": v, "what": what, "kind": d["kind"],
                       "title": f"{d['icon']} {d['name']}  ·  {d['when']}"})
     for d, why in bad:
-        st.warning(
-            f"⚠️ {d['label']} could not be drawn: {why}"
-            + ("  A video analysis saved before this version kept only "
-               "its summary; save it again from 🎬 Video."
-               if d["kind"] == "video" else ""))
+        missing = "404" in why or "not found" in why.lower()
+        if d["kind"] == "video" and missing:
+            # Not a failure of this run: it was saved before the trace
+            # was kept with it. Say that, and offer to put the trace in
+            # rather than making a duplicate by saving it all again.
+            st.warning(
+                f"⚠️ **{d['name']}** has no trace saved with it — only "
+                "its summary numbers, because it was kept before traces "
+                "were. There is nothing to draw until one is added.")
+            have = isinstance(s.get("au_result"), dict) \
+                and "t" in (s.get("au_result") or {})
+            if have:
+                st.button(
+                    "📼 Add its trace from the analysis open on 🎬 Video",
+                    key=f"fmb_fix_{d['item_id']}", on_click=fm_add_trace,
+                    args=(cell, d["item_id"]),
+                    help="Writes the trace into this saved analysis, so "
+                         "no second copy of it is made. Make sure the "
+                         "video open on 🎬 Video is this one.")
+            else:
+                st.caption(
+                    "Open this cell's video on 🎬 Video and run it, and "
+                    "a button appears here to add the trace to this "
+                    "saved analysis without making a second copy of it.")
+        else:
+            st.warning(f"⚠️ {d['label']} could not be drawn: {why}")
+    fixed = s.pop("_fm_fixed", None)
+    if fixed:
+        (st.success if fixed.startswith("✅") else st.warning)(fixed)
     if drawn:
         st.plotly_chart(fm_stack_figure(drawn), key="fmc_stack", **STRETCH)
         st.caption(
@@ -50762,6 +50820,16 @@ CELLS_SMALL = (
 )
 
 
+def cells_to_force_motion(cell, name, when):
+    """🤝 Force and motion opened on this cell, with this recording
+    already ticked so it is drawn straight away."""
+    s = st.session_state
+    s["db_cell"] = str(cell)
+    label = f"📼 {name}  ·  {str(when)[:16].replace('T', ' ')}"
+    s["fm_draw"] = [label]
+    app_open_tab("🤝 Force and motion")
+
+
 def cells_at_a_glance(store, cell, card, mine):
     """
     What a cell is, the moment it opens: its picture on the left, what
@@ -50811,11 +50879,23 @@ def cells_at_a_glance(store, cell, card, mine):
                 if "saved_at" in video else video.iloc[-1]
             st.caption(f"📼 {last.get('name')} · saved "
                        f"{str(last.get('saved_at'))[:16].replace('T', ' ')}")
-            if st.button("📼 Open the video analysis", key="cellsb_openvid",
+            o1, o2 = st.columns(2)
+            if o1.button("📼 Open the data here", key="cellsb_openvid",
+                         **STRETCH,
                          help="The table as it was saved, without "
                               "re-running anything."):
                 st.session_state["_cells_open_video"] = str(
                     last.get("item_id") or "")
+            # The same recording is also the left half of 🤝 Force and
+            # motion, which is where it is read against the force: going
+            # there should not mean hunting for the cell again.
+            o2.button("🤝 Open in Force and motion", key="cellsb_openfm",
+                      **STRETCH, on_click=cells_to_force_motion,
+                      args=(cell, str(last.get("name") or ""),
+                            str(last.get("saved_at") or "")),
+                      help="Opens 🤝 Force and motion on this cell with "
+                           "this recording already ticked, ready for its "
+                           "force to be put beside it.")
             if st.session_state.get("_cells_open_video"):
                 cells_test_read(store, cell, dict(last), kind="data")
         elif has_vals:
