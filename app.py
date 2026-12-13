@@ -47467,46 +47467,178 @@ def fm_from_cell_box(cell, empty=False):
             (st.success if note.startswith("✅") else st.warning)(note)
 
 
+def fm_when(row):
+    """When a saved thing was saved, short enough for a label."""
+    return str(row.get("saved_at") or "")[:16].replace("T", " ")
+
+
+def fm_cell_sources(cell):
+    """Everything in ``cell`` that can be drawn against time: its video
+    analyses and its force runs, newest first, each with its date."""
+    out = []
+    for r in fm_cell_videos(cell):
+        out.append({"kind": "video", "icon": "📼",
+                    "item_id": str(r.get("item_id")),
+                    "name": str(r.get("name") or r.get("item_id")),
+                    "when": fm_when(r), "row": r})
+    for r in fm_cell_items(cell, "beats"):
+        out.append({"kind": "force", "icon": "⚡",
+                    "item_id": str(r.get("item_id")),
+                    "name": str(r.get("name") or r.get("item_id")),
+                    "when": fm_when(r), "row": r})
+    out.sort(key=lambda d: d["when"], reverse=True)
+    for d in out:
+        d["label"] = f"{d['icon']} {d['name']}  ·  {d['when'] or 'no date'}"
+    return out
+
+
+def fm_force_trace(cell, item_id):
+    """(time s, force, unit) of a saved 💓 Beat analysis run, from the
+    data.csv kept with it."""
+    store = cell_store()
+    raw = cells_item_file(store, cell, "beats", item_id, "data.csv")
+    frame = pd.read_csv(io.BytesIO(bytes(raw)))
+    nums = [c for c in frame.columns
+            if pd.to_numeric(frame[c], errors="coerce").notna().sum() > 3]
+    if len(nums) < 2:
+        raise ValueError("needs two columns of numbers")
+    tcol, ycol = nums[0], nums[1]
+    t = pd.to_numeric(frame[tcol], errors="coerce").to_numpy(float)
+    y = pd.to_numeric(frame[ycol], errors="coerce").to_numpy(float)
+    per = bta.seconds_per(bta.unit_of(str(tcol))) or 1.0
+    return t * per, y, str(ycol)
+
+
+def fm_drawn(cell, src):
+    """(time, value, what it is) for one chosen recording, or an error
+    string. Kept per item, because a rerun must not fetch it again."""
+    s = st.session_state
+    key = f"_fm_drawn_{cell}_{src['kind']}_{src['item_id']}"
+    if key in s:
+        return s[key]
+    try:
+        if src["kind"] == "video":
+            t, v, unit = fm_cell_trace(cell, src["row"])
+            got = (t, v, f"length change ({unit})")
+        else:
+            t, v, what = fm_force_trace(cell, src["item_id"])
+            got = (t, v, what)
+    except Exception as exc:
+        got = f"{type(exc).__name__}: {exc}"
+    s[key] = got
+    return got
+
+
+def fm_stack_figure(drawn):
+    """One panel per recording, sharing a time axis, so several can be
+    read against each other without two scales on one pair of axes."""
+    from plotly.subplots import make_subplots
+    rows = len(drawn)
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
+                        vertical_spacing=min(0.08, 0.5 / max(rows, 1)),
+                        subplot_titles=[d["title"] for d in drawn])
+    for i, d in enumerate(drawn, start=1):
+        fig.add_trace(go.Scatter(
+            x=d["t"], y=d["v"], mode="lines", name=d["title"],
+            line=dict(width=1.3,
+                      color="#4363D8" if d["kind"] == "video" else "#E6194B")),
+            row=i, col=1)
+        fig.update_yaxes(title_text=d["what"], row=i, col=1,
+                         title_font=dict(size=11))
+    fig.update_xaxes(title_text="time (s)", row=rows, col=1)
+    fig.update_layout(height=max(240, 190 * rows), showlegend=False,
+                      margin=dict(l=10, r=10, t=34, b=10))
+    for a in fig.layout.annotations:
+        a.font.size = 12
+    return fig
+
+
+def fm_cell_first_box():
+    """
+    1️⃣ The cell, 2️⃣ what it holds, and the plot — before anything else.
+
+    This tab is where the two measurements meet, so it starts from the
+    cell rather than from whatever happens to be loaded. Pick one, see
+    its recordings with the date each was saved, tick the ones to draw,
+    and they are drawn stacked on one time axis. Adding another is
+    ticking another box.
+
+    Returns the cell.
+    """
+    s = st.session_state
+    st.markdown("#### 1️⃣ The cell")
+    cell = db_cell_picker("fm")
+    if not cell:
+        st.caption("Pick a cell, or make one, and its recordings appear "
+                   "here with the date each was saved.")
+        return ""
+    srcs = fm_cell_sources(cell)
+    if not srcs:
+        st.info(
+            f"Nothing is kept in {cell} yet that can be drawn against "
+            "time. Save a video analysis from 🎬 Video (**Save video "
+            "analysis to cell**), or a run from 💓 Beat analysis, and "
+            "they appear here.", icon="🧫")
+        return cell
+    st.markdown("#### 2️⃣ What to draw")
+    labels = [d["label"] for d in srcs]
+    by_label = {d["label"]: d for d in srcs}
+    keep = [x for x in (s.get("fm_draw") or []) if x in labels]
+    if not keep:
+        keep = labels[:1]
+    s["fm_draw"] = keep
+    st.multiselect(
+        "Recordings in this cell", labels, key="fm_draw",
+        help="Each is drawn in its own panel on a shared time axis. "
+             "Tick another to add it; the date is when it was saved "
+             "into the cell.")
+    chosen = [by_label[x] for x in (s.get("fm_draw") or []) if x in by_label]
+    if not chosen:
+        st.caption("Nothing ticked.")
+        return cell
+    drawn, bad = [], []
+    for d in chosen:
+        got = fm_drawn(cell, d)
+        if isinstance(got, str):
+            bad.append((d, got))
+            continue
+        t, v, what = got
+        drawn.append({"t": t, "v": v, "what": what, "kind": d["kind"],
+                      "title": f"{d['icon']} {d['name']}  ·  {d['when']}"})
+    for d, why in bad:
+        st.warning(
+            f"⚠️ {d['label']} could not be drawn: {why}"
+            + ("  A video analysis saved before this version kept only "
+               "its summary; save it again from 🎬 Video."
+               if d["kind"] == "video" else ""))
+    if drawn:
+        st.plotly_chart(fm_stack_figure(drawn), key="fmc_stack", **STRETCH)
+        st.caption(
+            "One panel each, sharing the time axis, rather than two "
+            "scales on one pair of axes: a force in nN and a length in "
+            "per cent cannot share a y without one of them being "
+            "misread. Below, a force and a length are lined up against "
+            "each other properly, with the offset between their clocks "
+            "worked out.")
+    return cell
+
+
 def fm_tab():
     s = st.session_state
+    cell = fm_cell_first_box()
+    st.divider()
     sets = s.get("_bt_sets") or {}
-    cell = str(s.get("db_cell") or "")
     if not sets:
-        st.info("This tab puts a cell's force beside the length change "
-                "from its video, recorded at the same time. Open both "
-                "from the cell below, or put the force on **💓 Beat "
-                "analysis** and run the video on **🎬 Video** first.",
-                icon="🤝")
+        st.markdown("#### 3️⃣ A force and a length against each other")
+        st.info(
+            "The panels above are each on their own. To line a force up "
+            "against a length — the offset between their clocks worked "
+            "out, the beats paired, the 3D view — the force has to be "
+            "open on 💓 Beat analysis. Open one of this cell's below, "
+            "or put its file on that tab.", icon="🤝")
         fm_from_cell_box(cell, empty=True)
-        # Even with no force yet, the length change is worth showing on
-        # its own: it is half the tab, and waiting for the other half
-        # before drawing anything is why a cell analysed last week
-        # looked empty here.
-        st.divider()
-        only_left, only_right = st.columns([1, 2.5], gap="medium")
-        got = fm_motion(only_left)
-        with only_right:
-            if not got:
-                st.caption("Pick a length change on the left and it is "
-                           "drawn here, with or without the force.")
-            else:
-                mname, tm, m, mu = got
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(
-                    x=tm, y=m, mode="lines", name=mname,
-                    line=dict(color="#4363D8", width=1.4)))
-                fig.update_layout(
-                    height=330, margin=dict(l=8, r=8, t=28, b=8),
-                    title=f"{mname} — length change ({mu})",
-                    xaxis_title="time (s)",
-                    yaxis_title=f"length change ({mu})")
-                st.plotly_chart(fig, key="fmc_only", **STRETCH)
-                st.caption(
-                    "This is the video half. Open the cell's force "
-                    "above, or put it on 💓 Beat analysis, and the two "
-                    "are drawn against each other with everything this "
-                    "tab offers.")
         return
+    st.markdown("#### 3️⃣ A force and a length against each other")
     fm_from_cell_box(cell)
     left, right = st.columns([1, 2.5], gap="medium")
     ids = list(sets)
