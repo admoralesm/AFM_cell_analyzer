@@ -753,7 +753,7 @@ class OneDriveStore:
     def index_columns(self):
         return [
             "cell_id", "date", "cell_type", "Em_MPa", "Ec_kPa", "En_kPa",
-            "r_squared", "chi_squared_reduced", "onedrive_path", "video_url",
+            "r_squared", "chi_squared_reduced", "onedrive_path", "video_url", "cell_height_um",
             "saved_at",
         ]
 
@@ -1337,8 +1337,9 @@ class OneDriveStore:
 
     CELLS_INDEX = "cells_index.csv"
     CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
-                   "sample", "condition", "tags", "notes", "cover", "video",
-                   "updated_at"]
+                   "sample", "condition", "loading_type", "tags", "notes", "cover", "video",
+                   "updated_at", "afm_pre_median_nn", "afm_loading_1_nn",
+                   "afm_post_median_nn", "afm_loading_2_nn", "afm_height_um"]
 
     def cells_index_path(self, make=True):
         root = (self.ensure_folder(self.root_folder) if make
@@ -1385,6 +1386,24 @@ class OneDriveStore:
             if column not in frame.columns:
                 frame[column] = ""
         return frame
+
+    def load_experiments(self):
+        path = f"{self.root_folder.strip('/')}/experiments.json"
+        try:
+            records = json.loads(self._download(path).decode("utf-8"))
+        except OneDriveError as exc:
+            if _missing(exc):
+                return {}
+            raise
+        if not isinstance(records, dict):
+            raise OneDriveError("Invalid experiment notebook index")
+        return records
+
+    def save_experiment(self, record):
+        records = self.load_experiments()
+        records[record["id"]] = dict(record)
+        self.upload(self.ensure_folder(self.root_folder), "experiments.json",
+                    json.dumps(records, indent=2, ensure_ascii=False))
 
     def load_cell_info(self, cell):
         """A cell's card (cell.json), or None."""
@@ -1445,13 +1464,22 @@ class OneDriveStore:
         cell = str(info.get("cell") or "").strip()
         if not cell:
             raise OneDriveError("The cell needs an ID.")
+        frame = self.load_cells_index()
+        if not frame.empty and "cell" in frame:
+            old = frame[frame["cell"].astype(str) == cell]
+            if not old.empty:
+                info = dict(info)
+                for field in self.CELL_FIELDS:
+                    if field.startswith("afm_") and field not in info:
+                        value = old.iloc[-1].get(field)
+                        if pd.notna(value):
+                            info[field] = value
         card = {key: ("" if info.get(key) is None else str(info.get(key)))
                 for key in self.CELL_FIELDS}
         card["cell"] = cell
         card["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         self.upload(self.cell_folder(cell), "cell.json",
                     json.dumps(card, indent=2))
-        frame = self.load_cells_index()
         if not frame.empty:
             frame = frame[frame["cell"].astype(str) != cell]
         frame = pd.concat([frame, pd.DataFrame([card])], ignore_index=True)
