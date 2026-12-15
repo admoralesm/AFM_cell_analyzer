@@ -21517,10 +21517,6 @@ def fit_cell_from_file(name, epsilon, force_N, height_um):
 
 def collection_frame(collection):
     """One row per cell: its ε, its fit and its numbers."""
-    fit_map = {}
-    if fitted is not None and not fitted.empty and "cell_id" in fitted:
-        ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
-        fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
     rows = []
     grouped = any(str(r.get("group", "") or "").strip()
                   for r in collection.values())
@@ -49418,6 +49414,10 @@ def cells_catalog():
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         fits = fitted["cell_id"].astype(str).value_counts().to_dict()
         names |= {c for c in fits if c.strip() and c != "nan"}
+    fit_map = {}
+    if fitted is not None and not fitted.empty and "cell_id" in fitted:
+        ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
+        fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
     rows = []
     grouped = ({str(k): v for k, v in items.groupby(items["cell"].astype(str), sort=False)}
                if items is not None and not items.empty and "cell" in items else {})
