@@ -11916,7 +11916,7 @@ def db_items(refresh=False):
         try:
             s["_db_items"] = store.load_items_index()
             db_touch()
-            s["_db_cells"] = store.cell_names()
+            s["_db_cells"] = store.cell_names(items=s["_db_items"]) if isinstance(store, onedrive_store.OneDriveStore) else store.cell_names()
             s.pop("_db_read_error", None)
             db_lists_mended(store, holder)
             if shared:
@@ -12086,14 +12086,20 @@ def db_warm():
         return
     try:
         cards, items = store.load_indexes()
+        names = (store.cell_names(items=items, cards=cards)
+                 if isinstance(store, onedrive_store.OneDriveStore)
+                 else store.cell_names())
     except Exception as exc:
         s["_db_read_error"] = f"the database: {exc}"
         return
     s["_db_cards"], s["_db_items"] = cards, items
+    s["_db_cells"] = names
     db_touch()
+    db_lists_mended(store, holder)
     if shared:
-        holder.update(cards=cards.copy(), cards_at=time.time(),
-                      items=items.copy(), items_at=time.time())
+        holder.update(cards=s["_db_cards"].copy() if s.get("_db_cards") is not None else None,
+                      cards_at=time.time(), items=s["_db_items"].copy(),
+                      cells=list(s["_db_cells"]), read_at=time.time())
 
 
 def db_card(cell):
