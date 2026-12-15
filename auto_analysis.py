@@ -1737,7 +1737,7 @@ class AutoCellAnalysis:
                     bg_levels.append(bg)
             if not stack:
                 raise RuntimeError("Could not read the start of the range.")
-            ref = (np.median(np.stack(stack), axis=0).astype(np.float32)
+            ref = (np.median(np.stack(stack), axis=0, overwrite_input=True).astype(np.float32)
                    if len(stack) > 1 else stack[0])
             del stack
             h, w = ref.shape[:2]
@@ -1900,9 +1900,8 @@ class AutoCellAnalysis:
             # Where the cell's edge is, as a level between the dish and
             # the cell, fixed once on the reference so every frame is cut
             # at the same place rather than at its own Otsu.
-            cut_rel, cut_dark = A._edge_level(
-                A._strip(A.paint_out_probe(ref, probe), cell, geo,
-                         0.0, 0.0, wide=True), geo)
+            _ref_wide = A._strip(ref_free, cell, geo, 0.0, 0.0, wide=True)
+            cut_rel, cut_dark = A._edge_level(_ref_wide, geo)
             # the probe's own outline, with no padding: padding is for
             # the template match, and here it would eat into the cell
             pm_f = (np.asarray(probe["mask"], np.float32)
@@ -1910,8 +1909,6 @@ class AutoCellAnalysis:
                     else np.zeros_like(ref, dtype=np.float32))
             # the width that counts as the cell's edge, from the
             # reference, so every frame is measured against the same one
-            _ref_wide = A._strip(A.paint_out_probe(ref, probe), cell, geo,
-                                 0.0, 0.0, wide=True)
             _ref_rows = ((_ref_wide < cut_rel) if cut_dark
                          else (_ref_wide > cut_rel)
                          ).sum(axis=1).astype(np.float64)
@@ -1976,8 +1973,10 @@ class AutoCellAnalysis:
                 # the area is not counted -- the note above says how
                 # much of the cell that is.
                 wide = A._strip(nrm, cell, geo, cdx[i], cdy[i], wide=True)
-                hide = A._strip(pm_f, cell, geo, cdx[i], cdy[i],
-                                wide=True) > 0.5
+                # A zero probe mask stays zero under the same affine warp.
+                hide = (A._strip(pm_f, cell, geo, cdx[i], cdy[i],
+                                 wide=True) > 0.5 if probe is not None
+                        else np.zeros(wide.shape, dtype=bool))
                 (wrow[i], arow[i], lrow[i],
                  hrow[i]) = A._width_of(wide, geo, cut_rel, hide,
                                         half=half_rel, darker=cut_dark)
