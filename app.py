@@ -51814,51 +51814,117 @@ def cells_read_again():
 
 
 def cells_experiment_notebook(store):
-    """Create notebook-first cell records using the existing OneDrive schema."""
+    """Experiment-level notebook; each child remains a normal cell record."""
     s = st.session_state
-    st.subheader("New experiment")
-    st.caption("Record a cell now, even without a video. Add its files and analyses later from its cell page. Use the same experiment ID for related cells.")
+    st.subheader("Experiment notebook")
+    st.caption("Create an experiment once, then add individual cells as you work. Files can be attached later.")
     if s.get("_db_read_error"):
-        st.warning("Refresh the cell library successfully before creating records, to avoid overwriting an existing cell.")
+        st.warning("Refresh the cell library successfully before editing the notebook.")
         return
-    with st.form("experiment_notebook", clear_on_submit=False):
+    try:
+        if "_nb_experiments" not in s:
+            s["_nb_experiments"] = store.load_experiments()
+        experiments = s["_nb_experiments"]
+    except Exception as exc:
+        st.error(f"Could not read experiments: {exc}")
+        return
+    if st.button("Refresh experiments", key="nb9_refresh"):
+        s.pop("_nb_experiments", None)
+        st.rerun()
+    ids = sorted(experiments, key=lambda x: (experiments[x].get("date", ""), x), reverse=True)
+    options = [""] + ids
+    if s.get("nb9_selected") not in options:
+        s["nb9_selected"] = ""
+    if s.get("_nb9_next") in options:
+        s["nb9_selected"] = s.pop("_nb9_next")
+    selected = st.selectbox("Experiment", options, key="nb9_selected", format_func=lambda x: f"{experiments[x]['date']} · {experiments[x].get('title') or x}" if x else "+ New experiment")
+    record = experiments.get(selected, {})
+    key = "nb9_parent_" + (selected or "new")
+    import datetime as dt
+    try:
+        day = dt.date.fromisoformat(record.get("date", ""))
+    except ValueError:
+        day = dt.date.today()
+    with st.form(key):
+        date = st.date_input("Experiment date", value=day)
+        title = st.text_input("Experiment title", value=record.get("title", ""))
         a, b = st.columns(2)
-        experiment = a.text_input("Experiment / sample ID", key="nb_experiment")
-        date = b.date_input("Experiment date", key="nb_date")
-        cell = a.text_input("Unique cell ID", key="nb_cell")
-        cell_type = b.text_input("Cell type", key="nb_type")
-        condition = a.text_input("Condition / treatment", key="nb_condition")
-        cantilever = b.text_input("Cantilever / probe", key="nb_probe")
-        k = a.text_input("Spring constant (N/m)", key="nb_k")
-        name = b.text_input("Cell title (optional)", key="nb_name")
-        notes = st.text_area("Laboratory notebook", height=240, key="nb_notes", placeholder="Objective, protocol, observations, compression settings, unexpected events…")
-        files = st.text_area("Planned file names / recording details", key="nb_files", placeholder="Video before contact, video after compression, AFM force curve…")
-        save = st.form_submit_button("Save notebook and create cell", type="primary", **STRETCH)
+        k = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
+        probe = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+        notes = st.text_area("Experiment description / general notes", value=record.get("notes", ""), height=220)
+        save = st.form_submit_button("Save experiment", type="primary")
     if save:
-        cell = cell.strip()
-        if not cell or not experiment.strip():
-            st.error("Enter an experiment ID and a unique cell ID.")
-        elif onedrive_store.safe_name(cell) != cell:
-            st.error("Use a cell ID without OneDrive-reserved characters or trailing dots.")
-        else:
+        try:
+            if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+                raise ValueError("Spring constant must be positive and finite.")
+            import uuid
+            eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
+            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes)
+            store.save_experiment(updated)
+            s["_nb_experiments"] = store.load_experiments()
+            s["_nb9_next"] = eid
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save experiment: {exc}")
+    if not selected:
+        st.info("Save the experiment first to start adding cells.")
+        return
+    cards = db_cards()
+    children = cards[cards["sample"].astype(str) == selected] if "sample" in cards else pd.DataFrame()
+    st.markdown(f"### Individual cells ({len(children)})")
+    st.caption("Each cell has its own notes, conditions, files and analyses. The experiment ID is stored in its Sample field; keep that field unchanged to retain the link.")
+    for _, row in children.iterrows():
+        cell = str(row["cell"])
+        with st.expander(f"{cell} · {row.get('name') or 'Cell notebook'}"):
+            with st.form("nb9_child_" + cell):
+                name = st.text_input("Cell title", value=str(row.get("name", "")))
+                a, b = st.columns(2)
+                typ = a.text_input("Cell type", value=str(row.get("cell_type", "")))
+                condition = b.text_input("Condition / treatment", value=str(row.get("condition", "")))
+                ck = a.text_input("Spring constant (N/m)", value=str(row.get("k", "")))
+                cp = b.text_input("Cantilever / probe", value=str(row.get("cantilever", "")))
+                cn = st.text_area("Cell observations, protocol and planned file names", value=str(row.get("notes", "")), height=180)
+                edit = st.form_submit_button("Save cell notes")
+            if edit:
+                try:
+                    if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                        raise ValueError("Spring constant must be positive and finite.")
+                    current = store.load_cell_info(cell)
+                    if current is None:
+                        raise ValueError("Could not read the current cell card; no changes saved.")
+                    current.update(name=name, cell_type=typ, condition=condition, k=ck, cantilever=cp, notes=cn)
+                    store.save_cell_info(current)
+                    db_cards(refresh=True)
+                    st.success("Cell notes saved.")
+                except Exception as exc:
+                    st.error(str(exc))
+            st.button("Open cell · files, graphs and analyses", key="nb9_open_" + cell, on_click=cells_open_card, args=(cell,))
+    with st.expander("＋ Add individual cell", expanded=children.empty):
+        with st.form("nb9_add_" + selected, clear_on_submit=False):
+            cell = st.text_input("Unique cell ID")
+            name = st.text_input("Cell title (optional)")
+            a, b = st.columns(2)
+            typ = a.text_input("Cell type")
+            condition = b.text_input("Condition / treatment")
+            ck = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
+            cp = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+            cn = st.text_area("Cell observations and protocol", height=160)
+            files = st.text_area("Planned files / recording details")
+            add = st.form_submit_button("Add cell to experiment", type="primary")
+        if add:
             try:
-                if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+                cell = cell.strip()
+                if not cell or onedrive_store.safe_name(cell) != cell:
+                    raise ValueError("Enter a valid unique cell ID.")
+                if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
                     raise ValueError("Spring constant must be positive and finite.")
-                existing = store.cell_names()
-                if any(onedrive_store.safe_name(str(x)).casefold() == cell.casefold() for x in existing) or store.load_cell_info(cell) is not None:
-                    st.error("That cell ID already exists. Open it from All cells to edit its notebook or attach files.")
-                    return
-                store.save_cell_info(dict(cell=cell, name=name, date=str(date), sample=experiment.strip(), cell_type=cell_type, condition=condition, cantilever=cantilever, k=k, notes=notes + ("\n\nPlanned files / recording details:\n" + files if files.strip() else "")))
-                db_items(refresh=True)
+                if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
+                    raise ValueError("That cell ID already exists; choose a unique ID.")
+                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
                 db_cards(refresh=True)
-                s["_nb_saved_cell"] = cell
-                st.success(f"Notebook saved to OneDrive: {cell}")
+                st.rerun()
             except Exception as exc:
-                st.error(f"Could not create notebook: {exc}")
-    if s.get("_nb_saved_cell"):
-        saved = s["_nb_saved_cell"]
-        st.button(f"Open {saved} · add files or review results", key="nb_open", on_click=cells_open_card, args=(saved,), **STRETCH)
-    st.caption("Existing notebooks are editable in the cell's card. Attach recordings using its existing file and picture controls. Unsaved form entries are not a durable notebook.")
+                st.error(f"Could not add cell: {exc}")
 
 
 def cells_tab():
