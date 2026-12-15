@@ -38,6 +38,16 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 import streamlit as st
+from analysis_timing import TimedProgress, timed_spinner, duration as _duration
+from analysis_manager import AnalysisJob
+
+
+def _timed_spinner(text):
+    return timed_spinner(st, text)
+
+
+def _timed_progress(value=0.0, text=None):
+    return TimedProgress(st, value, text)
 
 # ------------------------------------------------------ companion imports ---
 #
@@ -1893,7 +1903,7 @@ def save_plot_controls(figure, fit, date_acquired):
 
     if st.button("🖼️ Prepare a PNG", **STRETCH):
         try:
-            with st.spinner("Rendering…"):
+            with _timed_spinner("Rendering…"):
                 st.session_state["_plot_png"] = figure.to_image(
                     format="png", width=1400, height=900, scale=2
                 )
@@ -4104,8 +4114,7 @@ def cached_detection(
     return frame, det, nucleus, probe_box
 
 
-@st.cache_data(show_spinner="Tracking the cell through the video…",
-               max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=4)
 def cached_track(path, signature, n_samples, roi, sensitivity, strip_lines, start, end,
                  enhance=None, cell_side="anywhere", reject_dark=True,
                  find_nucleus=False, appearance="either"):
@@ -5922,7 +5931,7 @@ def fit_at_the_current_settings(model, lo, hi, terms):
     if not terms:
         return
     if wants_confinement() and hasattr(model, "scan_confinement"):
-        with st.spinner("Measuring the confinement at these boundaries…"):
+        with _timed_spinner("Measuring the confinement at these boundaries…"):
             try:
                 scan = model.scan_confinement(
                     lo, hi,
@@ -9041,7 +9050,7 @@ def video_facts_panel(path):
                    "video's frame rate and format here.")
         return
     try:
-        with st.spinner("Reading the video's frame times…"):
+        with _timed_spinner("Reading the video's frame times…"):
             facts = motion_facts(path, video_signature())
     except Exception as exc:
         st.caption(f"🎞 Could not read the video's details: {exc}")
@@ -9320,7 +9329,7 @@ def motion_link_panel():
     if not re.search(r"\.(mp4|avi|mov|mkv|m4v|wmv|webm)$", name, re.I):
         name = "linked_video.mp4"
     destination = os.path.join(tempfile.gettempdir(), f"afm_video_{name}")
-    bar = st.progress(0.0, text="Downloading…")
+    bar = _timed_progress(0.0, text="Downloading…")
 
     def tick(done, total):
         if total:
@@ -13619,8 +13628,9 @@ def db_save_item(kind, package, cell, name, notes, who, item_id=None):
                   item_id=item_id or f"{now:%Y-%m-%d %H%M%S} {name}",
                   saved_at=now.isoformat(timespec="seconds"),
                   tab=CELL_KINDS[kind], analysed_by=who)
-    saved = store.save_item(record, files)
-    db_items_stale()
+    with _timed_spinner("Uploading results to OneDrive…"):
+        saved = store.save_item(record, files)
+        db_items_stale()
     return saved or {}
 
 
@@ -13876,7 +13886,7 @@ def cell_db_box(kind, package, restore, default_name="", can_save=True,
                          help="Into the cell's OneDrive folder: the data, "
                               "every setting and the results, so it opens "
                               "again here exactly as it is."):
-                with st.spinner(f"Saving to {cell}…"):
+                with _timed_spinner(f"Saving to {cell}…"):
                     try:
                         saved = db_save_item(kind, package, cell, name,
                                              notes, who)
@@ -14368,7 +14378,7 @@ def motion_clip_panel(path, details):
                  disabled=hi <= lo, **STRETCH):
         name = clip_file
         destination = os.path.join(tempfile.gettempdir(), name)
-        bar = st.progress(0.0, text="Cutting…")
+        bar = _timed_progress(0.0, text="Cutting…")
 
         def _tick(done, total):
             bar.progress(min(1.0, done / float(max(total, 1))),
@@ -16331,42 +16341,40 @@ def auto_panel(path, details):
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
     signature += repr([(round(a, 3), round(b, 3)) for a, b in under])
 
+    job = st.session_state.get("_background_auto_job")
     if st.button("▶️ Run the automatic analysis", key="au_go",
-                 type="primary", **STRETCH):
-        bar = st.progress(0.0, text="Reading the video…")
-        seen = {"at": 0.0}
-
-        def _tick(done, total):
-            fraction = float(done) / float(max(total, 1))
-            if fraction - seen["at"] >= 0.02 or fraction >= 1.0:
-                seen["at"] = fraction
-                bar.progress(min(1.0, fraction),
-                             text=f"Analysing… {int(fraction * 100)} % "
-                                  f"({done:,} of {total:,} frames)")
-            return False
-
+                 type="primary", disabled=job is not None, **STRETCH):
         try:
-            res = aa.AutoCellAnalysis.analyze(
-                path, start_frame=int(start), end_frame=int(end),
-                um_per_px=um_per_px, probe_diameter_um=probe_um,
-                hint_xy=hint, progress_callback=_tick,
-                probe_hint=probe_hint, cell_outline=outline,
-                under_probe=under)
+            st.session_state["_background_auto_job"] = AnalysisJob(
+                aa.AutoCellAnalysis.analyze, path, signature,
+                dict(start_frame=int(start), end_frame=int(end),
+                     um_per_px=um_per_px, probe_diameter_um=probe_um,
+                     hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
+                     under_probe=under), os.path.basename(path))
+            st.rerun()
         except Exception as exc:
-            bar.empty()
-            st.error(f"{exc}", icon="🚫")
-        else:
-            bar.empty()
-            if res is not None and um_per_px:
-                # Say where the scale came from in this page's words, not
-                # the desktop's ("scale locked in Step 2").
-                res["scale_source"] = {
-                    "sphere": f"probe sphere, {probe_um:g} µm wide",
-                    "tracking": "the corner-tracking setting",
-                    "typed": "typed in",
-                }.get(source, res["scale_source"])
-            st.session_state["au_result"] = res
-            st.session_state["au_signature"] = signature
+            st.error(str(exc))
+    job = st.session_state.get("_background_auto_job")
+    if job is not None:
+        status, done, total, elapsed, eta, error = job.snapshot()
+        st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
+                   "You can browse other pages while it runs.")
+        if status == "Completed":
+            if job.signature != signature:
+                st.warning("Return to the original video, range and settings to collect this result.")
+            elif st.button("Collect completed analysis", key="au_collect", type="primary"):
+                res = job.result
+                res["video_path"] = path
+                if res is not None and um_per_px:
+                    res["scale_source"] = {
+                        "sphere": f"probe sphere, {probe_um:g} µm wide",
+                        "tracking": "the corner-tracking setting",
+                        "typed": "typed in",
+                    }.get(source, res["scale_source"])
+                st.session_state["au_result"] = res
+                st.session_state["au_signature"] = signature
+                st.session_state.pop("_background_auto_job", None)
+                st.rerun()
 
     res = st.session_state.get("au_result")
     if res is not None:
@@ -16437,12 +16445,12 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
                 ct.gray_for_lk(frame_bgr, contrast), seeds)
         except Exception:
             pass
-    bar = st.progress(0.0, text="Tracking…")
+    bar = _timed_progress(0.0, text="Tracking…")
     seen = {"at": 0.0}
 
     def _tick(done, total):
         fraction = float(done) / float(max(total, 1))
-        if fraction - seen["at"] >= 0.02 or fraction >= 1.0:
+        if fraction >= 0.0:
             seen["at"] = fraction
             bar.progress(min(1.0, fraction),
                          text=f"Tracking… {int(fraction * 100)} % "
@@ -16546,7 +16554,7 @@ def component_screen_panel(model, epsilon, force_N):
             st.caption("Not screened yet. The ticks and the order above are "
                        "one arrangement out of 384; this tries them all.")
     if pressed:
-        bar = st.progress(0.0, text="Four components, every arrangement…")
+        bar = _timed_progress(0.0, text="Four components, every arrangement…")
         seen = {"size": None}
 
         def tick(size, done, possible):
@@ -20157,7 +20165,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             st.session_state["pw_eps_way"] = "found"
         placements = current_placements(epsilon, force_N)
         if placements is None:
-            with st.spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
+            with _timed_spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
                 placements = compute_placements(model, epsilon, force_N)
             st.session_state["pw_placements"] = placements
         key, reason = select_placement(
@@ -20176,7 +20184,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             st.session_state["pw_best_carry"] = None
             st.session_state["pw_mixture"] = None
             return
-        with st.spinner("Trying every component both ways…"):
+        with _timed_spinner("Trying every component both ways…"):
             found_mix = best_mixture(epsilon, force_N, model)
         st.session_state["pw_mixture"] = found_mix
         st.session_state["pw_best_carry"] = (list(found_mix["carry"])
@@ -20214,7 +20222,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
     def find_early_arrangement():
         """The pinned arrangement, with ε₁ found inside its band."""
         pin_early_arrangement()
-        with st.spinner("Finding where the cytoskeleton joins…"):
+        with _timed_spinner("Finding where the cytoskeleton joins…"):
             refit_early_order()
         st.session_state["pw_eps_way"] = "typed"
         apply_board()
@@ -20363,7 +20371,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
         # the curve nobody wants to place by hand.
         settle_mixture()
         target_now = float(st.session_state.get("pw_target_r2", 0.999))
-        with st.spinner(f"Fitting this cell: placing ε₁, ε₂, ε₃ and moving "
+        with _timed_spinner(f"Fitting this cell: placing ε₁, ε₂, ε₃ and moving "
                         f"them until R² ≥ {target_now:g}…"):
             arrived = reach_the_target(
                 model, epsilon, force_N, target_now,
@@ -20762,7 +20770,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
     # 🎯 Reach R²: open the constraints out a step at a time until the
     # whole curve meets the target, and say what had to be opened.
     if reaching:
-        with st.spinner("Looking for boundaries that reach the target…"):
+        with _timed_spinner("Looking for boundaries that reach the target…"):
             found_reach = reach_the_target(model, epsilon, force_N,
                                            float(_pw_get("pw_target_r2", 0.999)))
         st.session_state["pw_reach_note"] = reach_note(
@@ -20801,7 +20809,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             method = st.session_state.get("pw_method", "refined")
             placements = current_placements(epsilon, force_N)
             if placements is None:
-                with st.spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
+                with _timed_spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
                     placements = compute_placements(model, epsilon, force_N)
                 st.session_state["pw_placements"] = placements
             key, reason = select_placement(
@@ -22485,7 +22493,7 @@ def all_cells_tab():
         if sources and st.button(
                 f"▶ Fit all {len(sources)} files {where}: per-cell ε, θ̂, E",
                 type="primary", key="pw_batch_go", **STRETCH):
-            progress = st.progress(0.0)
+            progress = _timed_progress(0.0)
             collection, added, problems = batch_fit_files(
                 sources, unit_choice, height, heights=heights,
                 collection=collection, progress=progress)
@@ -24394,7 +24402,7 @@ def estimate_boundaries_now(model, lo, hi, terms, then_fit=False):
     fixed = {t for t in terms if st.session_state.get(f"_window_touched_{t}")}
     picks = hypotheses_for(cell_type, terms=terms, exact=True)
     candidates = []
-    with st.spinner("Reading the slope of the log curve, then fitting at "
+    with _timed_spinner("Reading the slope of the log curve, then fitting at "
                     "every placement it and the residual suggest…"):
         # 1. What the log curve says, on its own, with no fit involved.
         profile = log_slope_profile(model, lo, hi)
@@ -24681,7 +24689,7 @@ def free_placement_control(model, lo, hi, terms):
     if not st.button("Unconstrained window search: argmin S", key="free_placement",
                      **STRETCH):
         return
-    with st.spinner("Moving each range and scoring every placement…"):
+    with _timed_spinner("Moving each range and scoring every placement…"):
         try:
             found = search_term_windows(
                 model, lo, hi, terms,
@@ -26491,7 +26499,7 @@ def od_check_box(where):
                  help="Tries each step of connecting to OneDrive and says "
                       "which one fails and why. It only reads; it changes "
                       "nothing."):
-        with st.spinner("Checking…"):
+        with _timed_spinner("Checking…"):
             lines, store = od_check_steps()
         s["_od_check"] = lines
         if store is not None:
@@ -26697,7 +26705,38 @@ def onedrive_instructions():
 
 # ================================================================ sidebar ==
 
+def _analysis_manager_panel():
+    st.markdown("### Analysis Manager")
+    job = st.session_state.get("_background_auto_job")
+    if job is None:
+        st.caption("No background automatic video analysis running.")
+        return
+    status, done, total, elapsed, eta, error = job.snapshot()
+    st.caption(f"{job.label} · {status} · {_duration(elapsed)} elapsed")
+    if total:
+        st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} frames")
+    if eta is not None:
+        st.caption(f"~{_duration(eta)} remaining for frame processing; final calculations extra.")
+    if error:
+        st.error(error)
+    if status in ("Completed", "Failed", "Cancelled"):
+        if status == "Completed":
+            st.caption("Return to Automatic analysis to collect and save your result.")
+        if st.button("Discard job", key="_manager_discard"):
+            st.session_state.pop("_background_auto_job", None)
+            st.rerun()
+    else:
+        if st.button("Request cancellation", key="_manager_cancel", disabled=job.cancel.is_set()):
+            job.cancel.set()
+        if not hasattr(st, "fragment"):
+            st.button("Refresh progress", key="_manager_refresh")
+
+
 with st.sidebar:
+    if hasattr(st, "fragment"):
+        st.fragment(run_every=2 if st.session_state.get("_background_auto_job") else None)(_analysis_manager_panel)()
+    else:
+        _analysis_manager_panel()
     st.markdown("### ⚙️ Settings")
     hint("These apply everywhere in the app.")
 
@@ -27092,7 +27131,7 @@ with st.sidebar:
                     "no Drive storage of its own, so it cannot create one.",
                 )
                 if st.button("🔗 Connect", **STRETCH):
-                    with st.spinner("Opening the sheet…"):
+                    with _timed_spinner("Opening the sheet…"):
                         manager = initialize_sheets_manager(
                             spreadsheet_id=st.session_state["sheet_id"] or None
                         )
@@ -27153,11 +27192,11 @@ with st.sidebar:
                              "tries one write, so a Viewer-only share is "
                              "caught before a row goes missing.",
                     ):
-                        with st.spinner("Looking at the sheet…"):
+                        with _timed_spinner("Looking at the sheet…"):
                             ok, said = manager.check()
                         (st.success if ok else st.error)(said)
                     if st.button("↕️ Put the columns in order", **STRETCH):
-                        with st.spinner("Rewriting the header…"):
+                        with _timed_spinner("Rewriting the header…"):
                             ok, message = st.session_state["gs_manager"].reorder_columns()
                         (st.success if ok else st.error)(message)
                     st.caption(
@@ -28427,7 +28466,7 @@ with tab_analysis:
                 e1_col, e2_col = st.columns([1, 2])
                 with e1_col:
                     if st.button("🔬 Detect segments (changepoints)", type="secondary", **STRETCH):
-                        with st.spinner("Measuring the exponent along the curve…"):
+                        with _timed_spinner("Measuring the exponent along the curve…"):
                             st.session_state["exploration"] = model.explore_segments(
                                 terms=active or ("membrane", "interior", "nucleus")
                             )
@@ -28555,7 +28594,7 @@ with tab_analysis:
             # widget is built before any of them.
             if st.session_state.pop("_want_confinement_scan", False):
                 if hasattr(model, "scan_confinement"):
-                    with st.spinner("Refitting across a range of q…"):
+                    with _timed_spinner("Refitting across a range of q…"):
                         st.session_state["confinement_scan"] = model.scan_confinement(
                             fit_lo, fit_hi,
                             e1=float(st.session_state["segment_break_1"]),
@@ -28654,7 +28693,7 @@ with tab_analysis:
                 b1, b2 = st.columns([1, 1])
                 with b1:
                     if st.button("🔎 Estimate ε₁, ε₂: grid argmin S(ε₁, ε₂)", **STRETCH):
-                        with st.spinner("Scanning boundaries…"):
+                        with _timed_spinner("Scanning boundaries…"):
                             scan_breaks = model.scan_segment_breaks(
                                 fit_lo, fit_hi, terms=active or ("membrane", "interior"),
                                 weighting=st.session_state["weighting"],
@@ -28737,7 +28776,7 @@ with tab_analysis:
                         "🧩 Select composition by cross-validation, then fit", type="primary",
                         disabled=not can_search, **STRETCH,
                     ) and can_search:
-                        with st.spinner(
+                        with _timed_spinner(
                             "Fitting all four combinations at their own best "
                             "boundaries and cross-validating each…"
                         ):
@@ -29162,7 +29201,7 @@ with tab_analysis:
                             fit_offset=st.session_state["fit_offset"],
                         )
                 elif coupling == "auto":
-                    with st.spinner("Fitting every model and comparing…"):
+                    with _timed_spinner("Fitting every model and comparing…"):
                         comparison = compare_couplings(model, fit_lo, fit_hi, terms=active)
                     if comparison.get("success"):
                         fit = comparison["fits"][comparison["best"]["coupling"]]
@@ -30450,7 +30489,7 @@ with tab_analysis:
                 disabled=bool(drive_blockers), **STRETCH,
             ):
                 try:
-                    with st.spinner("Uploading to OneDrive…"):
+                    with _timed_spinner("Uploading to OneDrive…"):
                         saved = send_cell_to_store(
                             drive_store, fit, epsilon, force_N, fitted,
                             date_acquired, model, stage_plan,
@@ -31020,7 +31059,7 @@ with tab_video:
                             token = st.secrets.get("box", {}).get("access_token")
                         except Exception:
                             token = None
-                        with st.spinner("Downloading…"):
+                        with _timed_spinner("Downloading…"):
                             dest = os.path.join(tempfile.gettempdir(), "afm_linked_video.mp4")
                             va.fetch_video(st.session_state["video_link"], dest, box_token=token)
                         st.session_state["video_path"] = dest
@@ -31336,21 +31375,22 @@ with tab_video:
 
                 if st.button("🔬 Track the cell through the video", type="primary", **STRETCH):
                     try:
-                        st.session_state["video_track"] = cached_track(
-                            path,
-                            signature,
-                            60,
-                            roi,
-                            float(st.session_state["video_sensitivity"]),
-                            bool(st.session_state["video_strip_lines"]),
-                            int(contact_frame),
-                            int(end_frame),
-                            enhancement(),
-                            st.session_state["video_cell_side"],
-                            bool(st.session_state["video_reject_dark"]),
-                            bool(st.session_state["video_find_nucleus"]),
-                            st.session_state["video_appearance"],
-                        )
+                        with _timed_spinner("Tracking the cell through the video…"):
+                            st.session_state["video_track"] = cached_track(
+                                path,
+                                signature,
+                                60,
+                                roi,
+                                float(st.session_state["video_sensitivity"]),
+                                bool(st.session_state["video_strip_lines"]),
+                                int(contact_frame),
+                                int(end_frame),
+                                enhancement(),
+                                st.session_state["video_cell_side"],
+                                bool(st.session_state["video_reject_dark"]),
+                                bool(st.session_state["video_find_nucleus"]),
+                                st.session_state["video_appearance"],
+                            )
                     except Exception as exc:
                         st.error(f"Tracking failed: {exc}")
 
@@ -34113,7 +34153,7 @@ with tab_db:
         if st.button("🔄 Refresh from the sheet", key="db_sheet_refresh"):
             st.session_state["sheet_rows"] = None
         if st.session_state.get("sheet_rows") is None:
-            with st.spinner("Reading the sheet…"):
+            with _timed_spinner("Reading the sheet…"):
                 try:
                     st.session_state["sheet_rows"] = sheet.get_all_cells()
                 except Exception as exc:
@@ -34181,7 +34221,7 @@ with tab_db:
             if st.button("🛠️ Rebuild index", **STRETCH,
                          help="Reads every cell's record.json and writes a fresh "
                               "index. Slower, but it recovers a stale or damaged one."):
-                progress = st.progress(0.0, text="Reading cells…")
+                progress = _timed_progress(0.0, text="Reading cells…")
                 try:
                     st.session_state["archive_index"] = store.rebuild_index(
                         progress=lambda n, total, name: progress.progress(
@@ -34196,7 +34236,7 @@ with tab_db:
 
         if st.session_state.get("archive_index") is None:
             try:
-                with st.spinner("Loading the index…"):
+                with _timed_spinner("Loading the index…"):
                     st.session_state["archive_index"] = store.load_index()
             except Exception as exc:
                 st.error(str(exc))
@@ -34328,7 +34368,7 @@ with tab_db:
                 if st.button("🔁 Refit selected with current settings",
                              disabled=not selected, **STRETCH):
                     settings = current_fit_settings()
-                    progress = st.progress(0.0, text="Refitting…")
+                    progress = _timed_progress(0.0, text="Refitting…")
                     done, failed = [], []
                     for n, cell_id in enumerate(selected, start=1):
                         progress.progress(n / len(selected), text=f"{cell_id} ({n}/{len(selected)})")
@@ -49874,7 +49914,7 @@ def cells_video_box(cell, pictures):
             if v2.button("⬇️ Load it", key="cellsb_vidload", type="primary",
                          **STRETCH):
                 try:
-                    with st.spinner("Reading the video from OneDrive…"):
+                    with _timed_spinner("Reading the video from OneDrive…"):
                         data = cell_store().cell_file(
                             cell, chosen["name"], chosen.get("folder", ""))
                     import tempfile
@@ -50039,7 +50079,7 @@ def cells_backup(store, cell):
                                "Every analysis and raw file of this cell."):
                 status = col.empty()
                 try:
-                    with st.spinner("Reading OneDrive…"):
+                    with _timed_spinner("Reading OneDrive…"):
                         def tell(rel):
                             status.caption(f"⬇️ {rel}")
                         data, left = (store.cell_archive(cell, progress=tell)
@@ -55304,7 +55344,7 @@ def fdb_save_part(cell, who):
                     if not group else
                     "They were saved as one analysis, so they are written "
                     "again together."):
-                with st.spinner(f"Saving to {came['cell']}…"):
+                with _timed_spinner(f"Saving to {came['cell']}…"):
                     try:
                         db_save_item(
                             "beats",
@@ -55332,7 +55372,7 @@ def fdb_save_part(cell, who):
                      "(before, after, the cue…), each with its settings, "
                      "peaks and marks, and the figures drawn here (the ⚖️ "
                      "comparisons). It opens again with all of them."):
-            with st.spinner(f"Saving to {cell}…"):
+            with _timed_spinner(f"Saving to {cell}…"):
                 try:
                     whole = db_save_item("beats", bt_db_package_all, cell,
                                          name, notes, who)
@@ -55355,7 +55395,7 @@ def fdb_save_part(cell, who):
                            "its own name, with these notes.") \
         if many else False
     if one:
-        with st.spinner(f"Saving to {cell}…"):
+        with _timed_spinner(f"Saving to {cell}…"):
             try:
                 saved = db_save_item(kind, package, cell, name, notes, who)
                 filed = (bt_signal_saved(s.get("bt_pick"), cell, name,
@@ -55372,7 +55412,7 @@ def fdb_save_part(cell, who):
                 st.error(f"Could not save it: {exc}")
     if every:
         done, failed = [], []
-        bar = st.progress(0.0)
+        bar = _timed_progress(0.0)
         for n, sid in enumerate(list(sets), start=1):
             label = str(sets[sid].get("name") or sid)
             try:
