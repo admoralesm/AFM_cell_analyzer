@@ -1386,6 +1386,24 @@ class OneDriveStore:
                 frame[column] = ""
         return frame
 
+    def load_experiments(self):
+        path = f"{self.root_folder.strip('/')}/experiments.json"
+        try:
+            records = json.loads(self._download(path).decode("utf-8"))
+        except OneDriveError as exc:
+            if _missing(exc):
+                return {}
+            raise
+        if not isinstance(records, dict):
+            raise OneDriveError("Invalid experiment notebook index")
+        return records
+
+    def save_experiment(self, record):
+        records = self.load_experiments()
+        records[record["id"]] = dict(record)
+        self.upload(self.ensure_folder(self.root_folder), "experiments.json",
+                    json.dumps(records, indent=2, ensure_ascii=False))
+
     def load_cell_info(self, cell):
         """A cell's card (cell.json), or None."""
         try:
