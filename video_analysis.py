@@ -665,9 +665,15 @@ def track_cell(path, n_samples=60, roi=None, sensitivity=1.0, start=0, end=None,
 
     heights, widths, found, detections = [], [], [], []
     try:
+        next_index = None
         for index in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            index = int(index)
+            # Sequential decoding avoids repeated keyframe seeks for dense
+            # sampling. For sparse samples retain the original seek path.
+            if next_index != index:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = cap.read()
+            next_index = index + 1 if ok and frame is not None else None
             if not ok:
                 heights.append(np.nan)
                 widths.append(np.nan)
