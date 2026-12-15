@@ -12102,6 +12102,7 @@ def db_warm():
         s["_db_read_error"] = f"the database: {exc}"
         return
     s["_db_cards"], s["_db_items"] = cards, items
+    s.pop("_db_read_error", None)
     s["_db_cells"] = names
     db_touch()
     db_lists_mended(store, holder)
@@ -16193,9 +16194,11 @@ def auto_outline_panel(path, frame_index, circle=None):
     return points if len(points) >= 3 else None
 
 
-def auto_panel(path, details):
+def auto_panel(path, details, run_slot=None):
     """The 🤖 sub-tab: choose a range, press go, read the result."""
     if aa is None or AUTO_ERROR:
+        if run_slot is not None:
+            run_slot.button("Run Automatic Analysis", key="au_unavailable", disabled=True, **STRETCH)
         st.error("The automatic analysis needs **auto_analysis.py** beside "
                  "app.py" + (f" ({AUTO_ERROR})." if AUTO_ERROR else "."),
                  icon="🚫")
@@ -16342,8 +16345,9 @@ def auto_panel(path, details):
     signature += repr([(round(a, 3), round(b, 3)) for a, b in under])
 
     job = st.session_state.get("_background_auto_job")
-    if st.button("▶️ Run the automatic analysis", key="au_go",
-                 type="primary", disabled=job is not None, **STRETCH):
+    launch = run_slot if run_slot is not None else st
+    if launch.button("▶️ Run Automatic Analysis", key="au_go",
+                     type="primary", disabled=job is not None, **STRETCH):
         try:
             st.session_state["_background_auto_job"] = AnalysisJob(
                 aa.AutoCellAnalysis.analyze, path, signature,
@@ -30767,8 +30771,11 @@ with tab_motion:
                     f"{ct.format_time(details['duration'])}")
 
         if not motion_ok or not details:
+            st.button("▶️ Run Automatic Analysis", key="au_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
+            auto_run_slot = st.container()
+            st.caption("Automatic analysis uses the range and scale settings below. Open Automatic analysis to review them and collect results.")
             video_facts_panel(motion_path)
             last = int(details["frame_count"]) - 1
             fps = float(details["fps"])
@@ -30779,13 +30786,13 @@ with tab_motion:
             video_stage(motion_path, details)
             with st.expander("📈 Plot options (every plot on this tab)"):
                 video_plot_controls()
-            (motion_track_tab, motion_auto_tab, motion_clip_tab) = st.tabs(
-                ["🎯 Fiducial tracking", "🤖 Automatic analysis",
+            (motion_auto_tab, motion_track_tab, motion_clip_tab) = st.tabs(
+                ["🤖 Automatic analysis", "🎯 Fiducial tracking",
                  "✂️ Clip the video"])
             with motion_clip_tab:
                 motion_clip_panel(motion_path, details)
             with motion_auto_tab:
-                auto_panel(motion_path, details)
+                auto_panel(motion_path, details, run_slot=auto_run_slot)
             with motion_track_tab:
 
                 # ---- 1 · where it starts, and the corners -----------------
@@ -49343,7 +49350,7 @@ def cells_normal_of(mine):
 def cells_stamp():
     """What the catalog is built from, to tell when it has changed."""
     s = st.session_state
-    return (int(s.get("_db_ver", 0) or 0), str(s.get("db_cell") or ""))
+    return int(s.get("_db_ver", 0) or 0)
 
 
 def cells_catalog():
@@ -49369,16 +49376,20 @@ def cells_catalog():
     if cards is not None and not cards.empty and "cell" in cards:
         names |= {str(c) for c in cards["cell"] if str(c).strip()}
     fitted = db_fitted()
+    stamp = cells_stamp()  # db_fitted may invalidate the catalog on its first read
     fits = {}
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         fits = fitted["cell_id"].astype(str).value_counts().to_dict()
         names |= {c for c in fits if c.strip() and c != "nan"}
     rows = []
+    grouped = ({str(k): v for k, v in items.groupby(items["cell"].astype(str), sort=False)}
+               if items is not None and not items.empty and "cell" in items else {})
+    card_map = ({str(r["cell"]): {k: ("" if str(v) == "nan" else v)
+                 for k, v in r.items()} for r in cards.to_dict("records")}
+                if cards is not None and "cell" in cards else {})
     for cell in sorted(names, key=str.lower):
-        card = db_card(cell)
-        mine = pd.DataFrame()
-        if items is not None and not items.empty and "cell" in items:
-            mine = items[items["cell"].astype(str) == cell]
+        card = card_map.get(cell, {})
+        mine = grouped.get(cell, pd.DataFrame())
         saved = (sorted(str(v) for v in mine["saved_at"].dropna())
                  if "saved_at" in mine else [])
         k = str(card.get("k") or "")
@@ -49574,7 +49585,7 @@ def cells_gallery(catalog):
         s["cells_sort"] = CELLS_SORT[0]
     c2.selectbox("Sort", CELLS_SORT, key="cells_sort")
     if s.get("cells_view") not in CELLS_VIEW:
-        s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[0]
+        s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[1]
     c3.segmented_control("View", CELLS_VIEW, key="cells_view")
     s["_cells_view_last"] = s["cells_view"]
     c4.toggle("✏️ Edit", key="cells_edit",
@@ -49603,12 +49614,31 @@ def cells_gallery(catalog):
         if s.get("cells_edit"):
             cells_edit_table(table)
             return
+        # Keep the full library scrollable; only request thumbnails for a bounded page.
+        show_pics = st.toggle("Show thumbnails", value=True, key="cells_table_pics")
+        page_size = 24
+        pages = max(1, (len(table) + page_size - 1) // page_size)
+        page = st.selectbox("Thumbnail page", range(1, pages + 1),
+                            key="cells_thumb_page") if show_pics else 1
+        display = table.copy()
+        if show_pics:
+            names = list(table["Cell"].iloc[(page-1)*page_size:page*page_size])
+            pictures = db_pictures(names)
+            thumbs = {}
+            for cell in names:
+                cover = cells_cover(db_card(cell), pictures.get(cell, []))
+                thumbs[cell] = cover.get("thumb") if cover else None
+            display.insert(0, "Preview", display["Cell"].map(thumbs))
+        priority = ["Preview", "Cell", "Name", "Date", "Length", "Relaxed",
+                    "Contracted", "Shortening", "Width", "Area", "Analyses"]
+        order = [c for c in priority if c in display] + [c for c in display
+                 if c not in priority and not c.startswith("_")]
         event = st.dataframe(
-            table, hide_index=True, **STRETCH, key="cells_table",
+            display, hide_index=True, height=560, **STRETCH, key="cells_table",
             on_select="rerun", selection_mode="single-row",
-            column_order=[c for c in table.columns
-                          if not c.startswith("_")],
+            column_order=order,
             column_config={
+                "Preview": st.column_config.ImageColumn("Preview", width="small"),
                 "_normal_share": None,
                 "Normality": st.column_config.TextColumn(
                     help="How many of the cell's measures scatter in the "
@@ -49623,6 +49653,10 @@ def cells_gallery(catalog):
         t1, t2 = st.columns(2)
         if rows and rows[0] < len(table):
             cell = str(table.iloc[rows[0]]["Cell"])
+            if show_pics:
+                cover = cells_cover(db_card(cell), db_pictures([cell]).get(cell, []))
+                if cover:
+                    t1.image(cover.get("large") or cover["thumb"], width=180)
             t1.button(f"Open {cell}", key="cellsb_table_open",
                       type="primary", on_click=cells_open_card, args=(cell,),
                       **STRETCH)
@@ -51189,6 +51223,53 @@ def cells_to_force_motion(cell, name, when):
     app_open_tab("🤝 Force and motion")
 
 
+def cells_video_overview(cell, mine):
+    """Read saved video traces only, never rerun tracking to draw a preview."""
+    if mine.empty or not {"kind", "name", "item_id"}.issubset(mine.columns):
+        return
+    videos = mine[(mine["kind"].astype(str) == "data") &
+                  mine["name"].astype(str).str.contains("Video analysis", case=False, na=False)]
+    if videos.empty:
+        return
+    if "saved_at" in videos:
+        videos = videos.sort_values("saved_at", ascending=False)
+    rows = {str(r["item_id"]): r for r in videos.to_dict("records")}
+    with st.container(border=True):
+        st.markdown("#### Video analysis · Overview")
+        item = st.selectbox("Recording", list(rows),
+            format_func=lambda k: str(rows[k].get("name", k)) + " · " + fm_when(rows[k]),
+            key=f"cells_video_choice_{cell}")
+        cache = st.session_state.setdefault("_cells_video_preview", {})
+        key = (cell, item, cells_stamp())
+        try:
+            if key not in cache:
+                trace = fm_cell_trace(cell, item)
+                if len(cache) >= 4:
+                    cache.pop(next(iter(cache)))
+                cache[key] = trace
+            t, y, unit = cache[key]
+            fig = go.Figure(go.Scatter(x=t, y=y, mode="lines",
+                line=dict(color="#2878d0", width=1.5), connectgaps=False))
+            fig.update_layout(height=330, margin=dict(l=12,r=12,t=12,b=12),
+                xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})",
+                hovermode="x unified")
+            st.plotly_chart(fig, **STRETCH, key=f"cells_video_trace_{cell}_{item}",
+                            config={"displaylogo": False})
+        except Exception as exc:
+            st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
+        if st.toggle("Show this recording's saved values", value=True, key=f"cells_video_values_{cell}_{item}"):
+            try:
+                tables = st.session_state.setdefault("_cells_video_tables", {})
+                if key not in tables:
+                    raw = cells_item_file(cell_store(), cell, "data", item, "table.csv")
+                    if len(tables) >= 4:
+                        tables.pop(next(iter(tables)))
+                    tables[key] = pd.read_csv(io.BytesIO(bytes(raw)))
+                st.dataframe(tables[key], hide_index=True, **STRETCH)
+            except Exception as exc:
+                st.caption(f"Saved values unavailable: {exc}")
+
+
 def cells_at_a_glance(store, cell, card, mine):
     """
     What a cell is, the moment it opens: its picture on the left, what
@@ -51618,6 +51699,7 @@ def cells_one(store, items):
              card.get("condition") or ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
+    cells_video_overview(cell, mine)
     cells_at_a_glance(store, cell, card, mine)
     if not mine.empty:
         st.button("▶️ Pick up where I left off", key="cellsb_resume",
@@ -51701,6 +51783,8 @@ def cells_read_again():
     db_cards(refresh=True)
     s.pop("_db_pics", None)
     s.pop("_cells_fitted", None)
+    s.pop("_cells_video_preview", None)
+    s.pop("_cells_video_tables", None)
     # the cards' fields filled again from the cards as read now
     for key in [k for k in s if str(k).startswith(("_cells_files_",
                                                     "cellcard_"))]:
@@ -51733,6 +51817,7 @@ def cells_tab():
         (st.success if note.startswith("✅") else st.warning)(note)
     od_old_store_note("a cell's own name, merging two cells and the "
                       "figures' tags")
+    db_warm()
     db_items()
     db_cards()
     if s.get("_db_read_error"):
@@ -51761,7 +51846,8 @@ def cells_tab():
     if s["cells_mode"] == CELLS_MODES[0]:
         with st.container(border=True):
             cells_gallery(cells_catalog())
-        cells_every_beat_table(items)
+        if st.toggle("Show database exports", key="cells_exports"):
+            cells_every_beat_table(items)
         cells_backup(store, str(s.get("db_cell") or ""))
         return
     cell = cells_one(store, items)
