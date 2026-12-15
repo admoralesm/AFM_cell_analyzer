@@ -74,7 +74,8 @@ class VideoProcessor:
 
             frame_idx += step
             # Move to next frame to extract
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            if step != 1 and frame_idx < end_frame:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
 
         return self.frames
 
