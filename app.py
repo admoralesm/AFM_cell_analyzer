@@ -49189,6 +49189,7 @@ def cells_edit_table(table):
         before, hide_index=True, **STRETCH, key="cells_editor",
         disabled=locked, num_rows="fixed",
         column_config={
+            **CELLS_MEASUREMENT_HEADERS,
             "Cell": st.column_config.TextColumn(
                 help="Which cell this row is; it cannot be changed here."),
             "Tags": st.column_config.TextColumn(
@@ -49522,6 +49523,28 @@ def cells_img(url, height, link="", video=False):
             f"{tag}</div>")
 
 
+# Measurements can be calibrated or uncalibrated. Keep the stored unit
+# on every value and describe both supported units in the display header.
+CELLS_MEASUREMENT_HEADERS = {
+    "Length": "Length (µm / px)",
+    "Relaxed": "Relaxed length (µm / px)",
+    "Contracted": "Contracted length (µm / px)",
+    "Shortening": "Shortening (µm / px)",
+    "Width": "Width (µm / px)",
+    "Area": "Area (µm² / px²)",
+}
+
+
+def cells_table_selected(key, names):
+    """Selection callback runs before the mode widget is instantiated."""
+    event = st.session_state.get(key) or {}
+    rows = event.get("selection", {}).get("rows", [])
+    if rows and 0 <= rows[0] < len(names):
+        st.session_state["_cells_table_generation"] = int(
+            st.session_state.get("_cells_table_generation", 0)) + 1
+        cells_open_card(names[rows[0]])
+
+
 def cells_gallery(catalog):
     """🗂 All cells: a card each (its picture, ID, date, cantilever and
     what is saved), or a table, searched and sorted; Open shows the cell
@@ -49633,39 +49656,34 @@ def cells_gallery(catalog):
                     "Contracted", "Shortening", "Width", "Area", "Analyses"]
         order = [c for c in priority if c in display] + [c for c in display
                  if c not in priority and not c.startswith("_")]
-        event = st.dataframe(
-            display, hide_index=True, height=560, **STRETCH, key="cells_table",
-            on_select="rerun", selection_mode="single-row",
+        table_key = f"cells_table_{s.get('_cells_table_generation', 0)}"
+        names = tuple(table["Cell"].astype(str))
+        st.caption("Click any cell row to open its video graphs and details. "
+                   "Measurements retain their saved units; shortening is a distance.")
+        st.dataframe(
+            display, hide_index=True, height=560, **STRETCH, key=table_key,
+            on_select=lambda: cells_table_selected(table_key, names),
+            selection_mode="single-row",
             column_order=order,
             column_config={
+                **CELLS_MEASUREMENT_HEADERS,
                 "Preview": st.column_config.ImageColumn("Preview", width="small"),
                 "_normal_share": None,
                 "Normality": st.column_config.TextColumn(
                     help="How many of the cell's measures scatter in the "
                          "ordinary way, from the newest Shapiro-Wilk run "
-                         "kept in it. Blank means none has been kept: "
-                         "keep one from 📊 Normality in 💓 Beat analysis "
-                         "when the recording is ready to report.")})
-        try:
-            rows = list(event.selection.rows or [])
-        except Exception:
-            rows = []
+                         "kept in it. Blank means none has been kept.")})
         t1, t2 = st.columns(2)
-        if rows and rows[0] < len(table):
-            cell = str(table.iloc[rows[0]]["Cell"])
-            if show_pics:
-                cover = cells_cover(db_card(cell), db_pictures([cell]).get(cell, []))
-                if cover:
-                    t1.image(cover.get("large") or cover["thumb"], width=180)
-            t1.button(f"Open {cell}", key="cellsb_table_open",
-                      type="primary", on_click=cells_open_card, args=(cell,),
-                      **STRETCH)
-        else:
-            t1.caption("Click a row to open its cell.")
+        # Accessible fallback for browsers where row selection is awkward.
+        chosen = t1.selectbox("Open cell", names, index=None,
+                              key="cells_table_open_choice")
+        t1.button("Open selected cell", key="cellsb_table_open",
+                  disabled=chosen is None, on_click=cells_open_card,
+                  args=(chosen,), **STRETCH)
         t2.download_button(
             "💾 This list (CSV)",
             table.drop(columns=["_normal_share"],
-                       errors="ignore").to_csv(index=False).encode("utf-8"),
+                       errors="ignore").rename(columns=CELLS_MEASUREMENT_HEADERS).to_csv(index=False).encode("utf-8"),
                            file_name="cells.csv", mime="text/csv",
                            key="cellsb_listcsv", **STRETCH)
         return
