@@ -2133,7 +2133,12 @@ def sharing_label(fit):
     return str(fit.get("model_label") or st.session_state.get("model_kind", ""))
 
 
-COMPRESSION_TYPES = ("Head-on", "Off-centre", "Edge-on", "Not recorded")
+COMPRESSION_TYPES = ("Head-on", "Off-centre", "Edge-on", "Not recorded", "No Loading (Control)")
+LOADING_TYPES = ("", *COMPRESSION_TYPES)
+
+def loading_options(current=""):
+    return list(dict.fromkeys([*LOADING_TYPES, str(current or "")]))
+
 
 # The lab's own table, column for column. This is the row that gets pasted
 # into the shared sheet, so its headers, its order and the way each number
@@ -21512,6 +21517,10 @@ def fit_cell_from_file(name, epsilon, force_N, height_um):
 
 def collection_frame(collection):
     """One row per cell: its ε, its fit and its numbers."""
+    fit_map = {}
+    if fitted is not None and not fitted.empty and "cell_id" in fitted:
+        ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
+        fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
     rows = []
     grouped = any(str(r.get("group", "") or "").strip()
                   for r in collection.values())
@@ -49146,18 +49155,39 @@ def cells_cover(card, pictures):
     return None
 
 
+CELL_AFM_FIELDS = {
+    "AFM Time-series Pre-Loading Median Force (nN)": "afm_pre_median_nn",
+    "Loading #1 (nN)": "afm_loading_1_nn",
+    "Post-Loading Median Force (nN)": "afm_post_median_nn",
+    "Loading #2 (nN)": "afm_loading_2_nn",
+    "Height (µm)": "afm_height_um",
+}
+CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
+               "Young's Modulus Ec (kPa)": "Ec_kPa",
+               "Young's Modulus En (kPa)": "En_kPa"}
+CELL_LIBRARY_ORDER = ["Preview", "Name", "Cell", "Date", "Relaxed", "Contracted",
+                      "Width", "Area", "Cantilever", "Cell type", "Type of Loading",
+                      *CELL_AFM_FIELDS, *CELL_MODULI]
+
+
+def cells_library_order(frame):
+    return [c for c in CELL_LIBRARY_ORDER if c in frame] + [
+        c for c in frame if c not in CELL_LIBRARY_ORDER and not c.startswith("_")]
+
+
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", "Sample", "Condition", "Tags", "Notes",
+                 "Cell type", "Type of Loading", "Sample", "Condition", "Tags", "Notes",
                  "Analyses", "Normality", "_normal_share"]
 CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
+CELLS_COLUMNS += list(CELL_AFM_FIELDS) + list(CELL_MODULI)
 CELLS_COLUMNS += ["Saved", "Last saved", "Analysed by", "_card"]
 
 
 # What can be changed from the list, and the card field each writes to.
 CELLS_EDITABLE = {"Name": "name", "Date": "date", "Cantilever": "cantilever",
-                  "k (N/m)": "k", "Cell type": "cell_type",
+                  "k (N/m)": "k", "Cell type": "cell_type", "Type of Loading": "loading_type",
                   "Sample": "sample", "Condition": "condition",
-                  "Tags": "tags", "Notes": "notes"}
+                  "Tags": "tags", "Notes": "notes", **CELL_AFM_FIELDS}
 
 
 def cells_edit_table(table):
@@ -49191,6 +49221,7 @@ def cells_edit_table(table):
             "Update onedrive_store.py and it will keep them.", icon="⚠")
     after = st.data_editor(
         before, hide_index=True, **STRETCH, key="cells_editor",
+        column_order=cells_library_order(before),
         disabled=locked, num_rows="fixed",
         column_config={
             **CELLS_MEASUREMENT_HEADERS,
@@ -49200,6 +49231,7 @@ def cells_edit_table(table):
                 help="Anything you want to find them by later: "
                      "treated, discard, redo, paper figure 2…"),
             "Notes": st.column_config.TextColumn(width="large"),
+            "Type of Loading": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*LOADING_TYPES, *before["Type of Loading"].astype(str).tolist()]))),
             "k (N/m)": st.column_config.TextColumn(
                 help="Typed as text so an empty one stays empty.")})
     changed = cells_changes(before, after)
@@ -49424,10 +49456,20 @@ def cells_catalog():
             vals[vlabel] = ("" if v is None else
                             aa.AutoCellAnalysis.pm(v, vsd, vfmt,
                                                    vunit or ""))
+        afm = {label: str(card.get(field) or "") for label, field in CELL_AFM_FIELDS.items()}
+        fit = fit_map.get(cell, {})
+        if not afm["Height (µm)"]:
+            height = pd.to_numeric(fit.get("cell_height_um"), errors="coerce")
+            if pd.notna(height):
+                afm["Height (µm)"] = f"{height:.6g}"
+        for label, field in CELL_MODULI.items():
+            value = pd.to_numeric(fit.get(field), errors="coerce")
+            afm[label] = f"{value:.6g}" if pd.notna(value) else ""
         rows.append({
-            "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
+            **afm, "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
+            "Type of Loading": str(card.get("loading_type") or ""),
             "Sample": str(card.get("sample") or ""),
             "Condition": str(card.get("condition") or ""),
             "Tags": str(card.get("tags") or ""),
@@ -49536,6 +49578,7 @@ CELLS_MEASUREMENT_HEADERS = {
     "Shortening": "Shortening (µm / px)",
     "Width": "Width (µm / px)",
     "Area": "Area (µm² / px²)",
+    "Cell type": "Type",
 }
 
 
@@ -49621,7 +49664,8 @@ def cells_gallery(catalog):
                    "straight in the table, for as many cells as you "
                    "like at once, then save them together. Only in "
                    "📋 Table.")
-    shown = catalog
+    loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
+    shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
     find = str(s.get("cells_find") or "").strip().lower()
     if find:
         text = shown.drop(columns=["_card", "_normal_share"],
@@ -49656,12 +49700,19 @@ def cells_gallery(catalog):
                 cover = cells_cover(db_card(cell), pictures.get(cell, []))
                 thumbs[cell] = cover.get("thumb") if cover else None
             display.insert(0, "Preview", display["Cell"].map(thumbs))
-        priority = ["Preview", "Cell", "Name", "Date", "Length", "Relaxed",
-                    "Contracted", "Shortening", "Width", "Area", "Analyses"]
-        order = [c for c in priority if c in display] + [c for c in display
-                 if c not in priority and not c.startswith("_")]
+        if "Preview" not in display:
+            display.insert(0, "Preview", None)
+        order = cells_library_order(display)
         table_key = f"cells_table_{s.get('_cells_table_generation', 0)}"
         names = tuple(table["Cell"].astype(str))
+        # Accessible fallback for browsers where row selection is awkward.
+        def open_choice():
+            chosen = s.get("cells_table_open_choice")
+            if chosen in names:
+                cells_open_card(chosen)
+        st.selectbox("Open cell directly", names, index=None,
+                     key="cells_table_open_choice", on_change=open_choice,
+                     placeholder="Choose a cell to open immediately")
         st.caption("Click any cell row to open its video graphs and details. "
                    "Measurements retain their saved units; shortening is a distance.")
         st.dataframe(
@@ -49671,23 +49722,19 @@ def cells_gallery(catalog):
             column_order=order,
             column_config={
                 **CELLS_MEASUREMENT_HEADERS,
-                "Preview": st.column_config.ImageColumn("Preview", width="small"),
+                "Preview": st.column_config.ImageColumn("Preview", width="small", pinned=True),
+                "Name": st.column_config.TextColumn("Name", pinned=True),
+                "Cell": st.column_config.TextColumn("Cell", pinned=True),
+                "Date": st.column_config.TextColumn("Date", pinned=True),
                 "_normal_share": None,
                 "Normality": st.column_config.TextColumn(
                     help="How many of the cell's measures scatter in the "
                          "ordinary way, from the newest Shapiro-Wilk run "
                          "kept in it. Blank means none has been kept.")})
-        t1, t2 = st.columns(2)
-        # Accessible fallback for browsers where row selection is awkward.
-        chosen = t1.selectbox("Open cell", names, index=None,
-                              key="cells_table_open_choice")
-        t1.button("Open selected cell", key="cellsb_table_open",
-                  disabled=chosen is None, on_click=cells_open_card,
-                  args=(chosen,), **STRETCH)
-        t2.download_button(
+        st.download_button(
             "💾 This list (CSV)",
             table.drop(columns=["_normal_share"],
-                       errors="ignore").rename(columns=CELLS_MEASUREMENT_HEADERS).to_csv(index=False).encode("utf-8"),
+                       errors="ignore").reindex(columns=cells_library_order(table)).rename(columns=CELLS_MEASUREMENT_HEADERS).to_csv(index=False).encode("utf-8"),
                            file_name="cells.csv", mime="text/csv",
                            key="cellsb_listcsv", **STRETCH)
         return
@@ -49770,11 +49817,13 @@ def cells_card_box(store, cell, open_it=None):
                 "cantilever": card.get("cantilever") or "",
                 "k": card.get("k") or row.get("k (N/m)") or "",
                 "cell_type": card.get("cell_type") or "",
+                "loading_type": card.get("loading_type") or "",
                 "sample": card.get("sample") or "",
                 "condition": card.get("condition") or "",
                 "notes": card.get("notes") or "",
                 "cover": card.get("cover") or "",
                 "video": card.get("video") or ""}
+    defaults.update({field: card.get(field) or "" for field in CELL_AFM_FIELDS.values()})
     for name, value in defaults.items():
         s.setdefault(key(name), str(value))
     filled = any(str(card.get(f) or "").strip() for f in defaults
@@ -49807,7 +49856,12 @@ def cells_card_box(store, cell, open_it=None):
         b3.text_input("Condition", key=key("condition"),
                       placeholder="control, drug, stretched…",
                       help="What 📊 Across cells can group the cells by.")
+        st.selectbox("Type of Loading", loading_options(s.get(key("loading_type"))), key=key("loading_type"))
         st.text_area("Notes", key=key("notes"), height=70)
+        st.markdown("**AFM measurements**")
+        st.caption("Enter measured forces in nN and height in µm; leave unknown values blank.")
+        for label, field in CELL_AFM_FIELDS.items():
+            st.text_input(label, key=key(field))
         names = [p["name"] for p in pictures]
         videos = [p["name"] for p in pictures if p["kind"] == "video"]
         d1, d2 = st.columns(2)
@@ -51688,6 +51742,8 @@ def cells_one(store, items):
     opened again on its tab), its fitted moduli and its raw files; more of
     each added here or from any tab. -> the cell ('' for none)."""
     s = st.session_state
+    st.button("← Back to Cell Library", key="cells_back_library",
+              on_click=lambda: s.update(cells_mode=CELLS_MODES[0]))
     p1, p3 = st.columns([3, 1.2], vertical_alignment="bottom")
     with p1:
         cell = db_cell_picker("cells")
@@ -51881,6 +51937,8 @@ def cells_experiment_notebook(store):
                 a, b = st.columns(2)
                 typ = a.text_input("Cell type", value=str(row.get("cell_type", "")))
                 condition = b.text_input("Condition / treatment", value=str(row.get("condition", "")))
+                opts = loading_options(row.get("loading_type", ""))
+                loading = st.selectbox("Type of Loading", opts, index=opts.index(str(row.get("loading_type") or "")))
                 ck = a.text_input("Spring constant (N/m)", value=str(row.get("k", "")))
                 cp = b.text_input("Cantilever / probe", value=str(row.get("cantilever", "")))
                 cn = st.text_area("Cell observations, protocol and planned file names", value=str(row.get("notes", "")), height=180)
@@ -51892,7 +51950,7 @@ def cells_experiment_notebook(store):
                     current = store.load_cell_info(cell)
                     if current is None:
                         raise ValueError("Could not read the current cell card; no changes saved.")
-                    current.update(name=name, cell_type=typ, condition=condition, k=ck, cantilever=cp, notes=cn)
+                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn)
                     store.save_cell_info(current)
                     db_cards(refresh=True)
                     st.success("Cell notes saved.")
@@ -51906,6 +51964,7 @@ def cells_experiment_notebook(store):
             a, b = st.columns(2)
             typ = a.text_input("Cell type")
             condition = b.text_input("Condition / treatment")
+            loading = st.selectbox("Type of Loading", LOADING_TYPES)
             ck = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
             cp = b.text_input("Cantilever / probe", value=record.get("probe", ""))
             cn = st.text_area("Cell observations and protocol", height=160)
@@ -51920,7 +51979,7 @@ def cells_experiment_notebook(store):
                     raise ValueError("Spring constant must be positive and finite.")
                 if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
                     raise ValueError("That cell ID already exists; choose a unique ID.")
-                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
+                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
                 db_cards(refresh=True)
                 st.rerun()
             except Exception as exc:
