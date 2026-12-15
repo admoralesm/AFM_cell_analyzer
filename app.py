@@ -10642,7 +10642,7 @@ def stage_correct_controls(frame_no):
     result, held = stage_result()
     row = stage_row(result, frame_no)
     if result is None:
-        st.info("Run the tracking first (🎯 Fiducial tracking, below).",
+        st.info("Run the tracking first (🎯 Automatic tracking, below).",
                 icon="ℹ️")
         return
     if row is None or int(frame_no) <= int(result["frames"][0]):
@@ -10986,7 +10986,7 @@ def video_stage(path, details):
             st.image(painted, **STRETCH)
             if mode != STAGE_LOOK:
                 st.caption("Clicking needs streamlit-drawable-canvas; the "
-                           "fiducials can be typed on 🎯 Fiducial tracking.")
+                           "fiducials can be typed on 🎯 Automatic tracking.")
         st.caption(f"Frame {int(frame_no)} of {last} · "
                    f"t = {ct.format_time(int(frame_no) / fps)}"
                    + ("" if box[2] - box[0] == frame.shape[1]
@@ -30772,6 +30772,7 @@ with tab_motion:
 
         if not motion_ok or not details:
             st.button("▶️ Run Automatic Analysis", key="au_no_video", disabled=True, **STRETCH)
+            st.button("▶️ Start Automatic Tracking", key="mt_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
             auto_run_slot = st.container()
@@ -30787,13 +30788,16 @@ with tab_motion:
             with st.expander("📈 Plot options (every plot on this tab)"):
                 video_plot_controls()
             (motion_auto_tab, motion_track_tab, motion_clip_tab) = st.tabs(
-                ["🤖 Automatic analysis", "🎯 Fiducial tracking",
+                ["🤖 Automatic analysis", "🎯 Automatic tracking",
                  "✂️ Clip the video"])
             with motion_clip_tab:
                 motion_clip_panel(motion_path, details)
             with motion_auto_tab:
                 auto_panel(motion_path, details, run_slot=auto_run_slot)
             with motion_track_tab:
+                st.subheader("Automatic tracking · four fiducial points")
+                st.caption("Mark four points using Cell definition → Four points in the video viewer above, then start tracking. Review the range and settings below before running.")
+                tracking_launch = st.container()
 
                 # ---- 1 · where it starts, and the corners -----------------
                 start_frame = int(clamp_int(
@@ -30974,7 +30978,7 @@ with tab_motion:
                                 else f"▶️ Track the four corners with "
                                      f"{len(corrections)} correction"
                                      f"{'' if len(corrections) == 1 else 's'}")
-                    if st.button(go_label, key="mt_go",
+                    if tracking_launch.button("▶️ Start Automatic Tracking", key="mt_go",
                                  disabled=not ready, type="primary", **STRETCH):
                         motion_track(motion_path, frame_bgr, markers,
                                      start_frame, end_frame, area_anchored,
@@ -49440,7 +49444,7 @@ def cells_catalog():
     return frame
 
 
-CELLS_MODES = ("🗂 All cells", "🧫 One cell")
+CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment")
 # a cell's pictures shown at first in its own view (then: Show all)
 CELLS_PICTURES_SHOWN = 12
 CELLS_NO_PICTURE = (
@@ -51809,6 +51813,54 @@ def cells_read_again():
         s.pop(key, None)
 
 
+def cells_experiment_notebook(store):
+    """Create notebook-first cell records using the existing OneDrive schema."""
+    s = st.session_state
+    st.subheader("New experiment")
+    st.caption("Record a cell now, even without a video. Add its files and analyses later from its cell page. Use the same experiment ID for related cells.")
+    if s.get("_db_read_error"):
+        st.warning("Refresh the cell library successfully before creating records, to avoid overwriting an existing cell.")
+        return
+    with st.form("experiment_notebook", clear_on_submit=False):
+        a, b = st.columns(2)
+        experiment = a.text_input("Experiment / sample ID", key="nb_experiment")
+        date = b.date_input("Experiment date", key="nb_date")
+        cell = a.text_input("Unique cell ID", key="nb_cell")
+        cell_type = b.text_input("Cell type", key="nb_type")
+        condition = a.text_input("Condition / treatment", key="nb_condition")
+        cantilever = b.text_input("Cantilever / probe", key="nb_probe")
+        k = a.text_input("Spring constant (N/m)", key="nb_k")
+        name = b.text_input("Cell title (optional)", key="nb_name")
+        notes = st.text_area("Laboratory notebook", height=240, key="nb_notes", placeholder="Objective, protocol, observations, compression settings, unexpected events…")
+        files = st.text_area("Planned file names / recording details", key="nb_files", placeholder="Video before contact, video after compression, AFM force curve…")
+        save = st.form_submit_button("Save notebook and create cell", type="primary", **STRETCH)
+    if save:
+        cell = cell.strip()
+        if not cell or not experiment.strip():
+            st.error("Enter an experiment ID and a unique cell ID.")
+        elif onedrive_store.safe_name(cell) != cell:
+            st.error("Use a cell ID without OneDrive-reserved characters or trailing dots.")
+        else:
+            try:
+                if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+                    raise ValueError("Spring constant must be positive and finite.")
+                existing = store.cell_names()
+                if any(onedrive_store.safe_name(str(x)).casefold() == cell.casefold() for x in existing) or store.load_cell_info(cell) is not None:
+                    st.error("That cell ID already exists. Open it from All cells to edit its notebook or attach files.")
+                    return
+                store.save_cell_info(dict(cell=cell, name=name, date=str(date), sample=experiment.strip(), cell_type=cell_type, condition=condition, cantilever=cantilever, k=k, notes=notes + ("\n\nPlanned files / recording details:\n" + files if files.strip() else "")))
+                db_items(refresh=True)
+                db_cards(refresh=True)
+                s["_nb_saved_cell"] = cell
+                st.success(f"Notebook saved to OneDrive: {cell}")
+            except Exception as exc:
+                st.error(f"Could not create notebook: {exc}")
+    if s.get("_nb_saved_cell"):
+        saved = s["_nb_saved_cell"]
+        st.button(f"Open {saved} · add files or review results", key="nb_open", on_click=cells_open_card, args=(saved,), **STRETCH)
+    st.caption("Existing notebooks are editable in the cell's card. Attach recordings using its existing file and picture controls. Unsaved form entries are not a durable notebook.")
+
+
 def cells_tab():
     s = st.session_state
     h1, h2 = st.columns([3, 1.3], vertical_alignment="center")
@@ -51860,6 +51912,9 @@ def cells_tab():
                        "which saved figures in a folder of its own. This "
                        "walks the cells' folders and puts whatever it "
                        "finds back in the list.")
+    if s["cells_mode"] == CELLS_MODES[2]:
+        cells_experiment_notebook(store)
+        return
     items = db_items()
     if s["cells_mode"] == CELLS_MODES[0]:
         with st.container(border=True):
