@@ -55,9 +55,12 @@ import json
 import mimetypes
 import re
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_ITEMS_WRITE_LOCK = threading.RLock()
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 LOGIN = "https://login.microsoftonline.com"
@@ -236,7 +239,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 7
+STORE_VERSION = 8
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -849,7 +852,10 @@ class OneDriveStore:
     def _write_files(self, folder, files):
         """``files`` (a path inside ``folder`` → its content) into it, its
         sub-folders made as needed."""
+        from concurrent.futures import ThreadPoolExecutor
+
         made = {"": folder}
+        jobs = []
         for rel in sorted(files):
             parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
             where = ""
@@ -858,7 +864,26 @@ class OneDriveStore:
                 if sub not in made:
                     made[sub] = self.ensure_folder(part, made[where])
                 where = sub
-            self.upload(made[where], parts[-1], files[rel])
+            jobs.append((made[where], parts[-1], files[rel]))
+        # Only independent small files overlap. Large uploads remain serial
+        # and the metadata/index is written only after all uploads succeed.
+        targets = [(folder.casefold(), name.casefold()) for folder, name, _ in jobs]
+        if (len(jobs) < 2 or len(set(targets)) != len(targets)
+                or any(not isinstance(data, (str, bytes)) or
+                       len(data.encode("utf-8") if isinstance(data, str) else data)
+                       > SIMPLE_UPLOAD_LIMIT for _, _, data in jobs)):
+            for job in jobs:
+                self.upload(*job)
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        self.token()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # Submit in pairs so a failed upload does not queue the rest.
+            for start in range(0, len(jobs), 2):
+                pending = [pool.submit(self.upload, *job)
+                           for job in jobs[start:start + 2]]
+                for future in pending:
+                    future.result()
 
     def load_stack(self, stack_id):
         """An analysis's record (analysis.json), or None if it is not there."""
@@ -1227,15 +1252,16 @@ class OneDriveStore:
         """Add or replace one analysis's line."""
         import pandas as pd
 
-        frame = self.load_items_index()
-        row = self.item_row(record)
-        if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
-            same = ((frame["item_id"].astype(str) == str(row["item_id"]))
-                    & (frame["cell"].astype(str) == str(row["cell"]))
-                    & (frame["kind"].astype(str) == str(row["kind"])))
-            frame = frame[~same]
-        frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
-        return self._put_items_index(frame)
+        with _ITEMS_WRITE_LOCK:
+            frame = self.load_items_index()
+            row = self.item_row(record)
+            if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+                same = ((frame["item_id"].astype(str) == str(row["item_id"]))
+                        & (frame["cell"].astype(str) == str(row["cell"]))
+                        & (frame["kind"].astype(str) == str(row["kind"])))
+                frame = frame[~same]
+            frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
+            return self._put_items_index(frame)
 
     def _children(self, path):
         try:
@@ -1495,16 +1521,16 @@ class OneDriveStore:
             self.upload(folder, safe_name(name), content)
         return folder
 
-    def cell_names(self):
+    def cell_names(self, items=None, cards=None):
         """Every cell with anything saved or a card: from the analyses'
         index, the cards' and the fitted cells' one, sorted."""
         names = set()
         try:
-            cards = self.load_cells_index()
+            cards = self.load_cells_index() if cards is None else cards
             names |= {str(c) for c in cards.get("cell", []) if str(c).strip()}
         except Exception:
             pass
-        frame = self.load_items_index()
+        frame = self.load_items_index() if items is None else items
         if "cell" in frame.columns:
             names |= {str(c) for c in frame["cell"].dropna() if str(c).strip()}
         # every cell's folder too: a cell is there even when a list missed it
