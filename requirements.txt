@@ -11,7 +11,8 @@ google-auth-oauthlib
 google-auth-httplib2
 google-api-python-client
 gspread
-scikit-learn
+# scikit-learn was listed but is imported nowhere in this app: it cost
+# an install on every container boot and ~66 MB if anything had loaded it.
 # Clicking the tracking markers onto the video frame (Cell motion tab).
 # The tab still works without it, from typed coordinates.
 streamlit-drawable-canvas>=0.9
