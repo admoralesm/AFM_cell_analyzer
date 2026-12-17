@@ -11767,6 +11767,84 @@ def _od_item_files(self, cell, kind, item_id):
     return sorted(out)
 
 
+def _od_pictures_plain(self, cells):
+    """
+    Each cell's photos and videos listed one folder at a time -> the
+    same shape cell_pictures returns, with no thumbnails in it.
+
+    cell_pictures asks for twenty folders at once with $batch, and each
+    sub-request carries $expand=thumbnails. A sub-request that Graph
+    will not accept comes back as a status that is not 200, and those
+    are skipped without a word: the answer is then an empty list, which
+    looks exactly like a cell with no pictures. This asks plainly
+    instead, one GET per folder, with nothing expanded, so the files
+    are at least found. Their thumbnails are made by cells_local_thumb.
+    """
+    root = "/".join(part for part in (
+        str(self.root_folder or "").strip("/"), "cells") if part)
+    out = {}
+    for cell in cells:
+        base = f"{root}/{onedrive_store.safe_name(cell)}"
+        found = []
+        for folder in ("", "Files", "Pictures"):
+            path = "/".join(part for part in (base, folder) if part)
+            for item in self._children(path):
+                kind = onedrive_store.picture_kind(item.get("name"))
+                if "file" not in item or kind is None:
+                    continue
+                found.append({
+                    "name": item.get("name", ""), "kind": kind,
+                    "thumb": "", "large": "",
+                    "url": item.get("webUrl", ""),
+                    "size": item.get("size", 0), "folder": folder})
+        out[cell] = found
+    return out
+
+
+OD_PICTURES_PLAIN_FOR = 12          # cells to re-ask for, at most
+
+
+def od_teach_pictures(cls):
+    """
+    cell_pictures given a second way of asking.
+
+    Only used when the first way answers nothing at all for every cell
+    it was asked about, which is what a $batch that Graph is refusing
+    looks like, or when it raises. A library that really is empty costs
+    one round of this per cache window; a library whose pictures were
+    invisible gets them back.
+    """
+    first = getattr(cls, "cell_pictures", None)
+    if first is None or getattr(first, "_afm_plain_too", False):
+        return
+
+    def cell_pictures(self, cells):
+        cells = list(cells)
+        why = None
+        try:
+            found = dict(first(self, cells) or {})
+        except Exception as exc:
+            found, why = {}, exc
+        if any(found.get(cell) for cell in cells):
+            return found
+        try:
+            plain = _od_pictures_plain(self, cells[:OD_PICTURES_PLAIN_FOR])
+        except Exception:
+            plain = {}
+        if any(plain.values()):
+            st.session_state["_db_pics_plain"] = True
+            found.update(plain)
+        elif why is not None:
+            raise why               # nothing either way: say what went wrong
+        return {cell: found.get(cell, []) for cell in cells}
+
+    cell_pictures._afm_plain_too = True
+    try:
+        cls.cell_pictures = cell_pictures
+    except Exception:
+        pass
+
+
 # what this app.py needs of the store, and what to bind when it is absent
 OD_TEACH = {"move_item": _od_move_item, "_merge_into": _od_merge_into,
             "merge_cells": _od_merge_cells, "delete_item": _od_delete_item,
@@ -11782,6 +11860,7 @@ def od_teach_store(cls):
     """An older onedrive_store.py given what this app.py needs: the few
     methods added since, and the columns they write. -> what is still
     missing (nothing, normally)."""
+    od_teach_pictures(cls)
     for name, how in OD_TEACH.items():
         if not hasattr(cls, name):
             try:
@@ -49452,13 +49531,18 @@ CELLS_PER_PAGE = 24
 def cells_cover(card, pictures):
     """The picture a cell is shown with: the one its card names, else its
     first photo, else its first video's frame. None without one."""
+    def showable(picture):
+        # a photo can always be shown, from its own bytes if need be; a
+        # video can only be shown as the frame OneDrive made for it
+        return bool(picture.get("thumb")) or picture.get("kind") == "image"
+
     named = str(card.get("cover") or "")
     for picture in pictures:
-        if named and picture["name"] == named and picture.get("thumb"):
+        if named and picture["name"] == named and showable(picture):
             return picture
     for kind in ("image", "video"):
         for picture in pictures:
-            if picture["kind"] == kind and picture.get("thumb"):
+            if picture["kind"] == kind and showable(picture):
                 return picture
     return None
 
@@ -50211,12 +50295,17 @@ def cells_gallery(catalog):
                             key="cells_thumb_page") if show_pics else 1
         display = table.copy()
         if show_pics:
+            cells_thumb_budget(reset=True)
             names = list(table["Cell"].iloc[(page-1)*page_size:page*page_size])
             pictures = db_pictures(names)
+            if s.get("_db_pics_error"):
+                st.caption("⚠️ The pictures could not be read from "
+                           f"OneDrive: {s['_db_pics_error'][:160]}")
             thumbs = {}
             for cell in names:
                 cover = cells_cover(db_card(cell), pictures.get(cell, []))
-                thumbs[cell] = cover.get("thumb") if cover else None
+                thumbs[cell] = (cells_picture_src(cell, cover, 80)
+                                if cover else None) or None
             display.insert(0, "Preview", display["Cell"].map(thumbs))
         if "Preview" not in display:
             display.insert(0, "Preview", None)
@@ -50249,6 +50338,7 @@ def cells_gallery(catalog):
     many = int(s.get("_cells_many", CELLS_PER_PAGE) or CELLS_PER_PAGE)
     page = shown.head(many)
     pictures = db_pictures(list(page["Cell"]))
+    cells_thumb_budget(reset=True)
     if s.get("_db_pics_error"):
         st.caption(f"⚠️ The pictures could not be read: "
                    f"{s['_db_pics_error'][:160]}")
@@ -50260,10 +50350,10 @@ def cells_gallery(catalog):
             mine = pictures.get(cell, [])
             with col.container(border=True):
                 cover = cells_cover(db_card(cell), mine)
+                csrc = cells_picture_src(cell, cover, 150) if cover else ""
                 st.markdown(
-                    cells_img(cover.get("large") or cover["thumb"], 150,
-                              video=cover["kind"] == "video")
-                    if cover else CELLS_NO_PICTURE.format(h=150),
+                    cells_img(csrc, 150, video=cover["kind"] == "video")
+                    if csrc else CELLS_NO_PICTURE.format(h=150),
                     unsafe_allow_html=True)
                 st.markdown(f"**{cells_md(cell)}**" + (
                     "  \n<span style='font-size:0.85rem;opacity:0.75'>"
@@ -50649,6 +50739,102 @@ def cells_picture_bytes(cell, picture):
     return data
 
 
+def cells_local_thumb(cell, picture, height=170):
+    """
+    A thumbnail made here, for a picture OneDrive has not made one for
+    -> a data: URI that goes straight into cells_img, or None.
+
+    Everything that shows a cell's pictures was keyed on the thumbnail
+    OneDrive builds: the tiles, the card in 🗂 All cells, the Preview
+    column, 🖼 Pictures side by side, and cells_cover, which picks the
+    cover and would not pick a picture without one. OneDrive builds them
+    in the background and not for every format or size, so while they
+    were missing a cell with perfectly good photos showed as having
+    none at all. The file is read and scaled here instead.
+
+    Only ever reached when the thumbnail is missing, only for the
+    pictures on screen, and cached, so the usual case costs nothing.
+    """
+    if picture.get("kind") != "image":
+        return None                  # a video's frame is OneDrive's to make
+    s = st.session_state
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""), int(height))
+    kept = s.setdefault("_cells_localthumb", {})
+    if key in kept:
+        return kept[key]
+    made = None
+    data = cells_picture_bytes(cell, picture)
+    if data:
+        try:
+            import base64
+
+            import cv2
+            import numpy as np
+
+            image = cv2.imdecode(np.frombuffer(data, np.uint8),
+                                 cv2.IMREAD_COLOR)
+            if image is not None and image.size:
+                h, w = image.shape[:2]
+                scale = min(1.0, (int(height) * 2) / max(1, h))
+                if scale < 1.0:
+                    image = cv2.resize(
+                        image, (max(1, int(w * scale)),
+                                max(1, int(h * scale))),
+                        interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", image,
+                                       [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok:
+                    made = ("data:image/jpeg;base64,"
+                            + base64.b64encode(buf.tobytes()).decode("ascii"))
+        except Exception:
+            made = None
+    while len(kept) >= CELLS_PICTURE_KEPT:
+        kept.pop(next(iter(kept)))
+    kept[key] = made
+    return made
+
+
+CELLS_THUMBS_PER_RUN = 8            # how many to make in one go
+
+
+def cells_thumb_budget(reset=False):
+    """
+    How many thumbnails may still be made in this run.
+
+    Making one means reading the whole file, so a page of two dozen
+    cells that OneDrive has no thumbnails for would fetch two dozen
+    images before the list appeared. A few are made each run and the
+    rest on the runs after, from the cache, so the page is never held
+    up. Each one made is kept for the session, so a page settles after
+    a few interactions and then costs nothing.
+    """
+    s = st.session_state
+    if reset:
+        s["_cells_thumb_left"] = CELLS_THUMBS_PER_RUN
+    return int(s.get("_cells_thumb_left", CELLS_THUMBS_PER_RUN) or 0)
+
+
+def cells_picture_src(cell, picture, height=170, make=True):
+    """Where to show a picture from: OneDrive's thumbnail, else one made
+    here. '' when it cannot be shown at all."""
+    ready = picture.get("large") or picture.get("thumb")
+    if ready:
+        return ready
+    if not make:
+        return ""
+    s = st.session_state
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""), int(height))
+    # one already made costs nothing and is never rationed
+    if key in s.get("_cells_localthumb", {}):
+        return s["_cells_localthumb"][key] or ""
+    if cells_thumb_budget() <= 0:
+        return ""
+    s["_cells_thumb_left"] = cells_thumb_budget() - 1
+    return cells_local_thumb(cell, picture, height) or ""
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -50661,9 +50847,25 @@ def cells_pictures_box(cell):
                  help="Read the cell's pictures again, thumbnails and all."):
         s.pop("_cells_picbytes", None)
         pictures = db_pictures([cell], refresh=True).get(cell, [])
+    if s.get("_db_pics_error"):
+        st.caption("⚠️ The pictures could not be read from OneDrive: "
+                   f"{s['_db_pics_error'][:200]}")
     if not pictures:
-        st.caption("No photos or videos yet: add microscope photos or the "
-                   "cell's video below.")
+        st.caption(
+            "No photos or videos found. OneDrive was asked for the image "
+            f"and video files in **{cell}**'s own folder, its **Files** "
+            "and its **Pictures** folder. If you have put pictures there "
+            "and they are not listed, press 🔄 above; if they still are "
+            "not, the names may have an extension the app does not count "
+            "as a picture.")
+    elif not any(pic.get("thumb") for pic in pictures):
+        st.caption(
+            f"OneDrive has not made thumbnails for these {len(pictures)} "
+            "file(s)"
+            + (", and would not list them the quick way either"
+               if st.session_state.get("_db_pics_plain") else "")
+            + ", so the app is showing the files themselves.")
+    cells_thumb_budget(reset=True)
     cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
     every = bool(s.get(f"_cells_allpics_{cell}"))
@@ -50674,23 +50876,16 @@ def cells_pictures_box(cell):
                                                shown[start:start + 4])):
             with col:
                 video = picture["kind"] == "video"
-                if picture.get("thumb"):
-                    st.markdown(cells_img(picture.get("large")
-                                          or picture["thumb"], 170,
+                src = cells_picture_src(cell, picture, 170)
+                if src:
+                    st.markdown(cells_img(src, 170,
                                           link=picture.get("url"),
                                           video=video),
                                 unsafe_allow_html=True)
                 else:
-                    raw_png = (None if video
-                               else cells_picture_bytes(cell, picture))
-                    if raw_png:
-                        st.image(raw_png, **STRETCH)
-                    else:
-                        st.markdown(CELLS_NO_PICTURE.format(h=170).replace(
-                            "no picture yet",
-                            "▶ no frame yet" if video
-                            else "could not be shown"),
-                            unsafe_allow_html=True)
+                    st.markdown(CELLS_NO_PICTURE.format(h=170).replace(
+                        "no picture yet", "▶ no frame yet" if video
+                        else "could not be shown"), unsafe_allow_html=True)
                 label = html.escape(("▶ " if video else "")
                                     + picture["name"])
                 url = str(picture.get("url") or "")
@@ -50714,7 +50909,7 @@ def cells_pictures_box(cell):
                               key=f"cellsp_cover_{cell}_{start + n}",
                               on_click=cells_set_cover,
                               args=(cell, picture["name"]),
-                              disabled=here or not picture.get("thumb"),
+                              disabled=here or not src,
                               **STRETCH,
                               help="The picture on the cell's card in 🗂 All "
                                    "cells." if here else
@@ -54551,11 +54746,11 @@ def tc_pictures(cells, labels):
                 st.selectbox("Which picture", names, key=pkey)
                 picture = next(p for p in pictures if p["name"] == s[pkey])
                 link = str(picture.get("url") or "")
-                if picture.get("thumb") or picture.get("large"):
+                big = int(s.get("tc_picsize") or 420)
+                tsrc = cells_picture_src(cell, picture, big)
+                if tsrc:
                     st.markdown(
-                        cells_img(picture.get("large") or picture["thumb"],
-                                  int(s.get("tc_picsize") or 420),
-                                  link=link or None,
+                        cells_img(tsrc, big, link=link or None,
                                   video=picture["kind"] == "video"),
                         unsafe_allow_html=True)
                     shown += 1
