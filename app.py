@@ -49589,6 +49589,79 @@ def cells_table_selected(key, names):
     st.session_state["_cells_selected_ids"] = [names[i] for i in rows if 0 <= i < len(names)]
 
 
+def cells_bulk_action(store, ids, action, experiment=None):
+    """Operate on explicit IDs only; never merge individual cell records."""
+    if action == "group":
+        if experiment not in store.load_experiments():
+            raise ValueError("Experiment no longer exists.")
+        cards = []
+        for cell in ids:
+            card = store.load_cell_info(cell)
+            if card is None:
+                raise ValueError(f"Cannot read {cell}'s card; no assignment made.")
+            cards.append(dict(card, sample=experiment))
+        store.save_many_cells(cards)
+        return
+    # Read indexes before moving any folders. Keep unrelated records intact.
+    indexes = [(store.load_cells_index(), "cell", lambda f: store.upload(store.root_folder, store.CELLS_INDEX, f.to_csv(index=False))),
+               (store.load_items_index(), "cell", store._put_items_index),
+               (store.load_index(), "cell_id", lambda f: store.upload(store.root_folder, store.INDEX_NAME, f.to_csv(index=False)))]
+    done, errors = [], []
+    for cell in ids:
+        path = f"{store.cells_folder()}/{onedrive_store.safe_name(cell)}"
+        try:
+            cells_bin(store, path)
+            done.append(cell)
+            store.__dict__.setdefault("_folders_seen", set()).discard(path)
+        except Exception as exc:
+            errors.append(f"{cell}: {exc}")
+    if done:
+        for frame, column, write in indexes:
+            if column in frame and frame[column].astype(str).isin(done).any():
+                try:
+                    write(frame[~frame[column].astype(str).isin(done)])
+                except Exception as exc:
+                    errors.append(f"Index cleanup ({column}): {exc}")
+        if st.session_state.get("db_cell") in done:
+            st.session_state["db_cell"] = ""
+    if errors:
+        raise RuntimeError(f"Moved {len(done)} cells to recycle bin. " + "; ".join(errors))
+
+
+def cells_bulk_controls(store, catalog, experiments):
+    s = st.session_state
+    pending = s.get("_afm_bulk_pending")
+    if not pending:
+        return
+    ids = [x for x in pending["ids"] if x in set(catalog["Cell"].astype(str))]
+    if not ids:
+        s.pop("_afm_bulk_pending", None)
+        return
+    with st.container(border=True):
+        st.write(f"Selected ({len(ids)}): " + ", ".join(ids))
+        action = pending["action"]
+        target = None
+        if action == "trash":
+            st.warning("Move these entire cell folders and their files to OneDrive's recycle bin?")
+        else:
+            target = st.selectbox("Assign to experiment", ["", *experiments], format_func=lambda x: experiments[x].get("title") or x if x else "Choose experiment", key="afm_bulk_target")
+            st.caption("Only experiment membership changes. Existing cell measurements and metadata are retained.")
+        a, b = st.columns(2)
+        if a.button("Confirm trash" if action == "trash" else "Assign cells", disabled=action == "group" and not target, key="afm_bulk_confirm"):
+            try:
+                cells_bulk_action(store, ids, action, target)
+                s["_cells_note"] = f"✅ Updated {len(ids)} cells."
+            except Exception as exc:
+                s["_cells_note"] = f"⚠️ {exc}"
+            s.pop("_afm_bulk_pending", None)
+            s["_afm_grid_generation"] = s.get("_afm_grid_generation", 0) + 1
+            cells_read_again()
+            st.rerun()
+        if b.button("Cancel", key="afm_bulk_cancel"):
+            s.pop("_afm_bulk_pending", None)
+            st.rerun()
+
+
 def cells_gallery(catalog):
     """🗂 All cells: a card each (its picture, ID, date, cantilever and
     what is saved), or a table, searched and sorted; Open shows the cell
@@ -49661,8 +49734,35 @@ def cells_gallery(catalog):
                    "straight in the table, for as many cells as you "
                    "like at once, then save them together. Only in "
                    "📋 Table.")
+    store = cell_store()
+    try:
+        if "_nb_experiments" not in s:
+            s["_nb_experiments"] = store.load_experiments()
+        experiments = s["_nb_experiments"]
+    except Exception as exc:
+        st.warning(f"Experiment list unavailable: {exc}")
+        experiments = {}
+    cells_bulk_controls(store, catalog, experiments)
     loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
     shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
+    grid_area, navigator = st.columns([4, 1.25], gap="medium")
+    samples = catalog["Sample"].fillna("").astype(str)
+    options = ["All cells", "Unassigned", *sorted(set(samples) - {""} | set(experiments))]
+    def experiment_label(x):
+        if x == "All cells": return f"All cells ({len(catalog)})"
+        if x == "Unassigned": return f"Unassigned ({int((samples == '').sum())})"
+        return f"{experiments.get(x, {}).get('title') or x} ({int((samples == x).sum())})"
+    with navigator.container(border=True):
+        st.markdown("**Experiments**")
+        if s.get("afm_experiment_filter") not in options:
+            s["afm_experiment_filter"] = "All cells"
+        exp_filter = st.radio("Filter experiment", options, format_func=experiment_label, key="afm_experiment_filter", label_visibility="collapsed")
+        if st.button("Refresh experiments", key="afm_exp_refresh"):
+            s.pop("_nb_experiments", None)
+            st.rerun()
+        st.caption("Create experiments in the Experiment Notebook.")
+    if exp_filter != "All cells":
+        shown = shown[shown["Sample"].fillna("").astype(str) == ("" if exp_filter == "Unassigned" else exp_filter)]
     find = str(s.get("cells_find") or "").strip().lower()
     if find:
         text = shown.drop(columns=["_card", "_normal_share"],
@@ -49700,10 +49800,17 @@ def cells_gallery(catalog):
         if "Preview" not in display:
             display.insert(0, "Preview", None)
         from cell_workspace import browse_grid
-        display["Experiment"] = display["Sample"].astype(str)
+        display["Experiment"] = display["Sample"].fillna("").astype(str).map(lambda x: experiments.get(x, {}).get("title") or x)
         order = cells_library_order(display)
-        event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
-                            key="afm_browse_grid")
+        with grid_area:
+            event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
+                                key=f"afm_browse_grid_{s.get('_afm_grid_generation', 0)}")
+        if isinstance(event, dict) and event.get("action") in ("trash", "group") and event.get("token") != s.get("_afm_grid_event"):
+            s["_afm_grid_event"] = event.get("token")
+            ids = sorted(set(map(str, event.get("cells", []))) & set(table["Cell"].astype(str)))
+            if ids:
+                s["_afm_bulk_pending"] = dict(action=event["action"], ids=ids)
+                st.rerun()
         if isinstance(event, dict) and event.get("action") == "open":
             cell = str(event.get("cell", ""))
             token = event.get("token")
@@ -51842,6 +51949,9 @@ def cells_one(store, items):
     with left.container(border=True):
         cells_files_panel(cell, files)
     with main:
+        st.markdown("#### Cell image and video data")
+        cells_at_a_glance(store, cell, card, mine)
+        cells_video_overview(cell, mine)
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
@@ -51849,9 +51959,6 @@ def cells_one(store, items):
         with st.expander("Saved figure tools and tests"):
             cells_figures(store, cell, rows)
             cells_tests_box(store, cell, rows)
-        with st.expander("Cell overview and video data"):
-            cells_video_overview(cell, mine)
-            cells_at_a_glance(store, cell, card, mine)
     cells_send_box(cell, rows, files)
     if not mine.empty and "analysed_by" in mine:
         names = sorted({str(v).strip() for v in mine["analysed_by"]
