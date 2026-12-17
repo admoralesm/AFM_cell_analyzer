@@ -551,6 +551,108 @@ def annotate(
     return out
 
 
+def _anchor_order(points, centre):
+    """The four points in a fixed order, going clockwise from the one
+    nearest the top-left of the picture.
+
+    The tracker compares a run against the run before it, so the order
+    has to come out the same every time, or point 1 becomes point 3 and
+    every length taken from the pair is nonsense.
+    """
+    points = [(float(x), float(y)) for x, y in points]
+    cx, cy = float(centre[0]), float(centre[1])
+    points.sort(key=lambda pt: np.arctan2(pt[1] - cy, pt[0] - cx))
+    first = min(range(len(points)), key=lambda i: points[i][0] + points[i][1])
+    return points[first:] + points[:first]
+
+
+def cell_anchor_points(frame_rgb, roi=None, inset=0.10, **detect):
+    """
+    Four points on the cell itself, found from its outline, for the
+    four-point tracker to follow.
+
+    The tracker wants four fiducial points and had no way to get them
+    but a person clicking on a drawing canvas. This finds them the way
+    the cell is measured everywhere else in this module: segment the
+    cell, take the area its outline encloses, and lay the smallest
+    rectangle that holds it over that outline.
+
+    The four points are the ends of that rectangle's two axes, not its
+    corners. A corner of the box around a rounded cell is out in the
+    background, where a tracking window has nothing of the cell to hold
+    on to; the axis ends are on the cell, at its longest and widest
+    points. So the long pair is the cell's length line, the same line
+    its height and width are read from, the short pair is its width,
+    and the quad the four make follows the area as the cell is
+    squashed. Two runs over one video give the same four points, which
+    is the part a hand cannot do.
+
+    ``inset`` pulls each point in towards the middle by that fraction
+    of the half-axis, so the window sits inside the membrane rather
+    than straddling it.
+
+    Returns a dict: ``found``, ``points`` (four (x, y) in frame pixels,
+    clockwise from the top-left), ``line`` (the two ends of the long
+    axis, not inset), ``length_px``, ``width_px``, ``angle``,
+    ``center``, ``area_px``; or ``found`` False with a ``reason``.
+    """
+    _require_cv2()
+    found = detect_cell(frame_rgb, roi=roi, **detect)
+    if not found.get("found"):
+        return {"found": False, "reason": found.get("reason", "no cell found")}
+    contour = np.asarray(found["contour"], dtype=np.float32)
+    if contour.size < 8:
+        return {"found": False, "reason": "outline too small"}
+
+    (cx, cy), (w, h), angle = cv2.minAreaRect(contour.reshape(-1, 1, 2))
+    if min(w, h) <= 1:
+        return {"found": False, "reason": "outline too thin"}
+    box = [(float(x), float(y))
+           for x, y in cv2.boxPoints(((cx, cy), (w, h), angle))]
+
+    # the midpoint of each side; the two short sides' midpoints are the
+    # ends of the long axis, and the two long sides' the ends of the short
+    mids, spans = [], []
+    for i in range(4):
+        a, b = box[i], box[(i + 1) % 4]
+        mids.append(((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0))
+        spans.append(float(np.hypot(b[0] - a[0], b[1] - a[1])))
+    short_side = 0 if spans[0] <= spans[1] else 1
+    long_ends = (mids[short_side], mids[short_side + 2])
+    short_ends = (mids[1 - short_side], mids[(1 - short_side) + 2])
+
+    inset = float(np.clip(inset, 0.0, 0.9))
+    pull = lambda pt: (pt[0] + (cx - pt[0]) * inset,
+                       pt[1] + (cy - pt[1]) * inset)
+    points = _anchor_order([pull(pt) for pt in (*long_ends, *short_ends)],
+                           (cx, cy))
+
+    return {
+        "found": True,
+        "points": points,
+        "line": long_ends,                       # the cell's full length
+        "length_px": float(max(w, h)),
+        "width_px": float(min(w, h)),
+        "angle": float(angle),
+        "center": (float(cx), float(cy)),
+        "area_px": float(found.get("area_px") or 0.0),
+        "inset": inset,
+        "detection": found,
+    }
+
+
+def cell_anchor_points_at(path, frame=0, roi=None, inset=0.10,
+                          enhance=None, **detect):
+    """cell_anchor_points on one frame of a video, read from the file."""
+    _require_cv2()
+    frame_rgb = read_frame(path, int(frame))
+    if frame_rgb is None:
+        return {"found": False, "reason": f"could not read frame {frame}"}
+    if enhance:
+        frame_rgb = enhance_frame(frame_rgb, **enhance)
+    return cell_anchor_points(frame_rgb, roi=roi, inset=inset, **detect)
+
+
 def manual_detection(frame_rgb, box_fraction):
     """
     Build a detection from a box the user drew instead of one found by code.
@@ -665,9 +767,15 @@ def track_cell(path, n_samples=60, roi=None, sensitivity=1.0, start=0, end=None,
 
     heights, widths, found, detections = [], [], [], []
     try:
+        next_index = None
         for index in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            index = int(index)
+            # Sequential decoding avoids repeated keyframe seeks for dense
+            # sampling. For sparse samples retain the original seek path.
+            if next_index != index:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = cap.read()
+            next_index = index + 1 if ok and frame is not None else None
             if not ok:
                 heights.append(np.nan)
                 widths.append(np.nan)
