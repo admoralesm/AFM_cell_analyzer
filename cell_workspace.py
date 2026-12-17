@@ -6,8 +6,8 @@ from plotly.offline import get_plotlyjs
 
 _grid = components.declare_component('afm_cell_grid', path=str(Path(__file__).parent / 'cell_grid'))
 
-def browse_grid(frame, key):
-    return _grid(rows=json.loads(frame.to_json(orient='records')), columns=list(frame.columns), key=key, default=None)
+def browse_grid(frame, key, admin=False):
+    return _grid(rows=json.loads(frame.to_json(orient='records')), columns=list(frame.columns), admin=admin, key=key, default=None)
 
 def floating_plots(cell, figures):
     def safe(value):
