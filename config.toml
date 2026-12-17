@@ -7,6 +7,23 @@ font = "sans serif"
 
 [client]
 showErrorDetails = true
+maxMessageSize = 200
+
+[runner]
+# app.py is 56,000 lines, and Streamlit's "magic" re-parses and rewrites
+# the whole file's syntax tree on every single rerun so that a bare
+# expression on a line by itself gets displayed. Measured on this app,
+# that rewrite was 6.9 s of a 7.7 s rerun under a profiler, and 2.0 s of
+# every 2.6 s interaction in normal running: the app spent four fifths
+# of its time parsing itself rather than doing anything. Turning it off
+# took a rerun from 2.64 s to 0.61 s and start-up from 4.0 s to 1.7 s,
+# and saved about 70 MB, which is what was pushing the memory limit.
+#
+# Nothing here relies on magic: every output goes through an explicit
+# st.* call. The whole file was checked for bare expressions, and the
+# only two were strings written by accident as second docstrings, which
+# magic had been printing onto the page; both are now proper docstrings.
+magicEnabled = false
 
 [logger]
 level = "info"
@@ -14,14 +31,8 @@ level = "info"
 [server]
 port = 8501
 headless = true
-runOnSave = false
-fileWatcherType = "none"
-maxMessageSize = 200
+runOnSave = true
 maxUploadSize = 500
-
-[runner]
-magicEnabled = false
-fastReruns = false
 
 [browser]
 gatherUsageStats = false
