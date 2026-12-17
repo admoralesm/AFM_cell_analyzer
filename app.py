@@ -807,7 +807,8 @@ st.set_page_config(
 )
 
 
-from afm_permissions import is_admin, require_admin, admin_panel
+from afm_permissions import (is_admin, require_admin, admin_panel,
+                             analysis_write)
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 # admin_panel() puts "Administrator access" in the sidebar, and the CSS
@@ -12355,8 +12356,12 @@ def cells_ensure_card(store, cell, **fields):
 def cells_save_name(cell, key):
     """💾 A cell's name, kept on its card at once (named while its video
     is being looked through, say)."""
-    require_admin()
     s = st.session_state
+    if not is_admin():
+        s["_cells_note"] = ("🔒 Not saved: administrator access had timed out. Unlock it in "
+            "**⚙️ Admin**, top right, then press save again — what "
+            "you typed is still on the page.")
+        return
     name = str(s.get(key) or "").strip()
     try:
         store = cell_store()
@@ -27257,6 +27262,71 @@ with st.sidebar:
 
 # ================================================================= header ==
 
+ADMIN_IDLE_MINUTES = 30
+
+
+def admin_needed(what="This"):
+    """
+    A line where an administrator-only control would be.
+
+    Most of them used to be hidden outright when the app was not
+    unlocked, so a control that was there a moment ago simply was not
+    any more. That reads as the feature breaking, not as a lock, and
+    there was nothing on screen to say otherwise.
+    """
+    st.caption(f"🔒 {what} needs administrator access: **⚙️ Admin**, top "
+               "right of the page.")
+
+
+def app_admin_key():
+    """
+    The administrator key from Secrets, and where it was found.
+
+    Streamlit Secrets is TOML, and in TOML everything written after a
+    [section] header belongs to that section until the next one. These
+    Secrets open with [onedrive] and the Google service account block, so
+    a key pasted at the bottom of the file lands *inside* the last
+    section: st.secrets["AFM_ADMIN_KEY"] never sees it and the app
+    reports no key, which is exactly what it looked like.
+
+    So it is looked for at the top level first and then inside every
+    section, and the name is matched ignoring case, with any stray spaces
+    or newlines from copying trimmed off. It works wherever it was put.
+
+    -> (key, where); key "" when there is none anywhere.
+    """
+    name = "afm_admin_key"
+    try:
+        secrets = st.secrets
+        tops = list(secrets.keys())
+    except Exception:
+        return "", ""
+
+    def pick(block):
+        try:
+            for key in list(block.keys()):
+                if str(key).strip().lower() == name:
+                    return str(block[key] or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    found = pick(secrets)
+    if found:
+        return found, "the top of Secrets"
+    for section in tops:
+        try:
+            block = secrets[section]
+        except Exception:
+            continue
+        if not hasattr(block, "keys"):
+            continue
+        found = pick(block)
+        if found:
+            return found, f"[{section}]"
+    return "", ""
+
+
 def app_owner_pw_field():
     """
     The OneDrive owner password, so the owner can sign in to another
@@ -27304,18 +27374,35 @@ def app_admin_box():
     import hmac
     import time
 
-    st.session_state["_od_pw_drawn"] = False
+    s = st.session_state
+    s["_od_pw_drawn"] = False
     on = is_admin()
+    if on:
+        # Sliding: every rerun, which is to say every interaction with
+        # the app, pushes the end out. The half hour is now half an hour
+        # of sitting idle rather than half an hour from unlocking, so it
+        # cannot lapse in the middle of a job and quietly take the save
+        # buttons and the upload boxes with it.
+        s["_afm_admin_until"] = time.monotonic() + ADMIN_IDLE_MINUTES * 60
+    elif s.pop("_afm_admin_until", None) is not None:
+        # it ran out just now: say so, or the controls vanish unexplained
+        try:
+            st.toast(f"🔒 Administrator access timed out after "
+                     f"{ADMIN_IDLE_MINUTES} minutes idle. Unlock it again "
+                     "in ⚙️ Admin, top right. Anything not yet saved is "
+                     "still on the page.", icon="🔒")
+        except Exception:
+            pass
+        s["_afm_admin_lapsed"] = True
     with st.popover("⚙️ Admin" + (" · unlocked" if on else ""),
                     **STRETCH,
                     help="Administrator access: the OneDrive the cells "
                          "are kept in, signing in again, and the "
                          "settings only the owner should change."):
         if on:
-            left = st.session_state.get("_afm_admin_until", 0) \
-                - time.monotonic()
-            st.success(f"Unlocked · {max(0, int(left // 60))} min left",
-                       icon="🔓")
+            st.success(f"Unlocked · stays on while you are working, "
+                       f"and locks after {ADMIN_IDLE_MINUTES} minutes "
+                       "idle", icon="🔓")
             st.caption(
                 "Administrator settings now show where they belong: the "
                 "OneDrive connection in 🗂 Cells, and the owner's own "
@@ -27326,22 +27413,33 @@ def app_admin_box():
                           st.session_state.pop("_afm_admin_until", None),
                           None)[1])
             return
+        if st.session_state.pop("_afm_admin_lapsed", False):
+            st.warning(f"Administrator access timed out after "
+                       f"{ADMIN_IDLE_MINUTES} minutes idle. Unlock it "
+                       "again below.", icon="🔒")
         st.caption(
             "Everyone can analyse and save new results. Administrator "
             "access is for the owner: changing the OneDrive the cells "
             "are kept in, signing in again, and anything that would "
             "touch what is already saved.")
-        try:
-            secret = str(st.secrets.get("AFM_ADMIN_KEY", ""))
-        except Exception:
-            secret = ""
+        secret, where = app_admin_key()
         if not secret:
             st.info(
                 "No administrator key is set, so there is nothing to "
                 "unlock. The owner adds `AFM_ADMIN_KEY = \"…\"` in "
-                "**⋮ → Settings → Secrets** and reboots the app.",
+                "**⋮ → Settings → Secrets**, then reboots the app.\n\n"
+                "**It has to go on the first line, above `[onedrive]`.** "
+                "Secrets are TOML: anything written below a `[section]` "
+                "header belongs to that section, so a key pasted at the "
+                "bottom of the file is read as part of the last one. "
+                "(This app now looks inside the sections too, so if it "
+                "is already down there, reboot and it will be found.)",
                 icon="🔑")
             return
+        if where != "the top of Secrets":
+            st.caption(f"Key read from {where} in Secrets. It belongs on "
+                       "the first line, above the first `[section]`, but "
+                       "it works from here.")
         with st.form("app_admin_form", clear_on_submit=True):
             typed = st.text_input("Administrator key", type="password")
             go = st.form_submit_button("🔓 Unlock", **STRETCH)
@@ -27349,12 +27447,15 @@ def app_admin_box():
             now = time.monotonic()
             if now < st.session_state.get("_afm_admin_retry", 0):
                 st.error("Wait a moment before trying again.")
-            elif hmac.compare_digest(typed.encode(), secret.encode()):
+            elif hmac.compare_digest(typed.strip().encode(),
+                                     secret.encode()):
                 st.session_state["_afm_admin_until"] = now + 1800
                 st.rerun()
             else:
                 st.session_state["_afm_admin_retry"] = now + 5
-                st.error("That key is not right.")
+                st.error("That key is not right. Spaces and line breaks "
+                         "at either end are ignored, so check the key "
+                         "itself against Secrets.")
 
 
 head_left, head_right = st.columns([4, 1])
@@ -49372,7 +49473,7 @@ CELL_AFM_FIELDS = {
 CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
                "Young's Modulus Ec (kPa)": "Ec_kPa",
                "Young's Modulus En (kPa)": "En_kPa"}
-CELL_LIBRARY_ORDER = ["Name", "Preview", "Cell", "Date", "Relaxed", "Contracted",
+CELL_LIBRARY_ORDER = ["Cell", "Name", "Preview", "Date", "Relaxed", "Contracted",
                       "Width", "Area", "Cantilever", "Cell type", "Type of Loading",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
@@ -49411,12 +49512,20 @@ def cells_edit_table(table):
     s = st.session_state
     store = cell_store()
     before = table.drop(columns=["_normal_share"], errors="ignore")
-    locked = [c for c in before.columns if c not in CELLS_EDITABLE]
+    locked = [c for c in before.columns
+              if c not in CELLS_EDITABLE and c != "Cell"]
     st.caption(
-        "Change any of " + ", ".join(f"**{c}**" for c in CELLS_EDITABLE)
+        "Change any of **Cell**, " + ", ".join(f"**{c}**" for c in
+                                               CELLS_EDITABLE)
         + ". The rest is worked out from what is saved in each cell and "
           "cannot be typed over. Tags are yours to invent — commas, "
           "words, whatever you search for later.")
+    st.caption(
+        "**Cell** is the ID the whole record hangs on, so changing it "
+        "renames the cell: its folder in OneDrive, every analysis, plot "
+        "and figure in it, and its fitted moduli all follow. An ID "
+        "another cell already uses is refused rather than quietly "
+        "merging the two.")
     fields = set(getattr(store, "CELL_FIELDS", ()) or ()) if store else set()
     old_store = sorted({f for c, f in CELLS_EDITABLE.items()
                         if fields and f not in fields})
@@ -49433,7 +49542,9 @@ def cells_edit_table(table):
         column_config={
             **CELLS_MEASUREMENT_HEADERS,
             "Cell": st.column_config.TextColumn(
-                help="Which cell this row is; it cannot be changed here."),
+                help="The cell's ID. Typing a new one renames the cell "
+                     "and moves everything saved under it. An ID "
+                     "already in use is refused."),
             "Tags": st.column_config.TextColumn(
                 help="Anything you want to find them by later: "
                      "treated, discard, redo, paper figure 2…"),
@@ -49478,8 +49589,63 @@ def cells_changes(before, after):
             now = str(after.iloc[n][column] or "").strip()
             if was != now:
                 edits[field] = now
-        if edits:
-            out.append({"cell": cell, "edits": edits})
+        rename = ""
+        if "Cell" in getattr(after, "columns", ()):
+            now = str(after.iloc[n]["Cell"] or "").strip()
+            if now and now != str(cell).strip():
+                rename = now
+        if edits or rename:
+            one = {"cell": cell, "edits": edits}
+            if rename:
+                one["rename"] = rename
+            out.append(one)
+    return out
+
+
+def cells_id_key(cell):
+    """A cell ID as OneDrive will file it, for telling two IDs apart.
+    Two that differ only where safe_name does not would land in the same
+    folder, so they count as the same ID here."""
+    text = str(cell or "").strip()
+    maker = getattr(onedrive_store, "safe_name", None) \
+        if onedrive_store is not None else None
+    try:
+        return str(maker(text)).strip().lower() if maker else text.lower()
+    except Exception:
+        return text.lower()
+
+
+def cells_rename_problems(changed, every):
+    """
+    Why a new cell ID cannot be used -> {old id: the reason}.
+
+    Renaming is a real move of the cell's folder, and moving one cell
+    into an ID another already holds is a merge, not a rename: two cells
+    would become one and the second's card would be filled in from the
+    first. That is destructive and not what typing in a table looks
+    like, so it is refused and the row is left alone. 🔗 Merge, on the
+    cell's own page, is still there for when it is meant.
+    """
+    out = {}
+    taken = {}
+    for one in every:
+        taken.setdefault(cells_id_key(one), str(one))
+    wanted = {}
+    for one in changed:
+        new = one.get("rename")
+        if not new:
+            continue
+        old, key = str(one["cell"]), cells_id_key(new)
+        if not key:
+            out[old] = "a cell needs an ID"
+        elif key == cells_id_key(old):
+            out[old] = "that is the same ID"
+        elif key in taken:
+            out[old] = f"{taken[key]} already uses that ID"
+        elif key in wanted:
+            out[old] = f"{wanted[key]} is being renamed to it too"
+        else:
+            wanted[key] = old
     return out
 
 
@@ -49495,13 +49661,41 @@ def cells_edit_save(store, changed):
     """
     s = st.session_state
     try:
+        # the renames first: a renamed row's card is written by the move
+        # itself, and its later field edits have to land on the new ID.
+        cards_now = db_cards()
+        every = (cards_now["cell"].astype(str).tolist()
+                 if cards_now is not None
+                 and not getattr(cards_now, "empty", True)
+                 and "cell" in cards_now else [])
+        problems = cells_rename_problems(changed, every)
+        renamed = []
+        for one in changed:
+            if not one.get("rename") or one["cell"] in problems:
+                continue
+            if not hasattr(store, "merge_cells"):
+                problems[one["cell"]] = (
+                    "this copy of onedrive_store.py cannot move folders "
+                    "in OneDrive: upload the latest one in GitHub beside "
+                    "app.py and reboot the app")
+                continue
+            got = store.merge_cells(one["cell"], one["rename"]) or {}
+            one["now"] = one["rename"]
+            one["card"] = dict(got.get("card") or {})
+            renamed.append(f"{one['cell']} → {one['rename']}")
         cards = []
         for one in changed:
-            card = dict(db_card(one["cell"]) or {})
-            card["cell"] = one["cell"]
+            if one["cell"] in problems:
+                continue
+            if one.get("now") and not one["edits"]:
+                continue          # the move already wrote this card
+            card = dict(one.get("card") or db_card(one["cell"]) or {})
+            card["cell"] = one.get("now") or one["cell"]
             card.update(one["edits"])
             cards.append(card)
-        if hasattr(store, "save_many_cells"):
+        if not cards:
+            n, slow = 0, ""
+        elif hasattr(store, "save_many_cells"):
             n = store.save_many_cells(cards)
             slow = ""
         else:
@@ -49512,10 +49706,20 @@ def cells_edit_save(store, changed):
                     "them in one go)")
         db_cards(refresh=True)
         st.session_state.pop("_cells_catalog", None)
-        lost = cells_edit_lost(store, changed)
+        lost = cells_edit_lost(
+            store, [c for c in changed if c["cell"] not in problems])
+        done = []
+        if renamed:
+            done.append(f"{len(renamed)} renamed ({', '.join(renamed[:4])}"
+                        + ("…" if len(renamed) > 4 else "") + ")")
+        if n:
+            done.append(f"{n} card(s) saved{slow}")
         s["_cells_edit_note"] = (
-            f"✅ {n} cell(s) saved{slow}. The list below is as it now "
-            "stands." + lost)
+            ("✅ " + ", ".join(done) + ". The list below is as it now "
+             "stands." if done else "Nothing was written.")
+            + lost
+            + ("".join(f"  \n⚠ **{cell}** was left as it was: {why}."
+                       for cell, why in sorted(problems.items()))))
     except Exception as exc:
         s["_cells_edit_note"] = f"⚠ Could not save: {exc}"
     app_rerun_here()
@@ -50110,6 +50314,7 @@ def cells_card_box(store, cell, open_it=None):
     video; saved in its folder and in the list of every cell. Open while
     nothing has been filled in yet (the date its ID holds apart)."""
     if not is_admin():
+        admin_needed("Editing a cell's card")
         return
     s = st.session_state
     card = db_card(cell)
@@ -50191,8 +50396,15 @@ def cells_card_box(store, cell, open_it=None):
 def cells_save_card(cell, names):
     """💾 A cell's card as typed, into its folder and the list of every
     cell; a date in any spelling written YYYY-MM-DD."""
-    require_admin()
     s = st.session_state
+    # was require_admin(), which raises out of the click handler: the
+    # card then looked simply not to have saved. Said plainly instead,
+    # where every other outcome of this button is said.
+    if not is_admin():
+        s["_cells_note"] = ("🔒 Not saved: administrator access had timed out. Unlock it in "
+            "**⚙️ Admin**, top right, then press save again — what "
+            "you typed is still on the page.")
+        return
     store = cell_store()
     info = {"cell": cell}
     info.update({name: str(s.get(f"cellcard_{name}_{cell}") or "").strip()
@@ -50231,7 +50443,16 @@ def cells_set_cover(cell, name):
 
 
 def cells_add_pictures(cell):
-    """⬆️ Photos, or the cell's video, into its Pictures folder."""
+    """
+    ⬆️ Photos, or the cell's video, into its Pictures folder.
+
+    Open to everyone, not only the administrator. Adding a photo of a
+    cell is the same kind of work as saving an analysis of it: it adds
+    something new and changes nothing that is already there. The store
+    is told so with analysis_write(), which is what that context manager
+    is for; AFM_ACCESS_CONTROL otherwise refuses every write that is not
+    an administrator's, so the upload used to fail at the last step.
+    """
     s = st.session_state
     ver = int(s.get("_cells_picver", 0) or 0)
     ups = s.get(f"cellsp_{ver}") or []
@@ -50240,6 +50461,7 @@ def cells_add_pictures(cell):
         s["_cells_note"] = "⚠️ Choose the photos or the video first."
         return
     try:
+      with analysis_write():
         add = getattr(store, "add_cell_pictures", None) or \
             store.add_cell_files
         add(cell, {u.name: u.getvalue() for u in ups})
@@ -50260,6 +50482,7 @@ def cells_add_pictures(cell):
         else:
             cells_ensure_card(store, cell)
         (s.get("_db_pics") or {}).pop(cell, None)
+        s.pop("_cells_picbytes", None)
         s["_cells_picver"] = ver + 1
     except Exception as exc:
         s["_cells_note"] = f"⚠️ Could not add them: {exc}"
@@ -50313,7 +50536,7 @@ def cells_video_box(cell, pictures):
     """🎞 The cell's picture taken from its video: the moment and the part
     of the frame (zoomed in), seen before it is kept."""
     if not is_admin():
-        return
+        return                       # the pictures box says it already
     s = st.session_state
     videos = [p for p in pictures if p["kind"] == "video"]
     if not videos:
@@ -50384,6 +50607,48 @@ def cells_video_box(cell, pictures):
                   **STRETCH)
 
 
+CELLS_PICTURE_BYTES = 12 << 20      # a picture bigger than this is left
+CELLS_PICTURE_KEPT = 24             # how many downloaded ones to hold
+
+
+def cells_picture_bytes(cell, picture):
+    """
+    A picture's own bytes, for showing one OneDrive has made no
+    thumbnail for.
+
+    OneDrive builds thumbnails in the background and does not build them
+    for everything: a format it does not know, a file too big, or simply
+    not yet. The box used to show "no thumbnail yet" for those and never
+    anything else, so a photo that had uploaded perfectly well looked as
+    though it had not been saved at all. The file itself is read instead
+    and shown, which it always can be.
+
+    Read once per picture and kept for the session (a bounded handful,
+    newest first), and only ever called for the few pictures actually on
+    screen, so this costs nothing until there is a thumbnail missing.
+    """
+    s = st.session_state
+    store = cell_store()
+    if store is None or not hasattr(store, "cell_file"):
+        return None
+    if int(picture.get("size") or 0) > CELLS_PICTURE_BYTES:
+        return None
+    kept = s.setdefault("_cells_picbytes", {})
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""))
+    if key in kept:
+        return kept[key]
+    try:
+        data = store.cell_file(cell, picture["name"],
+                              folder=picture.get("folder") or "")
+    except Exception:
+        data = None
+    while len(kept) >= CELLS_PICTURE_KEPT:
+        kept.pop(next(iter(kept)))
+    kept[key] = data
+    return data
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -50393,7 +50658,8 @@ def cells_pictures_box(cell):
     pictures = db_pictures([cell]).get(cell, [])
     p1.markdown(f"**🖼 Pictures ({len(pictures)})**")
     if p2.button("🔄", key=f"cellsb_pics_{cell}",
-                 help="Read the cell's pictures again."):
+                 help="Read the cell's pictures again, thumbnails and all."):
+        s.pop("_cells_picbytes", None)
         pictures = db_pictures([cell], refresh=True).get(cell, [])
     if not pictures:
         st.caption("No photos or videos yet: add microscope photos or the "
@@ -50415,9 +50681,16 @@ def cells_pictures_box(cell):
                                           video=video),
                                 unsafe_allow_html=True)
                 else:
-                    st.markdown(CELLS_NO_PICTURE.format(h=170).replace(
-                        "no picture yet", "▶ no frame yet" if video
-                        else "no thumbnail yet"), unsafe_allow_html=True)
+                    raw_png = (None if video
+                               else cells_picture_bytes(cell, picture))
+                    if raw_png:
+                        st.image(raw_png, **STRETCH)
+                    else:
+                        st.markdown(CELLS_NO_PICTURE.format(h=170).replace(
+                            "no picture yet",
+                            "▶ no frame yet" if video
+                            else "could not be shown"),
+                            unsafe_allow_html=True)
                 label = html.escape(("▶ " if video else "")
                                     + picture["name"])
                 url = str(picture.get("url") or "")
@@ -50450,7 +50723,7 @@ def cells_pictures_box(cell):
         st.button(f"Show all {len(pictures)}", key=f"cellsb_allpics_{cell}",
                   on_click=lambda: s.update(
                       {f"_cells_allpics_{cell}": True}))
-    if is_admin():
+    if True:                      # anyone may add pictures to a cell
         u1, u2 = st.columns([3, 1], vertical_alignment="bottom")
         u1.file_uploader("Add photos or the cell's video", type=None,
                          accept_multiple_files=True,
