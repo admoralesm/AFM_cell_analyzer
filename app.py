@@ -810,7 +810,11 @@ st.set_page_config(
 from afm_permissions import is_admin, require_admin, admin_panel
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
-admin_panel()
+# admin_panel() puts "Administrator access" in the sidebar, and the CSS
+# further down hides the sidebar on every tab but 🧮 Fitting, so the only
+# way in was through an unrelated analysis tab 13 places along the bar.
+# It is drawn in the header instead (app_admin_box), where it is on every
+# tab. Called there, not here, because the header does not exist yet.
 
 def page_reload():
     """The page loaded again from the start: a new session, every upload
@@ -26314,8 +26318,12 @@ def od_signin(where):
                    "the app reaches nothing else in it. Signing in to "
                    "another account is turned off.")
         if config.get("owner_password"):
-            st.text_input("Owner password, to sign in again", type="password",
-                          key="od_owner_pw")
+            if st.session_state.get("_od_pw_drawn"):
+                st.caption("The owner password box is in **⚙️ Admin**, top "
+                           "right of the page.")
+            else:
+                st.text_input("Owner password, to sign in again",
+                              type="password", key="od_owner_pw")
         else:
             st.caption("Owner: to sign in again from the app (if OneDrive "
                        "stops answering), add owner_password = \"…\" to "
@@ -27249,6 +27257,106 @@ with st.sidebar:
 
 # ================================================================= header ==
 
+def app_owner_pw_field():
+    """
+    The OneDrive owner password, so the owner can sign in to another
+    OneDrive without having to break the app first.
+
+    It used to live only inside od_signin(), which is reached only from
+    od_setup_steps() — and that runs only when the app is mis-configured
+    or OneDrive did not answer. While the app was connected and working,
+    which is nearly always, there was no way to reach this box at all.
+
+    Drawn here first; od_signin() sees _od_pw_drawn and points at this one
+    instead of making a second box with the same key.
+    """
+    try:
+        if not od_locked():
+            return
+        if not od_config().get("owner_password"):
+            st.caption(
+                "🔒 The cells stay in the owner's OneDrive. To be able to "
+                "sign in to another one from the app, the owner adds "
+                "`owner_password = \"…\"` under `[onedrive]` in Secrets.")
+            return
+        st.text_input("OneDrive owner password", type="password",
+                      key="od_owner_pw",
+                      help="Unlocks signing in to a different OneDrive. "
+                           "Not the administrator key above: this one is "
+                           "in Secrets, under [onedrive].")
+        st.session_state["_od_pw_drawn"] = True
+    except Exception:
+        # OneDrive not set up in this session: nothing to unlock
+        pass
+
+
+def app_admin_box():
+    """
+    ⚙️ Administrator, in the header, on every tab.
+
+    The unlock itself is afm_permissions': the same session key and the
+    same secret, so is_admin() elsewhere is unchanged. Only where it is
+    drawn changes. It used to go in the sidebar, which this app hides on
+    every tab except 🧮 Fitting, so the way in was to open an unrelated
+    analysis tab thirteen places along the bar and notice the sidebar
+    appear. Nobody finds that.
+    """
+    import hmac
+    import time
+
+    st.session_state["_od_pw_drawn"] = False
+    on = is_admin()
+    with st.popover("⚙️ Admin" + (" · unlocked" if on else ""),
+                    **STRETCH,
+                    help="Administrator access: the OneDrive the cells "
+                         "are kept in, signing in again, and the "
+                         "settings only the owner should change."):
+        if on:
+            left = st.session_state.get("_afm_admin_until", 0) \
+                - time.monotonic()
+            st.success(f"Unlocked · {max(0, int(left // 60))} min left",
+                       icon="🔓")
+            st.caption(
+                "Administrator settings now show where they belong: the "
+                "OneDrive connection in 🗂 Cells, and the owner's own "
+                "settings wherever the tab offers them.")
+            app_owner_pw_field()
+            st.button("🔒 Lock again", key="app_admin_lock", **STRETCH,
+                      on_click=lambda: (
+                          st.session_state.pop("_afm_admin_until", None),
+                          None)[1])
+            return
+        st.caption(
+            "Everyone can analyse and save new results. Administrator "
+            "access is for the owner: changing the OneDrive the cells "
+            "are kept in, signing in again, and anything that would "
+            "touch what is already saved.")
+        try:
+            secret = str(st.secrets.get("AFM_ADMIN_KEY", ""))
+        except Exception:
+            secret = ""
+        if not secret:
+            st.info(
+                "No administrator key is set, so there is nothing to "
+                "unlock. The owner adds `AFM_ADMIN_KEY = \"…\"` in "
+                "**⋮ → Settings → Secrets** and reboots the app.",
+                icon="🔑")
+            return
+        with st.form("app_admin_form", clear_on_submit=True):
+            typed = st.text_input("Administrator key", type="password")
+            go = st.form_submit_button("🔓 Unlock", **STRETCH)
+        if go:
+            now = time.monotonic()
+            if now < st.session_state.get("_afm_admin_retry", 0):
+                st.error("Wait a moment before trying again.")
+            elif hmac.compare_digest(typed.encode(), secret.encode()):
+                st.session_state["_afm_admin_until"] = now + 1800
+                st.rerun()
+            else:
+                st.session_state["_afm_admin_retry"] = now + 5
+                st.error("That key is not right.")
+
+
 head_left, head_right = st.columns([4, 1])
 with head_left:
     st.markdown('<p class="app-title">🔬 Single cell compression tools</p>',
@@ -27277,6 +27385,7 @@ with head_right:
             "database stay as they are**; the OneDrive connection stays.")
         st.button("🧹 Clear everything", type="primary",
                   key="app_new_cell_go", on_click=app_new_cell, **STRETCH)
+    app_admin_box()
 if st.session_state.get("ui_compact", True):
     st.markdown(COMPACT_CSS, unsafe_allow_html=True)
 
@@ -27390,6 +27499,90 @@ app_keep_settings()
 # when clicked in (a fragment) shows what changed elsewhere, and a callback
 # can open a tab (app_open_tab). Older Streamlit: the plain bar, and every
 # click reruns the whole app as before.
+# ---- the sections of the bar -------------------------------------------
+#
+# Sixteen tabs in one scrolling row meant the ones past "⚖️ Compare" were
+# off the right edge on a laptop, and nobody scrolls a tab bar looking for
+# something they are not sure is there. They are gathered into sections
+# instead: the section row picks which handful of tabs the bar shows.
+#
+# No tab is moved, renamed, merged or rebuilt, and no tab body is touched:
+# the single st.tabs below still makes all of them, in the same order, so
+# "app_tab", the fragments keyed on it and app_open_tab() work exactly as
+# before. A section only hides the buttons of the tabs outside it, the
+# same CSS already used for the two tabs behind the SHOW_* flags above.
+APP_TAB_GROUPS = [
+    ("🗂 Cells", ["🗂 Cells"]),
+    ("🤝 Force and motion", ["🤝 Force and motion"]),
+    ("🎬 Measure", ["🎬 Video: clip and analyze", "🔬 AFM output analysis",
+                   "📈 Single force curve",
+                   "🔧 Create force-ε file from ibw files",
+                   "🎥 Compression video"]),
+    ("💓 Signals", ["💓 Beat analysis", "〰 Fourier", "🧮 Fitting"]),
+    ("📊 Compare cells", ["📊 Across cells", "⚖️ Compare",
+                         "📚 Stack & compare", "🔗 Series"]),
+    ("🖼 Figures", ["🖼 Figure for publication", "📋 Database"]),
+]
+APP_TAB_HIDDEN = {label for label, wanted in (
+    ("🎥 Compression video", SHOW_VIDEO_TAB),
+    ("📋 Database", SHOW_DATABASE_TAB)) if not wanted}
+# only the sections that still have a tab to show
+APP_GROUPS = [(name, [m for m in members if m not in APP_TAB_HIDDEN])
+              for name, members in APP_TAB_GROUPS]
+APP_GROUPS = [(name, members) for name, members in APP_GROUPS if members]
+APP_GROUP_NAMES = [name for name, _ in APP_GROUPS]
+# every tab belongs to exactly one section: a label left out of the lists
+# above would have no button at all, so it joins the last section rather
+# than vanishing.
+for _label in APP_TAB_LABELS:
+    if _label not in APP_TAB_HIDDEN and not any(
+            _label in members for _, members in APP_GROUPS):
+        APP_GROUPS[-1][1].append(_label)
+
+
+def app_group_of(label):
+    """The section a tab sits in."""
+    for name, members in APP_GROUPS:
+        if label in members:
+            return name
+    return APP_GROUP_NAMES[0]
+
+
+# app_open_tab() jumps to a tab that may be in another section ("🤝 Open
+# in Force and motion" and the rest). It asks for the section row to
+# follow through a key of its own, applied here, before the widget is
+# made: writing to a widget's own key afterwards is refused by Streamlit.
+if st.session_state.pop("_app_group_follow", False):
+    _want = app_group_of(str(st.session_state.get("app_tab") or ""))
+    if st.session_state.get("app_group") != _want:
+        st.session_state["app_group"] = _want
+st.session_state.setdefault("app_group", APP_GROUP_NAMES[0])
+
+# The one rule that keeps the two in step: the open tab is always one of
+# the open section's. Checked here on every run rather than in the
+# section row's callback, so it holds however either was set, a click, a
+# jump from another tab, or a session taken up where it was left. Safe to
+# write "app_tab" here because st.tabs has not been made yet this run.
+_members = dict(APP_GROUPS).get(str(st.session_state.get("app_group") or ""))
+if _members and str(st.session_state.get("app_tab") or "") not in _members:
+    st.session_state["app_tab"] = _members[0]
+
+try:
+    st.segmented_control(
+        "Section", APP_GROUP_NAMES, key="app_group",
+        label_visibility="collapsed",
+        help="The tabs are in sections, so the bar below shows a few at a "
+             "time instead of all sixteen. Nothing is lost: every tab is "
+             "in one of these.")
+except Exception:
+    # an older Streamlit without segmented_control: a radio does the same
+    # job, and if even that fails the bar shows every tab, as it used to.
+    try:
+        st.radio("Section", APP_GROUP_NAMES, key="app_group",
+                 horizontal=True, label_visibility="collapsed")
+    except Exception:
+        pass
+
 try:
     _APP_TABS = st.tabs(APP_TAB_LABELS, key="app_tab",
                         on_change=app_tab_opened)
@@ -27584,6 +27777,9 @@ def app_open_tab(label):
     whole app run again so it shows everything as it is now."""
     if APP_TABS_TRACKED and label in APP_TAB_LABELS:
         st.session_state["app_tab"] = label
+        # the tab may sit in another section: have the section row follow,
+        # or the tab would be opened with its own button hidden.
+        st.session_state["_app_group_follow"] = True
         st.rerun()
 
 
@@ -27623,12 +27819,15 @@ def _top_tab(n, selected=False):
             f'[data-testid="stTab"][data-key="{n - 1}"]{pick}{_NOT_NESTED}']
 
 
-# each by its place in the bar (1 the first), from its label
+# each by its place in the bar (1 the first), from its label: the two
+# behind the SHOW_* flags, and everything outside the open section. The
+# tab itself is still made and still filled either way; only its button
+# goes, and a tab whose button is gone cannot be clicked.
+_open_group = str(st.session_state.get("app_group") or "")
+_in_group = set(dict(APP_GROUPS).get(_open_group) or APP_TAB_LABELS)
 _hidden = [
-    APP_TAB_LABELS.index(label) + 1 for label, wanted in (
-        ("🎥 Compression video", SHOW_VIDEO_TAB),
-        ("📋 Database", SHOW_DATABASE_TAB))
-    if not wanted
+    APP_TAB_LABELS.index(label) + 1 for label in APP_TAB_LABELS
+    if label in APP_TAB_HIDDEN or label not in _in_group
 ]
 _rules = []
 if _hidden:
