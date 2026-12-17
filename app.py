@@ -807,7 +807,8 @@ st.set_page_config(
 )
 
 
-from afm_permissions import is_admin, require_admin, admin_panel
+from afm_permissions import (is_admin, require_admin, admin_panel,
+                             analysis_write)
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 # admin_panel() puts "Administrator access" in the sidebar, and the CSS
@@ -12355,8 +12356,12 @@ def cells_ensure_card(store, cell, **fields):
 def cells_save_name(cell, key):
     """💾 A cell's name, kept on its card at once (named while its video
     is being looked through, say)."""
-    require_admin()
     s = st.session_state
+    if not is_admin():
+        s["_cells_note"] = ("🔒 Not saved: administrator access had timed out. Unlock it in "
+            "**⚙️ Admin**, top right, then press save again — what "
+            "you typed is still on the page.")
+        return
     name = str(s.get(key) or "").strip()
     try:
         store = cell_store()
@@ -27257,6 +27262,22 @@ with st.sidebar:
 
 # ================================================================= header ==
 
+ADMIN_IDLE_MINUTES = 30
+
+
+def admin_needed(what="This"):
+    """
+    A line where an administrator-only control would be.
+
+    Most of them used to be hidden outright when the app was not
+    unlocked, so a control that was there a moment ago simply was not
+    any more. That reads as the feature breaking, not as a lock, and
+    there was nothing on screen to say otherwise.
+    """
+    st.caption(f"🔒 {what} needs administrator access: **⚙️ Admin**, top "
+               "right of the page.")
+
+
 def app_admin_key():
     """
     The administrator key from Secrets, and where it was found.
@@ -27353,18 +27374,35 @@ def app_admin_box():
     import hmac
     import time
 
-    st.session_state["_od_pw_drawn"] = False
+    s = st.session_state
+    s["_od_pw_drawn"] = False
     on = is_admin()
+    if on:
+        # Sliding: every rerun, which is to say every interaction with
+        # the app, pushes the end out. The half hour is now half an hour
+        # of sitting idle rather than half an hour from unlocking, so it
+        # cannot lapse in the middle of a job and quietly take the save
+        # buttons and the upload boxes with it.
+        s["_afm_admin_until"] = time.monotonic() + ADMIN_IDLE_MINUTES * 60
+    elif s.pop("_afm_admin_until", None) is not None:
+        # it ran out just now: say so, or the controls vanish unexplained
+        try:
+            st.toast(f"🔒 Administrator access timed out after "
+                     f"{ADMIN_IDLE_MINUTES} minutes idle. Unlock it again "
+                     "in ⚙️ Admin, top right. Anything not yet saved is "
+                     "still on the page.", icon="🔒")
+        except Exception:
+            pass
+        s["_afm_admin_lapsed"] = True
     with st.popover("⚙️ Admin" + (" · unlocked" if on else ""),
                     **STRETCH,
                     help="Administrator access: the OneDrive the cells "
                          "are kept in, signing in again, and the "
                          "settings only the owner should change."):
         if on:
-            left = st.session_state.get("_afm_admin_until", 0) \
-                - time.monotonic()
-            st.success(f"Unlocked · {max(0, int(left // 60))} min left",
-                       icon="🔓")
+            st.success(f"Unlocked · stays on while you are working, "
+                       f"and locks after {ADMIN_IDLE_MINUTES} minutes "
+                       "idle", icon="🔓")
             st.caption(
                 "Administrator settings now show where they belong: the "
                 "OneDrive connection in 🗂 Cells, and the owner's own "
@@ -27375,6 +27413,10 @@ def app_admin_box():
                           st.session_state.pop("_afm_admin_until", None),
                           None)[1])
             return
+        if st.session_state.pop("_afm_admin_lapsed", False):
+            st.warning(f"Administrator access timed out after "
+                       f"{ADMIN_IDLE_MINUTES} minutes idle. Unlock it "
+                       "again below.", icon="🔒")
         st.caption(
             "Everyone can analyse and save new results. Administrator "
             "access is for the owner: changing the OneDrive the cells "
@@ -49410,13 +49452,18 @@ CELLS_PER_PAGE = 24
 def cells_cover(card, pictures):
     """The picture a cell is shown with: the one its card names, else its
     first photo, else its first video's frame. None without one."""
+    def showable(picture):
+        # a photo can always be shown, from its own bytes if need be; a
+        # video can only be shown as the frame OneDrive made for it
+        return bool(picture.get("thumb")) or picture.get("kind") == "image"
+
     named = str(card.get("cover") or "")
     for picture in pictures:
-        if named and picture["name"] == named and picture.get("thumb"):
+        if named and picture["name"] == named and showable(picture):
             return picture
     for kind in ("image", "video"):
         for picture in pictures:
-            if picture["kind"] == kind and picture.get("thumb"):
+            if picture["kind"] == kind and showable(picture):
                 return picture
     return None
 
@@ -50174,7 +50221,8 @@ def cells_gallery(catalog):
             thumbs = {}
             for cell in names:
                 cover = cells_cover(db_card(cell), pictures.get(cell, []))
-                thumbs[cell] = cover.get("thumb") if cover else None
+                thumbs[cell] = (cells_picture_src(cell, cover, 80)
+                                if cover else None) or None
             display.insert(0, "Preview", display["Cell"].map(thumbs))
         if "Preview" not in display:
             display.insert(0, "Preview", None)
@@ -50218,10 +50266,10 @@ def cells_gallery(catalog):
             mine = pictures.get(cell, [])
             with col.container(border=True):
                 cover = cells_cover(db_card(cell), mine)
+                csrc = cells_picture_src(cell, cover, 150) if cover else ""
                 st.markdown(
-                    cells_img(cover.get("large") or cover["thumb"], 150,
-                              video=cover["kind"] == "video")
-                    if cover else CELLS_NO_PICTURE.format(h=150),
+                    cells_img(csrc, 150, video=cover["kind"] == "video")
+                    if csrc else CELLS_NO_PICTURE.format(h=150),
                     unsafe_allow_html=True)
                 st.markdown(f"**{cells_md(cell)}**" + (
                     "  \n<span style='font-size:0.85rem;opacity:0.75'>"
@@ -50272,6 +50320,7 @@ def cells_card_box(store, cell, open_it=None):
     video; saved in its folder and in the list of every cell. Open while
     nothing has been filled in yet (the date its ID holds apart)."""
     if not is_admin():
+        admin_needed("Editing a cell's card")
         return
     s = st.session_state
     card = db_card(cell)
@@ -50353,8 +50402,15 @@ def cells_card_box(store, cell, open_it=None):
 def cells_save_card(cell, names):
     """💾 A cell's card as typed, into its folder and the list of every
     cell; a date in any spelling written YYYY-MM-DD."""
-    require_admin()
     s = st.session_state
+    # was require_admin(), which raises out of the click handler: the
+    # card then looked simply not to have saved. Said plainly instead,
+    # where every other outcome of this button is said.
+    if not is_admin():
+        s["_cells_note"] = ("🔒 Not saved: administrator access had timed out. Unlock it in "
+            "**⚙️ Admin**, top right, then press save again — what "
+            "you typed is still on the page.")
+        return
     store = cell_store()
     info = {"cell": cell}
     info.update({name: str(s.get(f"cellcard_{name}_{cell}") or "").strip()
@@ -50393,7 +50449,16 @@ def cells_set_cover(cell, name):
 
 
 def cells_add_pictures(cell):
-    """⬆️ Photos, or the cell's video, into its Pictures folder."""
+    """
+    ⬆️ Photos, or the cell's video, into its Pictures folder.
+
+    Open to everyone, not only the administrator. Adding a photo of a
+    cell is the same kind of work as saving an analysis of it: it adds
+    something new and changes nothing that is already there. The store
+    is told so with analysis_write(), which is what that context manager
+    is for; AFM_ACCESS_CONTROL otherwise refuses every write that is not
+    an administrator's, so the upload used to fail at the last step.
+    """
     s = st.session_state
     ver = int(s.get("_cells_picver", 0) or 0)
     ups = s.get(f"cellsp_{ver}") or []
@@ -50402,6 +50467,7 @@ def cells_add_pictures(cell):
         s["_cells_note"] = "⚠️ Choose the photos or the video first."
         return
     try:
+      with analysis_write():
         add = getattr(store, "add_cell_pictures", None) or \
             store.add_cell_files
         add(cell, {u.name: u.getvalue() for u in ups})
@@ -50422,6 +50488,7 @@ def cells_add_pictures(cell):
         else:
             cells_ensure_card(store, cell)
         (s.get("_db_pics") or {}).pop(cell, None)
+        s.pop("_cells_picbytes", None)
         s["_cells_picver"] = ver + 1
     except Exception as exc:
         s["_cells_note"] = f"⚠️ Could not add them: {exc}"
@@ -50475,7 +50542,7 @@ def cells_video_box(cell, pictures):
     """🎞 The cell's picture taken from its video: the moment and the part
     of the frame (zoomed in), seen before it is kept."""
     if not is_admin():
-        return
+        return                       # the pictures box says it already
     s = st.session_state
     videos = [p for p in pictures if p["kind"] == "video"]
     if not videos:
@@ -50546,6 +50613,111 @@ def cells_video_box(cell, pictures):
                   **STRETCH)
 
 
+CELLS_PICTURE_BYTES = 12 << 20      # a picture bigger than this is left
+CELLS_PICTURE_KEPT = 24             # how many downloaded ones to hold
+
+
+def cells_picture_bytes(cell, picture):
+    """
+    A picture's own bytes, for showing one OneDrive has made no
+    thumbnail for.
+
+    OneDrive builds thumbnails in the background and does not build them
+    for everything: a format it does not know, a file too big, or simply
+    not yet. The box used to show "no thumbnail yet" for those and never
+    anything else, so a photo that had uploaded perfectly well looked as
+    though it had not been saved at all. The file itself is read instead
+    and shown, which it always can be.
+
+    Read once per picture and kept for the session (a bounded handful,
+    newest first), and only ever called for the few pictures actually on
+    screen, so this costs nothing until there is a thumbnail missing.
+    """
+    s = st.session_state
+    store = cell_store()
+    if store is None or not hasattr(store, "cell_file"):
+        return None
+    if int(picture.get("size") or 0) > CELLS_PICTURE_BYTES:
+        return None
+    kept = s.setdefault("_cells_picbytes", {})
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""))
+    if key in kept:
+        return kept[key]
+    try:
+        data = store.cell_file(cell, picture["name"],
+                              folder=picture.get("folder") or "")
+    except Exception:
+        data = None
+    while len(kept) >= CELLS_PICTURE_KEPT:
+        kept.pop(next(iter(kept)))
+    kept[key] = data
+    return data
+
+
+def cells_local_thumb(cell, picture, height=170):
+    """
+    A thumbnail made here, for a picture OneDrive has not made one for
+    -> a data: URI that goes straight into cells_img, or None.
+
+    Everything that shows a cell's pictures was keyed on the thumbnail
+    OneDrive builds: the tiles, the card in 🗂 All cells, the Preview
+    column, 🖼 Pictures side by side, and cells_cover, which picks the
+    cover and would not pick a picture without one. OneDrive builds them
+    in the background and not for every format or size, so while they
+    were missing a cell with perfectly good photos showed as having
+    none at all. The file is read and scaled here instead.
+
+    Only ever reached when the thumbnail is missing, only for the
+    pictures on screen, and cached, so the usual case costs nothing.
+    """
+    if picture.get("kind") != "image":
+        return None                  # a video's frame is OneDrive's to make
+    s = st.session_state
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""), int(height))
+    kept = s.setdefault("_cells_localthumb", {})
+    if key in kept:
+        return kept[key]
+    made = None
+    data = cells_picture_bytes(cell, picture)
+    if data:
+        try:
+            import base64
+
+            import cv2
+            import numpy as np
+
+            image = cv2.imdecode(np.frombuffer(data, np.uint8),
+                                 cv2.IMREAD_COLOR)
+            if image is not None and image.size:
+                h, w = image.shape[:2]
+                scale = min(1.0, (int(height) * 2) / max(1, h))
+                if scale < 1.0:
+                    image = cv2.resize(
+                        image, (max(1, int(w * scale)),
+                                max(1, int(h * scale))),
+                        interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", image,
+                                       [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok:
+                    made = ("data:image/jpeg;base64,"
+                            + base64.b64encode(buf.tobytes()).decode("ascii"))
+        except Exception:
+            made = None
+    while len(kept) >= CELLS_PICTURE_KEPT:
+        kept.pop(next(iter(kept)))
+    kept[key] = made
+    return made
+
+
+def cells_picture_src(cell, picture, height=170):
+    """Where to show a picture from: OneDrive's thumbnail, else one made
+    here. '' when it cannot be shown at all."""
+    return (picture.get("large") or picture.get("thumb")
+            or cells_local_thumb(cell, picture, height) or "")
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -50555,7 +50727,8 @@ def cells_pictures_box(cell):
     pictures = db_pictures([cell]).get(cell, [])
     p1.markdown(f"**🖼 Pictures ({len(pictures)})**")
     if p2.button("🔄", key=f"cellsb_pics_{cell}",
-                 help="Read the cell's pictures again."):
+                 help="Read the cell's pictures again, thumbnails and all."):
+        s.pop("_cells_picbytes", None)
         pictures = db_pictures([cell], refresh=True).get(cell, [])
     if not pictures:
         st.caption("No photos or videos yet: add microscope photos or the "
@@ -50570,16 +50743,16 @@ def cells_pictures_box(cell):
                                                shown[start:start + 4])):
             with col:
                 video = picture["kind"] == "video"
-                if picture.get("thumb"):
-                    st.markdown(cells_img(picture.get("large")
-                                          or picture["thumb"], 170,
+                src = cells_picture_src(cell, picture, 170)
+                if src:
+                    st.markdown(cells_img(src, 170,
                                           link=picture.get("url"),
                                           video=video),
                                 unsafe_allow_html=True)
                 else:
                     st.markdown(CELLS_NO_PICTURE.format(h=170).replace(
                         "no picture yet", "▶ no frame yet" if video
-                        else "no thumbnail yet"), unsafe_allow_html=True)
+                        else "could not be shown"), unsafe_allow_html=True)
                 label = html.escape(("▶ " if video else "")
                                     + picture["name"])
                 url = str(picture.get("url") or "")
@@ -50603,7 +50776,7 @@ def cells_pictures_box(cell):
                               key=f"cellsp_cover_{cell}_{start + n}",
                               on_click=cells_set_cover,
                               args=(cell, picture["name"]),
-                              disabled=here or not picture.get("thumb"),
+                              disabled=here or not src,
                               **STRETCH,
                               help="The picture on the cell's card in 🗂 All "
                                    "cells." if here else
@@ -50612,7 +50785,7 @@ def cells_pictures_box(cell):
         st.button(f"Show all {len(pictures)}", key=f"cellsb_allpics_{cell}",
                   on_click=lambda: s.update(
                       {f"_cells_allpics_{cell}": True}))
-    if is_admin():
+    if True:                      # anyone may add pictures to a cell
         u1, u2 = st.columns([3, 1], vertical_alignment="bottom")
         u1.file_uploader("Add photos or the cell's video", type=None,
                          accept_multiple_files=True,
@@ -54440,11 +54613,11 @@ def tc_pictures(cells, labels):
                 st.selectbox("Which picture", names, key=pkey)
                 picture = next(p for p in pictures if p["name"] == s[pkey])
                 link = str(picture.get("url") or "")
-                if picture.get("thumb") or picture.get("large"):
+                big = int(s.get("tc_picsize") or 420)
+                tsrc = cells_picture_src(cell, picture, big)
+                if tsrc:
                     st.markdown(
-                        cells_img(picture.get("large") or picture["thumb"],
-                                  int(s.get("tc_picsize") or 420),
-                                  link=link or None,
+                        cells_img(tsrc, big, link=link or None,
                                   video=picture["kind"] == "video"),
                         unsafe_allow_html=True)
                     shown += 1
