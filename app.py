@@ -5251,9 +5251,10 @@ NOT_A_SETTING = (
 
 
 def rerun_keeping_settings(extra=None, forget=()):
-    """See below; ``forget`` names settings this rerun should NOT carry."""
     """
     Rerun, and carry every setting on the page through it.
+
+    ``forget`` names settings this rerun should NOT carry.
 
     Streamlit forgets a widget's value when a run ends without drawing that
     widget. Half of this page's settings live in a sidebar panel built after
@@ -16442,14 +16443,35 @@ def auto_panel(path, details, run_slot=None):
                      "Cell definition")
     else:
         described = "found automatically"
-    o1, o2 = st.columns([3, 1.2])
+    o1, o2, o3 = st.columns([2.6, 1.3, 1.2])
     o1.markdown(f"**Cell:** {described}.")
-    o2.button("🧫 Define it", key="au_outline_go", **STRETCH,
+    # The outline was reachable only through 🧫 Cell definition on the
+    # image: the click-function menu, then the step menu, then ① Detect.
+    # Nobody found it, so the analysis fell back to the four tracking
+    # points every time, which is not what it measures best from. The
+    # same detection is here, next to the thing it feeds.
+    if o2.button("🔎 Find the outline", key="aub_find_outline", **STRETCH,
+                 help="Finds the cell's boundary on frame "
+                      f"{int(start)} and analyses from that, instead of "
+                      "from the four tracking points."):
+        stage_detect_cell(path, int(start))
+        rerun_keeping_settings()
+    o3.button("🧫 Define it", key="au_outline_go", **STRETCH,
               help="Opens 🧫 Cell definition on the image above: ① auto-"
                    "detect, ② draw / edit the contour, ③ four points.",
               on_click=lambda: st.session_state.update(
                   {"vs_mode": MENU_CELL, "vs_cell": CELL_DETECT,
                    "vw_frame": int(start)}))
+    if outline is None:
+        st.caption(
+            "Without an outline the cell is found by itself"
+            + (", starting near the four tracking points" if hint else "")
+            + ". 🔎 Find the outline gives it the cell's own boundary to "
+              "work from, which is steadier when the probe covers part "
+              "of the cell.")
+    note = st.session_state.get("_cell_note")
+    if note and st.session_state.get("au_outline_src") == "auto":
+        st.caption(note)
 
     # ---- 🩻 the stretches you marked by hand, which beat the picture test
     au_under_box(fps, int(start), int(end))
@@ -17108,7 +17130,6 @@ def piecewise_fit_id(result):
 
 def piecewise_as_fit(result, model, probe_um=None, settings=None, found=None,
                      off=None, placements=None):
-    lamina = lamina_summary(result, piecewise_geometry(model, probe_um=probe_um))
     """
     The four-regime result in the shape the rest of the page reads.
 
@@ -17117,6 +17138,7 @@ def piecewise_as_fit(result, model, probe_um=None, settings=None, found=None,
     four moduli that have a column there are put in it, and everything else
     rides along under ``piecewise``.
     """
+    lamina = lamina_summary(result, piecewise_geometry(model, probe_um=probe_um))
     moduli = result.get("moduli") or {}
     b = result["boundaries_pct"]
 
@@ -50506,7 +50528,11 @@ def cells_video_box(cell, pictures):
 
 
 CELLS_PICTURE_BYTES = 12 << 20      # a picture bigger than this is left
-CELLS_PICTURE_KEPT = 24             # how many downloaded ones to hold
+CELLS_PICTURE_KEPT = 24             # how many made thumbnails to hold
+# Held by total size, not by how many: two dozen pictures at the 12 MB
+# cap each would be 288 MB of the container's memory, which on its own
+# is enough to get the app restarted under the limit.
+CELLS_PICTURE_BUDGET = 48 << 20
 
 
 def cells_picture_bytes(cell, picture):
@@ -50541,9 +50567,11 @@ def cells_picture_bytes(cell, picture):
                               folder=picture.get("folder") or "")
     except Exception:
         data = None
-    while len(kept) >= CELLS_PICTURE_KEPT:
-        kept.pop(next(iter(kept)))
     kept[key] = data
+    # drop the oldest until the lot fits the budget
+    held = sum(len(v or b"") for v in kept.values())
+    while held > CELLS_PICTURE_BUDGET and len(kept) > 1:
+        held -= len(kept.pop(next(iter(kept))) or b"")
     return data
 
 
