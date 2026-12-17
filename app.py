@@ -11767,6 +11767,84 @@ def _od_item_files(self, cell, kind, item_id):
     return sorted(out)
 
 
+def _od_pictures_plain(self, cells):
+    """
+    Each cell's photos and videos listed one folder at a time -> the
+    same shape cell_pictures returns, with no thumbnails in it.
+
+    cell_pictures asks for twenty folders at once with $batch, and each
+    sub-request carries $expand=thumbnails. A sub-request that Graph
+    will not accept comes back as a status that is not 200, and those
+    are skipped without a word: the answer is then an empty list, which
+    looks exactly like a cell with no pictures. This asks plainly
+    instead, one GET per folder, with nothing expanded, so the files
+    are at least found. Their thumbnails are made by cells_local_thumb.
+    """
+    root = "/".join(part for part in (
+        str(self.root_folder or "").strip("/"), "cells") if part)
+    out = {}
+    for cell in cells:
+        base = f"{root}/{onedrive_store.safe_name(cell)}"
+        found = []
+        for folder in ("", "Files", "Pictures"):
+            path = "/".join(part for part in (base, folder) if part)
+            for item in self._children(path):
+                kind = onedrive_store.picture_kind(item.get("name"))
+                if "file" not in item or kind is None:
+                    continue
+                found.append({
+                    "name": item.get("name", ""), "kind": kind,
+                    "thumb": "", "large": "",
+                    "url": item.get("webUrl", ""),
+                    "size": item.get("size", 0), "folder": folder})
+        out[cell] = found
+    return out
+
+
+OD_PICTURES_PLAIN_FOR = 12          # cells to re-ask for, at most
+
+
+def od_teach_pictures(cls):
+    """
+    cell_pictures given a second way of asking.
+
+    Only used when the first way answers nothing at all for every cell
+    it was asked about, which is what a $batch that Graph is refusing
+    looks like, or when it raises. A library that really is empty costs
+    one round of this per cache window; a library whose pictures were
+    invisible gets them back.
+    """
+    first = getattr(cls, "cell_pictures", None)
+    if first is None or getattr(first, "_afm_plain_too", False):
+        return
+
+    def cell_pictures(self, cells):
+        cells = list(cells)
+        why = None
+        try:
+            found = dict(first(self, cells) or {})
+        except Exception as exc:
+            found, why = {}, exc
+        if any(found.get(cell) for cell in cells):
+            return found
+        try:
+            plain = _od_pictures_plain(self, cells[:OD_PICTURES_PLAIN_FOR])
+        except Exception:
+            plain = {}
+        if any(plain.values()):
+            st.session_state["_db_pics_plain"] = True
+            found.update(plain)
+        elif why is not None:
+            raise why               # nothing either way: say what went wrong
+        return {cell: found.get(cell, []) for cell in cells}
+
+    cell_pictures._afm_plain_too = True
+    try:
+        cls.cell_pictures = cell_pictures
+    except Exception:
+        pass
+
+
 # what this app.py needs of the store, and what to bind when it is absent
 OD_TEACH = {"move_item": _od_move_item, "_merge_into": _od_merge_into,
             "merge_cells": _od_merge_cells, "delete_item": _od_delete_item,
@@ -11782,6 +11860,7 @@ def od_teach_store(cls):
     """An older onedrive_store.py given what this app.py needs: the few
     methods added since, and the columns they write. -> what is still
     missing (nothing, normally)."""
+    od_teach_pictures(cls)
     for name, how in OD_TEACH.items():
         if not hasattr(cls, name):
             try:
@@ -50782,7 +50861,10 @@ def cells_pictures_box(cell):
     elif not any(pic.get("thumb") for pic in pictures):
         st.caption(
             f"OneDrive has not made thumbnails for these {len(pictures)} "
-            "file(s) yet, so the app is showing the files themselves.")
+            "file(s)"
+            + (", and would not list them the quick way either"
+               if st.session_state.get("_db_pics_plain") else "")
+            + ", so the app is showing the files themselves.")
     cells_thumb_budget(reset=True)
     cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
