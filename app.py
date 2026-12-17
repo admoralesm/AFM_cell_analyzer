@@ -26,11 +26,28 @@ import tempfile
 import time
 from datetime import datetime
 
+# Limit native numerical worker pools on shared cloud servers.
+# Set before importing scientific libraries; does not change analysis models.
+for _thread_env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                    "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                    "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
+    os.environ[_thread_env] = "1"
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 import streamlit as st
+from analysis_timing import TimedProgress, timed_spinner, duration as _duration
+from analysis_manager import AnalysisJob
+
+
+def _timed_spinner(text):
+    return timed_spinner(st, text)
+
+
+def _timed_progress(value=0.0, text=None):
+    return TimedProgress(st, value, text)
 
 # ------------------------------------------------------ companion imports ---
 #
@@ -789,6 +806,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+
+from afm_permissions import is_admin, require_admin, admin_panel
+if onedrive_store is not None:
+    onedrive_store.AFM_ACCESS_CONTROL = True
+admin_panel()
 
 def page_reload():
     """The page loaded again from the start: a new session, every upload
@@ -1886,7 +1908,7 @@ def save_plot_controls(figure, fit, date_acquired):
 
     if st.button("🖼️ Prepare a PNG", **STRETCH):
         try:
-            with st.spinner("Rendering…"):
+            with _timed_spinner("Rendering…"):
                 st.session_state["_plot_png"] = figure.to_image(
                     format="png", width=1400, height=900, scale=2
                 )
@@ -2116,7 +2138,12 @@ def sharing_label(fit):
     return str(fit.get("model_label") or st.session_state.get("model_kind", ""))
 
 
-COMPRESSION_TYPES = ("Head-on", "Off-centre", "Edge-on", "Not recorded")
+COMPRESSION_TYPES = ("Head-on", "Off-centre", "Edge-on", "Not recorded", "No Loading (Control)")
+LOADING_TYPES = ("", *COMPRESSION_TYPES)
+
+def loading_options(current=""):
+    return list(dict.fromkeys([*LOADING_TYPES, str(current or "")]))
+
 
 # The lab's own table, column for column. This is the row that gets pasted
 # into the shared sheet, so its headers, its order and the way each number
@@ -4097,8 +4124,7 @@ def cached_detection(
     return frame, det, nucleus, probe_box
 
 
-@st.cache_data(show_spinner="Tracking the cell through the video…",
-               max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=4)
 def cached_track(path, signature, n_samples, roi, sensitivity, strip_lines, start, end,
                  enhance=None, cell_side="anywhere", reject_dark=True,
                  find_nucleus=False, appearance="either"):
@@ -5915,7 +5941,7 @@ def fit_at_the_current_settings(model, lo, hi, terms):
     if not terms:
         return
     if wants_confinement() and hasattr(model, "scan_confinement"):
-        with st.spinner("Measuring the confinement at these boundaries…"):
+        with _timed_spinner("Measuring the confinement at these boundaries…"):
             try:
                 scan = model.scan_confinement(
                     lo, hi,
@@ -9034,7 +9060,7 @@ def video_facts_panel(path):
                    "video's frame rate and format here.")
         return
     try:
-        with st.spinner("Reading the video's frame times…"):
+        with _timed_spinner("Reading the video's frame times…"):
             facts = motion_facts(path, video_signature())
     except Exception as exc:
         st.caption(f"🎞 Could not read the video's details: {exc}")
@@ -9313,7 +9339,7 @@ def motion_link_panel():
     if not re.search(r"\.(mp4|avi|mov|mkv|m4v|wmv|webm)$", name, re.I):
         name = "linked_video.mp4"
     destination = os.path.join(tempfile.gettempdir(), f"afm_video_{name}")
-    bar = st.progress(0.0, text="Downloading…")
+    bar = _timed_progress(0.0, text="Downloading…")
 
     def tick(done, total):
         if total:
@@ -10626,7 +10652,7 @@ def stage_correct_controls(frame_no):
     result, held = stage_result()
     row = stage_row(result, frame_no)
     if result is None:
-        st.info("Run the tracking first (🎯 Fiducial tracking, below).",
+        st.info("Run the tracking first (🎯 Automatic tracking, below).",
                 icon="ℹ️")
         return
     if row is None or int(frame_no) <= int(result["frames"][0]):
@@ -10970,7 +10996,7 @@ def video_stage(path, details):
             st.image(painted, **STRETCH)
             if mode != STAGE_LOOK:
                 st.caption("Clicking needs streamlit-drawable-canvas; the "
-                           "fiducials can be typed on 🎯 Fiducial tracking.")
+                           "fiducials can be typed on 🎯 Automatic tracking.")
         st.caption(f"Frame {int(frame_no)} of {last} · "
                    f"t = {ct.format_time(int(frame_no) / fps)}"
                    + ("" if box[2] - box[0] == frame.shape[1]
@@ -11799,6 +11825,8 @@ def od_store():
                                     OneDriveStore)
         except Exception:
             pass
+    if onedrive_store is not None:
+        onedrive_store.AFM_ACCESS_CONTROL = True
     # an older onedrive_store.py does not know every folder this app.py
     # saves into (📌 Figures, 📊 Across cells). Taught here, so that a
     # figure is written where it is looked for, and so that the store's
@@ -11909,7 +11937,7 @@ def db_items(refresh=False):
         try:
             s["_db_items"] = store.load_items_index()
             db_touch()
-            s["_db_cells"] = store.cell_names()
+            s["_db_cells"] = store.cell_names(items=s["_db_items"]) if isinstance(store, onedrive_store.OneDriveStore) else store.cell_names()
             s.pop("_db_read_error", None)
             db_lists_mended(store, holder)
             if shared:
@@ -12079,14 +12107,21 @@ def db_warm():
         return
     try:
         cards, items = store.load_indexes()
+        names = (store.cell_names(items=items, cards=cards)
+                 if isinstance(store, onedrive_store.OneDriveStore)
+                 else store.cell_names())
     except Exception as exc:
         s["_db_read_error"] = f"the database: {exc}"
         return
     s["_db_cards"], s["_db_items"] = cards, items
+    s.pop("_db_read_error", None)
+    s["_db_cells"] = names
     db_touch()
+    db_lists_mended(store, holder)
     if shared:
-        holder.update(cards=cards.copy(), cards_at=time.time(),
-                      items=items.copy(), items_at=time.time())
+        holder.update(cards=s["_db_cards"].copy() if s.get("_db_cards") is not None else None,
+                      cards_at=time.time(), items=s["_db_items"].copy(),
+                      cells=list(s["_db_cells"]), read_at=time.time())
 
 
 def db_card(cell):
@@ -13606,8 +13641,9 @@ def db_save_item(kind, package, cell, name, notes, who, item_id=None):
                   item_id=item_id or f"{now:%Y-%m-%d %H%M%S} {name}",
                   saved_at=now.isoformat(timespec="seconds"),
                   tab=CELL_KINDS[kind], analysed_by=who)
-    saved = store.save_item(record, files)
-    db_items_stale()
+    with _timed_spinner("Uploading results to OneDrive…"):
+        saved = store.save_item(record, files)
+        db_items_stale()
     return saved or {}
 
 
@@ -13863,7 +13899,7 @@ def cell_db_box(kind, package, restore, default_name="", can_save=True,
                          help="Into the cell's OneDrive folder: the data, "
                               "every setting and the results, so it opens "
                               "again here exactly as it is."):
-                with st.spinner(f"Saving to {cell}…"):
+                with _timed_spinner(f"Saving to {cell}…"):
                     try:
                         saved = db_save_item(kind, package, cell, name,
                                              notes, who)
@@ -14355,7 +14391,7 @@ def motion_clip_panel(path, details):
                  disabled=hi <= lo, **STRETCH):
         name = clip_file
         destination = os.path.join(tempfile.gettempdir(), name)
-        bar = st.progress(0.0, text="Cutting…")
+        bar = _timed_progress(0.0, text="Cutting…")
 
         def _tick(done, total):
             bar.progress(min(1.0, done / float(max(total, 1))),
@@ -16170,9 +16206,11 @@ def auto_outline_panel(path, frame_index, circle=None):
     return points if len(points) >= 3 else None
 
 
-def auto_panel(path, details):
+def auto_panel(path, details, run_slot=None):
     """The 🤖 sub-tab: choose a range, press go, read the result."""
     if aa is None or AUTO_ERROR:
+        if run_slot is not None:
+            run_slot.button("Run Automatic Analysis", key="au_unavailable", disabled=True, **STRETCH)
         st.error("The automatic analysis needs **auto_analysis.py** beside "
                  "app.py" + (f" ({AUTO_ERROR})." if AUTO_ERROR else "."),
                  icon="🚫")
@@ -16318,42 +16356,41 @@ def auto_panel(path, details):
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
     signature += repr([(round(a, 3), round(b, 3)) for a, b in under])
 
-    if st.button("▶️ Run the automatic analysis", key="au_go",
-                 type="primary", **STRETCH):
-        bar = st.progress(0.0, text="Reading the video…")
-        seen = {"at": 0.0}
-
-        def _tick(done, total):
-            fraction = float(done) / float(max(total, 1))
-            if fraction - seen["at"] >= 0.02 or fraction >= 1.0:
-                seen["at"] = fraction
-                bar.progress(min(1.0, fraction),
-                             text=f"Analysing… {int(fraction * 100)} % "
-                                  f"({done:,} of {total:,} frames)")
-            return False
-
+    job = st.session_state.get("_background_auto_job")
+    launch = run_slot if run_slot is not None else st
+    if launch.button("▶️ Run Automatic Analysis", key="au_go",
+                     type="primary", disabled=job is not None, **STRETCH):
         try:
-            res = aa.AutoCellAnalysis.analyze(
-                path, start_frame=int(start), end_frame=int(end),
-                um_per_px=um_per_px, probe_diameter_um=probe_um,
-                hint_xy=hint, progress_callback=_tick,
-                probe_hint=probe_hint, cell_outline=outline,
-                under_probe=under)
+            st.session_state["_background_auto_job"] = AnalysisJob(
+                aa.AutoCellAnalysis.analyze, path, signature,
+                dict(start_frame=int(start), end_frame=int(end),
+                     um_per_px=um_per_px, probe_diameter_um=probe_um,
+                     hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
+                     under_probe=under), os.path.basename(path))
+            st.rerun()
         except Exception as exc:
-            bar.empty()
-            st.error(f"{exc}", icon="🚫")
-        else:
-            bar.empty()
-            if res is not None and um_per_px:
-                # Say where the scale came from in this page's words, not
-                # the desktop's ("scale locked in Step 2").
-                res["scale_source"] = {
-                    "sphere": f"probe sphere, {probe_um:g} µm wide",
-                    "tracking": "the corner-tracking setting",
-                    "typed": "typed in",
-                }.get(source, res["scale_source"])
-            st.session_state["au_result"] = res
-            st.session_state["au_signature"] = signature
+            st.error(str(exc))
+    job = st.session_state.get("_background_auto_job")
+    if job is not None:
+        status, done, total, elapsed, eta, error = job.snapshot()
+        st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
+                   "You can browse other pages while it runs.")
+        if status == "Completed":
+            if job.signature != signature:
+                st.warning("Return to the original video, range and settings to collect this result.")
+            elif st.button("Collect completed analysis", key="au_collect", type="primary"):
+                res = job.result
+                res["video_path"] = path
+                if res is not None and um_per_px:
+                    res["scale_source"] = {
+                        "sphere": f"probe sphere, {probe_um:g} µm wide",
+                        "tracking": "the corner-tracking setting",
+                        "typed": "typed in",
+                    }.get(source, res["scale_source"])
+                st.session_state["au_result"] = res
+                st.session_state["au_signature"] = signature
+                st.session_state.pop("_background_auto_job", None)
+                st.rerun()
 
     res = st.session_state.get("au_result")
     if res is not None:
@@ -16424,12 +16461,12 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
                 ct.gray_for_lk(frame_bgr, contrast), seeds)
         except Exception:
             pass
-    bar = st.progress(0.0, text="Tracking…")
+    bar = _timed_progress(0.0, text="Tracking…")
     seen = {"at": 0.0}
 
     def _tick(done, total):
         fraction = float(done) / float(max(total, 1))
-        if fraction - seen["at"] >= 0.02 or fraction >= 1.0:
+        if fraction >= 0.0:
             seen["at"] = fraction
             bar.progress(min(1.0, fraction),
                          text=f"Tracking… {int(fraction * 100)} % "
@@ -16533,7 +16570,7 @@ def component_screen_panel(model, epsilon, force_N):
             st.caption("Not screened yet. The ticks and the order above are "
                        "one arrangement out of 384; this tries them all.")
     if pressed:
-        bar = st.progress(0.0, text="Four components, every arrangement…")
+        bar = _timed_progress(0.0, text="Four components, every arrangement…")
         seen = {"size": None}
 
         def tick(size, done, possible):
@@ -20144,7 +20181,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             st.session_state["pw_eps_way"] = "found"
         placements = current_placements(epsilon, force_N)
         if placements is None:
-            with st.spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
+            with _timed_spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
                 placements = compute_placements(model, epsilon, force_N)
             st.session_state["pw_placements"] = placements
         key, reason = select_placement(
@@ -20163,7 +20200,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             st.session_state["pw_best_carry"] = None
             st.session_state["pw_mixture"] = None
             return
-        with st.spinner("Trying every component both ways…"):
+        with _timed_spinner("Trying every component both ways…"):
             found_mix = best_mixture(epsilon, force_N, model)
         st.session_state["pw_mixture"] = found_mix
         st.session_state["pw_best_carry"] = (list(found_mix["carry"])
@@ -20201,7 +20238,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
     def find_early_arrangement():
         """The pinned arrangement, with ε₁ found inside its band."""
         pin_early_arrangement()
-        with st.spinner("Finding where the cytoskeleton joins…"):
+        with _timed_spinner("Finding where the cytoskeleton joins…"):
             refit_early_order()
         st.session_state["pw_eps_way"] = "typed"
         apply_board()
@@ -20350,7 +20387,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
         # the curve nobody wants to place by hand.
         settle_mixture()
         target_now = float(st.session_state.get("pw_target_r2", 0.999))
-        with st.spinner(f"Fitting this cell: placing ε₁, ε₂, ε₃ and moving "
+        with _timed_spinner(f"Fitting this cell: placing ε₁, ε₂, ε₃ and moving "
                         f"them until R² ≥ {target_now:g}…"):
             arrived = reach_the_target(
                 model, epsilon, force_N, target_now,
@@ -20749,7 +20786,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
     # 🎯 Reach R²: open the constraints out a step at a time until the
     # whole curve meets the target, and say what had to be opened.
     if reaching:
-        with st.spinner("Looking for boundaries that reach the target…"):
+        with _timed_spinner("Looking for boundaries that reach the target…"):
             found_reach = reach_the_target(model, epsilon, force_N,
                                            float(_pw_get("pw_target_r2", 0.999)))
         st.session_state["pw_reach_note"] = reach_note(
@@ -20788,7 +20825,7 @@ def piecewise_section(model, epsilon, force_N, rupture):
             method = st.session_state.get("pw_method", "refined")
             placements = current_placements(epsilon, force_N)
             if placements is None:
-                with st.spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
+                with _timed_spinner("Placing ε₁, ε₂, ε₃ for this cell…"):
                     placements = compute_placements(model, epsilon, force_N)
                 st.session_state["pw_placements"] = placements
             key, reason = select_placement(
@@ -22472,7 +22509,7 @@ def all_cells_tab():
         if sources and st.button(
                 f"▶ Fit all {len(sources)} files {where}: per-cell ε, θ̂, E",
                 type="primary", key="pw_batch_go", **STRETCH):
-            progress = st.progress(0.0)
+            progress = _timed_progress(0.0)
             collection, added, problems = batch_fit_files(
                 sources, unit_choice, height, heights=heights,
                 collection=collection, progress=progress)
@@ -24381,7 +24418,7 @@ def estimate_boundaries_now(model, lo, hi, terms, then_fit=False):
     fixed = {t for t in terms if st.session_state.get(f"_window_touched_{t}")}
     picks = hypotheses_for(cell_type, terms=terms, exact=True)
     candidates = []
-    with st.spinner("Reading the slope of the log curve, then fitting at "
+    with _timed_spinner("Reading the slope of the log curve, then fitting at "
                     "every placement it and the residual suggest…"):
         # 1. What the log curve says, on its own, with no fit involved.
         profile = log_slope_profile(model, lo, hi)
@@ -24668,7 +24705,7 @@ def free_placement_control(model, lo, hi, terms):
     if not st.button("Unconstrained window search: argmin S", key="free_placement",
                      **STRETCH):
         return
-    with st.spinner("Moving each range and scoring every placement…"):
+    with _timed_spinner("Moving each range and scoring every placement…"):
         try:
             found = search_term_windows(
                 model, lo, hi, terms,
@@ -26478,7 +26515,7 @@ def od_check_box(where):
                  help="Tries each step of connecting to OneDrive and says "
                       "which one fails and why. It only reads; it changes "
                       "nothing."):
-        with st.spinner("Checking…"):
+        with _timed_spinner("Checking…"):
             lines, store = od_check_steps()
         s["_od_check"] = lines
         if store is not None:
@@ -26684,7 +26721,38 @@ def onedrive_instructions():
 
 # ================================================================ sidebar ==
 
+def _analysis_manager_panel():
+    st.markdown("### Analysis Manager")
+    job = st.session_state.get("_background_auto_job")
+    if job is None:
+        st.caption("No background automatic video analysis running.")
+        return
+    status, done, total, elapsed, eta, error = job.snapshot()
+    st.caption(f"{job.label} · {status} · {_duration(elapsed)} elapsed")
+    if total:
+        st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} frames")
+    if eta is not None:
+        st.caption(f"~{_duration(eta)} remaining for frame processing; final calculations extra.")
+    if error:
+        st.error(error)
+    if status in ("Completed", "Failed", "Cancelled"):
+        if status == "Completed":
+            st.caption("Return to Automatic analysis to collect and save your result.")
+        if st.button("Discard job", key="_manager_discard"):
+            st.session_state.pop("_background_auto_job", None)
+            st.rerun()
+    else:
+        if st.button("Request cancellation", key="_manager_cancel", disabled=job.cancel.is_set()):
+            job.cancel.set()
+        if not hasattr(st, "fragment"):
+            st.button("Refresh progress", key="_manager_refresh")
+
+
 with st.sidebar:
+    if hasattr(st, "fragment"):
+        st.fragment(run_every=2 if st.session_state.get("_background_auto_job") else None)(_analysis_manager_panel)()
+    else:
+        _analysis_manager_panel()
     st.markdown("### ⚙️ Settings")
     hint("These apply everywhere in the app.")
 
@@ -27079,7 +27147,7 @@ with st.sidebar:
                     "no Drive storage of its own, so it cannot create one.",
                 )
                 if st.button("🔗 Connect", **STRETCH):
-                    with st.spinner("Opening the sheet…"):
+                    with _timed_spinner("Opening the sheet…"):
                         manager = initialize_sheets_manager(
                             spreadsheet_id=st.session_state["sheet_id"] or None
                         )
@@ -27140,11 +27208,11 @@ with st.sidebar:
                              "tries one write, so a Viewer-only share is "
                              "caught before a row goes missing.",
                     ):
-                        with st.spinner("Looking at the sheet…"):
+                        with _timed_spinner("Looking at the sheet…"):
                             ok, said = manager.check()
                         (st.success if ok else st.error)(said)
                     if st.button("↕️ Put the columns in order", **STRETCH):
-                        with st.spinner("Rewriting the header…"):
+                        with _timed_spinner("Rewriting the header…"):
                             ok, message = st.session_state["gs_manager"].reorder_columns()
                         (st.success if ok else st.error)(message)
                     st.caption(
@@ -28414,7 +28482,7 @@ with tab_analysis:
                 e1_col, e2_col = st.columns([1, 2])
                 with e1_col:
                     if st.button("🔬 Detect segments (changepoints)", type="secondary", **STRETCH):
-                        with st.spinner("Measuring the exponent along the curve…"):
+                        with _timed_spinner("Measuring the exponent along the curve…"):
                             st.session_state["exploration"] = model.explore_segments(
                                 terms=active or ("membrane", "interior", "nucleus")
                             )
@@ -28542,7 +28610,7 @@ with tab_analysis:
             # widget is built before any of them.
             if st.session_state.pop("_want_confinement_scan", False):
                 if hasattr(model, "scan_confinement"):
-                    with st.spinner("Refitting across a range of q…"):
+                    with _timed_spinner("Refitting across a range of q…"):
                         st.session_state["confinement_scan"] = model.scan_confinement(
                             fit_lo, fit_hi,
                             e1=float(st.session_state["segment_break_1"]),
@@ -28641,7 +28709,7 @@ with tab_analysis:
                 b1, b2 = st.columns([1, 1])
                 with b1:
                     if st.button("🔎 Estimate ε₁, ε₂: grid argmin S(ε₁, ε₂)", **STRETCH):
-                        with st.spinner("Scanning boundaries…"):
+                        with _timed_spinner("Scanning boundaries…"):
                             scan_breaks = model.scan_segment_breaks(
                                 fit_lo, fit_hi, terms=active or ("membrane", "interior"),
                                 weighting=st.session_state["weighting"],
@@ -28724,7 +28792,7 @@ with tab_analysis:
                         "🧩 Select composition by cross-validation, then fit", type="primary",
                         disabled=not can_search, **STRETCH,
                     ) and can_search:
-                        with st.spinner(
+                        with _timed_spinner(
                             "Fitting all four combinations at their own best "
                             "boundaries and cross-validating each…"
                         ):
@@ -29149,7 +29217,7 @@ with tab_analysis:
                             fit_offset=st.session_state["fit_offset"],
                         )
                 elif coupling == "auto":
-                    with st.spinner("Fitting every model and comparing…"):
+                    with _timed_spinner("Fitting every model and comparing…"):
                         comparison = compare_couplings(model, fit_lo, fit_hi, terms=active)
                     if comparison.get("success"):
                         fit = comparison["fits"][comparison["best"]["coupling"]]
@@ -30437,7 +30505,7 @@ with tab_analysis:
                 disabled=bool(drive_blockers), **STRETCH,
             ):
                 try:
-                    with st.spinner("Uploading to OneDrive…"):
+                    with _timed_spinner("Uploading to OneDrive…"):
                         saved = send_cell_to_store(
                             drive_store, fit, epsilon, force_N, fitted,
                             date_acquired, model, stage_plan,
@@ -30715,8 +30783,12 @@ with tab_motion:
                     f"{ct.format_time(details['duration'])}")
 
         if not motion_ok or not details:
+            st.button("▶️ Run Automatic Analysis", key="au_no_video", disabled=True, **STRETCH)
+            st.button("▶️ Start Automatic Tracking", key="mt_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
+            auto_run_slot = st.container()
+            st.caption("Automatic analysis uses the range and scale settings below. Open Automatic analysis to review them and collect results.")
             video_facts_panel(motion_path)
             last = int(details["frame_count"]) - 1
             fps = float(details["fps"])
@@ -30727,14 +30799,17 @@ with tab_motion:
             video_stage(motion_path, details)
             with st.expander("📈 Plot options (every plot on this tab)"):
                 video_plot_controls()
-            (motion_track_tab, motion_auto_tab, motion_clip_tab) = st.tabs(
-                ["🎯 Fiducial tracking", "🤖 Automatic analysis",
+            (motion_auto_tab, motion_track_tab, motion_clip_tab) = st.tabs(
+                ["🤖 Automatic analysis", "🎯 Automatic tracking",
                  "✂️ Clip the video"])
             with motion_clip_tab:
                 motion_clip_panel(motion_path, details)
             with motion_auto_tab:
-                auto_panel(motion_path, details)
+                auto_panel(motion_path, details, run_slot=auto_run_slot)
             with motion_track_tab:
+                st.subheader("Automatic tracking · four fiducial points")
+                st.caption("Mark four points using Cell definition → Four points in the video viewer above, then start tracking. Review the range and settings below before running.")
+                tracking_launch = st.container()
 
                 # ---- 1 · where it starts, and the corners -----------------
                 start_frame = int(clamp_int(
@@ -30915,7 +30990,7 @@ with tab_motion:
                                 else f"▶️ Track the four corners with "
                                      f"{len(corrections)} correction"
                                      f"{'' if len(corrections) == 1 else 's'}")
-                    if st.button(go_label, key="mt_go",
+                    if tracking_launch.button("▶️ Start Automatic Tracking", key="mt_go",
                                  disabled=not ready, type="primary", **STRETCH):
                         motion_track(motion_path, frame_bgr, markers,
                                      start_frame, end_frame, area_anchored,
@@ -31007,7 +31082,7 @@ with tab_video:
                             token = st.secrets.get("box", {}).get("access_token")
                         except Exception:
                             token = None
-                        with st.spinner("Downloading…"):
+                        with _timed_spinner("Downloading…"):
                             dest = os.path.join(tempfile.gettempdir(), "afm_linked_video.mp4")
                             va.fetch_video(st.session_state["video_link"], dest, box_token=token)
                         st.session_state["video_path"] = dest
@@ -31323,21 +31398,22 @@ with tab_video:
 
                 if st.button("🔬 Track the cell through the video", type="primary", **STRETCH):
                     try:
-                        st.session_state["video_track"] = cached_track(
-                            path,
-                            signature,
-                            60,
-                            roi,
-                            float(st.session_state["video_sensitivity"]),
-                            bool(st.session_state["video_strip_lines"]),
-                            int(contact_frame),
-                            int(end_frame),
-                            enhancement(),
-                            st.session_state["video_cell_side"],
-                            bool(st.session_state["video_reject_dark"]),
-                            bool(st.session_state["video_find_nucleus"]),
-                            st.session_state["video_appearance"],
-                        )
+                        with _timed_spinner("Tracking the cell through the video…"):
+                            st.session_state["video_track"] = cached_track(
+                                path,
+                                signature,
+                                60,
+                                roi,
+                                float(st.session_state["video_sensitivity"]),
+                                bool(st.session_state["video_strip_lines"]),
+                                int(contact_frame),
+                                int(end_frame),
+                                enhancement(),
+                                st.session_state["video_cell_side"],
+                                bool(st.session_state["video_reject_dark"]),
+                                bool(st.session_state["video_find_nucleus"]),
+                                st.session_state["video_appearance"],
+                            )
                     except Exception as exc:
                         st.error(f"Tracking failed: {exc}")
 
@@ -34100,7 +34176,7 @@ with tab_db:
         if st.button("🔄 Refresh from the sheet", key="db_sheet_refresh"):
             st.session_state["sheet_rows"] = None
         if st.session_state.get("sheet_rows") is None:
-            with st.spinner("Reading the sheet…"):
+            with _timed_spinner("Reading the sheet…"):
                 try:
                     st.session_state["sheet_rows"] = sheet.get_all_cells()
                 except Exception as exc:
@@ -34168,7 +34244,7 @@ with tab_db:
             if st.button("🛠️ Rebuild index", **STRETCH,
                          help="Reads every cell's record.json and writes a fresh "
                               "index. Slower, but it recovers a stale or damaged one."):
-                progress = st.progress(0.0, text="Reading cells…")
+                progress = _timed_progress(0.0, text="Reading cells…")
                 try:
                     st.session_state["archive_index"] = store.rebuild_index(
                         progress=lambda n, total, name: progress.progress(
@@ -34183,7 +34259,7 @@ with tab_db:
 
         if st.session_state.get("archive_index") is None:
             try:
-                with st.spinner("Loading the index…"):
+                with _timed_spinner("Loading the index…"):
                     st.session_state["archive_index"] = store.load_index()
             except Exception as exc:
                 st.error(str(exc))
@@ -34315,7 +34391,7 @@ with tab_db:
                 if st.button("🔁 Refit selected with current settings",
                              disabled=not selected, **STRETCH):
                     settings = current_fit_settings()
-                    progress = st.progress(0.0, text="Refitting…")
+                    progress = _timed_progress(0.0, text="Refitting…")
                     done, failed = [], []
                     for n, cell_id in enumerate(selected, start=1):
                         progress.progress(n / len(selected), text=f"{cell_id} ({n}/{len(selected)})")
@@ -49082,18 +49158,39 @@ def cells_cover(card, pictures):
     return None
 
 
+CELL_AFM_FIELDS = {
+    "AFM Time-series Pre-Loading Median Force (nN)": "afm_pre_median_nn",
+    "Loading #1 (nN)": "afm_loading_1_nn",
+    "Post-Loading Median Force (nN)": "afm_post_median_nn",
+    "Loading #2 (nN)": "afm_loading_2_nn",
+    "Height (µm)": "afm_height_um",
+}
+CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
+               "Young's Modulus Ec (kPa)": "Ec_kPa",
+               "Young's Modulus En (kPa)": "En_kPa"}
+CELL_LIBRARY_ORDER = ["Name", "Preview", "Cell", "Date", "Relaxed", "Contracted",
+                      "Width", "Area", "Cantilever", "Cell type", "Type of Loading",
+                      *CELL_AFM_FIELDS, *CELL_MODULI]
+
+
+def cells_library_order(frame):
+    return [c for c in CELL_LIBRARY_ORDER if c in frame] + [
+        c for c in frame if c not in CELL_LIBRARY_ORDER and not c.startswith("_")]
+
+
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", "Sample", "Condition", "Tags", "Notes",
+                 "Cell type", "Type of Loading", "Sample", "Condition", "Tags", "Notes",
                  "Analyses", "Normality", "_normal_share"]
 CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
+CELLS_COLUMNS += list(CELL_AFM_FIELDS) + list(CELL_MODULI)
 CELLS_COLUMNS += ["Saved", "Last saved", "Analysed by", "_card"]
 
 
 # What can be changed from the list, and the card field each writes to.
 CELLS_EDITABLE = {"Name": "name", "Date": "date", "Cantilever": "cantilever",
-                  "k (N/m)": "k", "Cell type": "cell_type",
+                  "k (N/m)": "k", "Cell type": "cell_type", "Type of Loading": "loading_type",
                   "Sample": "sample", "Condition": "condition",
-                  "Tags": "tags", "Notes": "notes"}
+                  "Tags": "tags", "Notes": "notes", **CELL_AFM_FIELDS}
 
 
 def cells_edit_table(table):
@@ -49127,14 +49224,17 @@ def cells_edit_table(table):
             "Update onedrive_store.py and it will keep them.", icon="⚠")
     after = st.data_editor(
         before, hide_index=True, **STRETCH, key="cells_editor",
+        column_order=cells_library_order(before),
         disabled=locked, num_rows="fixed",
         column_config={
+            **CELLS_MEASUREMENT_HEADERS,
             "Cell": st.column_config.TextColumn(
                 help="Which cell this row is; it cannot be changed here."),
             "Tags": st.column_config.TextColumn(
                 help="Anything you want to find them by later: "
                      "treated, discard, redo, paper figure 2…"),
             "Notes": st.column_config.TextColumn(width="large"),
+            "Type of Loading": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*LOADING_TYPES, *before["Type of Loading"].astype(str).tolist()]))),
             "k (N/m)": st.column_config.TextColumn(
                 help="Typed as text so an empty one stays empty.")})
     changed = cells_changes(before, after)
@@ -49290,7 +49390,7 @@ def cells_normal_of(mine):
 def cells_stamp():
     """What the catalog is built from, to tell when it has changed."""
     s = st.session_state
-    return (int(s.get("_db_ver", 0) or 0), str(s.get("db_cell") or ""))
+    return int(s.get("_db_ver", 0) or 0)
 
 
 def cells_catalog():
@@ -49316,16 +49416,24 @@ def cells_catalog():
     if cards is not None and not cards.empty and "cell" in cards:
         names |= {str(c) for c in cards["cell"] if str(c).strip()}
     fitted = db_fitted()
+    stamp = cells_stamp()  # db_fitted may invalidate the catalog on its first read
     fits = {}
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         fits = fitted["cell_id"].astype(str).value_counts().to_dict()
         names |= {c for c in fits if c.strip() and c != "nan"}
+    fit_map = {}
+    if fitted is not None and not fitted.empty and "cell_id" in fitted:
+        ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
+        fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
     rows = []
+    grouped = ({str(k): v for k, v in items.groupby(items["cell"].astype(str), sort=False)}
+               if items is not None and not items.empty and "cell" in items else {})
+    card_map = ({str(r["cell"]): {k: ("" if str(v) == "nan" else v)
+                 for k, v in r.items()} for r in cards.to_dict("records")}
+                if cards is not None and "cell" in cards else {})
     for cell in sorted(names, key=str.lower):
-        card = db_card(cell)
-        mine = pd.DataFrame()
-        if items is not None and not items.empty and "cell" in items:
-            mine = items[items["cell"].astype(str) == cell]
+        card = card_map.get(cell, {})
+        mine = grouped.get(cell, pd.DataFrame())
         saved = (sorted(str(v) for v in mine["saved_at"].dropna())
                  if "saved_at" in mine else [])
         k = str(card.get("k") or "")
@@ -49355,10 +49463,20 @@ def cells_catalog():
             vals[vlabel] = ("" if v is None else
                             aa.AutoCellAnalysis.pm(v, vsd, vfmt,
                                                    vunit or ""))
+        afm = {label: str(card.get(field) or "") for label, field in CELL_AFM_FIELDS.items()}
+        fit = fit_map.get(cell, {})
+        if not afm["Height (µm)"]:
+            height = pd.to_numeric(fit.get("cell_height_um"), errors="coerce")
+            if pd.notna(height):
+                afm["Height (µm)"] = f"{height:.6g}"
+        for label, field in CELL_MODULI.items():
+            value = pd.to_numeric(fit.get(field), errors="coerce")
+            afm[label] = f"{value:.6g}" if pd.notna(value) else ""
         rows.append({
-            "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
+            **afm, "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
+            "Type of Loading": str(card.get("loading_type") or ""),
             "Sample": str(card.get("sample") or ""),
             "Condition": str(card.get("condition") or ""),
             "Tags": str(card.get("tags") or ""),
@@ -49375,7 +49493,7 @@ def cells_catalog():
     return frame
 
 
-CELLS_MODES = ("🗂 All cells", "🧫 One cell")
+CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment")
 # a cell's pictures shown at first in its own view (then: Show all)
 CELLS_PICTURES_SHOWN = 12
 CELLS_NO_PICTURE = (
@@ -49458,6 +49576,102 @@ def cells_img(url, height, link="", video=False):
             f"{tag}</div>")
 
 
+# Measurements can be calibrated or uncalibrated. Keep the stored unit
+# on every value and describe both supported units in the display header.
+CELLS_MEASUREMENT_HEADERS = {
+    "Length": "Length (µm / px)",
+    "Relaxed": "Relaxed length (µm / px)",
+    "Contracted": "Contracted length (µm / px)",
+    "Shortening": "Shortening (µm / px)",
+    "Width": "Width (µm / px)",
+    "Area": "Area (µm² / px²)",
+    "Cell type": "Type",
+}
+
+
+def cells_table_selected(key, names):
+    """Selection callback runs before the mode widget is instantiated."""
+    event = st.session_state.get(key) or {}
+    rows = event.get("selection", {}).get("rows", [])
+    st.session_state["_cells_selected_ids"] = [names[i] for i in rows if 0 <= i < len(names)]
+
+
+def cells_bulk_action(store, ids, action, experiment=None):
+    """Operate on explicit IDs only; never merge individual cell records."""
+    if action == "group":
+        if experiment not in store.load_experiments():
+            raise ValueError("Experiment no longer exists.")
+        cards = []
+        for cell in ids:
+            card = store.load_cell_info(cell)
+            if card is None:
+                raise ValueError(f"Cannot read {cell}'s card; no assignment made.")
+            cards.append(dict(card, sample=experiment))
+        store.save_many_cells(cards)
+        return
+    # Read indexes before moving any folders. Keep unrelated records intact.
+    indexes = [(store.load_cells_index(), "cell", lambda f: store.upload(store.root_folder, store.CELLS_INDEX, f.to_csv(index=False))),
+               (store.load_items_index(), "cell", store._put_items_index),
+               (store.load_index(), "cell_id", lambda f: store.upload(store.root_folder, store.INDEX_NAME, f.to_csv(index=False)))]
+    done, errors = [], []
+    for cell in ids:
+        path = f"{store.cells_folder()}/{onedrive_store.safe_name(cell)}"
+        try:
+            cells_bin(store, path)
+            done.append(cell)
+            store.__dict__.setdefault("_folders_seen", set()).discard(path)
+        except Exception as exc:
+            errors.append(f"{cell}: {exc}")
+    if done:
+        for frame, column, write in indexes:
+            if column in frame and frame[column].astype(str).isin(done).any():
+                try:
+                    write(frame[~frame[column].astype(str).isin(done)])
+                except Exception as exc:
+                    errors.append(f"Index cleanup ({column}): {exc}")
+        if st.session_state.get("db_cell") in done:
+            st.session_state["db_cell"] = ""
+    if errors:
+        raise RuntimeError(f"Moved {len(done)} cells to recycle bin. " + "; ".join(errors))
+
+
+def cells_bulk_controls(store, catalog, experiments):
+    s = st.session_state
+    if not is_admin():
+        s.pop("_afm_bulk_pending", None)
+        return
+    pending = s.get("_afm_bulk_pending")
+    if not pending:
+        return
+    ids = [x for x in pending["ids"] if x in set(catalog["Cell"].astype(str))]
+    if not ids:
+        s.pop("_afm_bulk_pending", None)
+        return
+    with st.container(border=True):
+        st.write(f"Selected ({len(ids)}): " + ", ".join(ids))
+        action = pending["action"]
+        target = None
+        if action == "trash":
+            st.warning("Move these entire cell folders and their files to OneDrive's recycle bin?")
+        else:
+            target = st.selectbox("Assign to experiment", ["", *experiments], format_func=lambda x: experiments[x].get("title") or x if x else "Choose experiment", key="afm_bulk_target")
+            st.caption("Only experiment membership changes. Existing cell measurements and metadata are retained.")
+        a, b = st.columns(2)
+        if a.button("Confirm trash" if action == "trash" else "Assign cells", disabled=action == "group" and not target, key="afm_bulk_confirm"):
+            try:
+                cells_bulk_action(store, ids, action, target)
+                s["_cells_note"] = f"✅ Updated {len(ids)} cells."
+            except Exception as exc:
+                s["_cells_note"] = f"⚠️ {exc}"
+            s.pop("_afm_bulk_pending", None)
+            s["_afm_grid_generation"] = s.get("_afm_grid_generation", 0) + 1
+            cells_read_again()
+            st.rerun()
+        if b.button("Cancel", key="afm_bulk_cancel"):
+            s.pop("_afm_bulk_pending", None)
+            st.rerun()
+
+
 def cells_gallery(catalog):
     """🗂 All cells: a card each (its picture, ID, date, cantilever and
     what is saved), or a table, searched and sorted; Open shows the cell
@@ -49468,21 +49682,21 @@ def cells_gallery(catalog):
         n1, n2, n3, n4 = st.columns([2.6, 1.2, 1, 1.3],
                                     vertical_alignment="bottom")
         n1.text_input("A new cell: its name or ID", key="cells_newname",
-                      on_change=cells_make,
+                      on_change=cells_make, disabled=not is_admin(),
                       placeholder="2026-11-27_03, “well B3”… then Enter",
                       help="A cell is made with nothing in it. Its files, "
                            "pictures and card go in whenever you like, and "
                            "every tab saves into it from then on.")
         n2.button(f"📅 {db_next_id()}", key="cellsb_today", **STRETCH,
-                  on_click=cells_make_next,
+                  on_click=cells_make_next, disabled=not is_admin(),
                   help="Today's date and the next number free among "
                        "today's cells, as a cell's video is named.")
         n3.button("➕ New cell", key="cellsb_new", type="primary",
-                  on_click=cells_make, **STRETCH,
+                  on_click=cells_make, disabled=not is_admin(), **STRETCH,
                   help="Make the cell typed on the left.")
         n4.button("🔗 Merge two cells", key="cellsb_mergeopen", **STRETCH,
                   on_click=lambda: s.update(_cells_merge_open=True),
-                  disabled=len(catalog) < 2,
+                  disabled=not is_admin() or len(catalog) < 2,
                   help="Two entries of one cell put together: everything "
                        "moves into the ID you keep."
                        if len(catalog) > 1 else "Two cells are needed.")
@@ -49496,7 +49710,7 @@ def cells_gallery(catalog):
     for name in catalog["Cell"].astype(str):
         groups.setdefault(cells_same_cell(name), []).append(name)
     doubled = [sorted(g) for g in groups.values() if len(g) > 1]
-    if doubled:
+    if doubled and is_admin():
         with st.container(border=True):
             st.warning("The same cell written two ways, by the look of it: "
                        + "; ".join(" and ".join(cells_md(c) for c in g)
@@ -49512,7 +49726,8 @@ def cells_gallery(catalog):
                       on_click=lambda: s.update(
                           cellsm_a=doubled[0][0], cellsm_b=doubled[0][1],
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
-    cells_merge_two(catalog)
+    if is_admin():
+        cells_merge_two(catalog)
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
@@ -49521,16 +49736,44 @@ def cells_gallery(catalog):
         s["cells_sort"] = CELLS_SORT[0]
     c2.selectbox("Sort", CELLS_SORT, key="cells_sort")
     if s.get("cells_view") not in CELLS_VIEW:
-        s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[0]
+        s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[1]
     c3.segmented_control("View", CELLS_VIEW, key="cells_view")
     s["_cells_view_last"] = s["cells_view"]
     c4.toggle("✏️ Edit", key="cells_edit",
-              disabled=s["cells_view"] != CELLS_VIEW[1],
+              disabled=not is_admin() or s["cells_view"] != CELLS_VIEW[1],
               help="Change names, dates, conditions, tags and notes "
                    "straight in the table, for as many cells as you "
                    "like at once, then save them together. Only in "
                    "📋 Table.")
-    shown = catalog
+    store = cell_store()
+    try:
+        if "_nb_experiments" not in s:
+            s["_nb_experiments"] = store.load_experiments()
+        experiments = s["_nb_experiments"]
+    except Exception as exc:
+        st.warning(f"Experiment list unavailable: {exc}")
+        experiments = {}
+    cells_bulk_controls(store, catalog, experiments)
+    loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
+    shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
+    grid_area, navigator = st.columns([4, 1.25], gap="medium")
+    samples = catalog["Sample"].fillna("").astype(str)
+    options = ["All cells", "Unassigned", *sorted(set(samples) - {""} | set(experiments))]
+    def experiment_label(x):
+        if x == "All cells": return f"All cells ({len(catalog)})"
+        if x == "Unassigned": return f"Unassigned ({int((samples == '').sum())})"
+        return f"{experiments.get(x, {}).get('title') or x} ({int((samples == x).sum())})"
+    with navigator.container(border=True):
+        st.markdown("**Experiments**")
+        if s.get("afm_experiment_filter") not in options:
+            s["afm_experiment_filter"] = "All cells"
+        exp_filter = st.radio("Filter experiment", options, format_func=experiment_label, key="afm_experiment_filter", label_visibility="collapsed")
+        if st.button("Refresh experiments", key="afm_exp_refresh"):
+            s.pop("_nb_experiments", None)
+            st.rerun()
+        st.caption("Create experiments in the Experiment Notebook.")
+    if exp_filter != "All cells":
+        shown = shown[shown["Sample"].fillna("").astype(str) == ("" if exp_filter == "Unassigned" else exp_filter)]
     find = str(s.get("cells_find") or "").strip().lower()
     if find:
         text = shown.drop(columns=["_card", "_normal_share"],
@@ -49547,38 +49790,49 @@ def cells_gallery(catalog):
         return
     if s["cells_view"] == CELLS_VIEW[1]:
         table = shown.drop(columns=["_card"])
-        if s.get("cells_edit"):
+        if is_admin() and s.get("cells_edit"):
             cells_edit_table(table)
             return
-        event = st.dataframe(
-            table, hide_index=True, **STRETCH, key="cells_table",
-            on_select="rerun", selection_mode="single-row",
-            column_order=[c for c in table.columns
-                          if not c.startswith("_")],
-            column_config={
-                "_normal_share": None,
-                "Normality": st.column_config.TextColumn(
-                    help="How many of the cell's measures scatter in the "
-                         "ordinary way, from the newest Shapiro-Wilk run "
-                         "kept in it. Blank means none has been kept: "
-                         "keep one from 📊 Normality in 💓 Beat analysis "
-                         "when the recording is ready to report.")})
-        try:
-            rows = list(event.selection.rows or [])
-        except Exception:
-            rows = []
-        t1, t2 = st.columns(2)
-        if rows and rows[0] < len(table):
-            cell = str(table.iloc[rows[0]]["Cell"])
-            t1.button(f"Open {cell}", key="cellsb_table_open",
-                      type="primary", on_click=cells_open_card, args=(cell,),
-                      **STRETCH)
-        else:
-            t1.caption("Click a row to open its cell.")
-        t2.download_button(
+        # Keep the full library scrollable; only request thumbnails for a bounded page.
+        show_pics = st.toggle("Show thumbnails", value=True, key="cells_table_pics")
+        page_size = 24
+        pages = max(1, (len(table) + page_size - 1) // page_size)
+        page = st.selectbox("Thumbnail page", range(1, pages + 1),
+                            key="cells_thumb_page") if show_pics else 1
+        display = table.copy()
+        if show_pics:
+            names = list(table["Cell"].iloc[(page-1)*page_size:page*page_size])
+            pictures = db_pictures(names)
+            thumbs = {}
+            for cell in names:
+                cover = cells_cover(db_card(cell), pictures.get(cell, []))
+                thumbs[cell] = cover.get("thumb") if cover else None
+            display.insert(0, "Preview", display["Cell"].map(thumbs))
+        if "Preview" not in display:
+            display.insert(0, "Preview", None)
+        from cell_workspace import browse_grid
+        display["Experiment"] = display["Sample"].fillna("").astype(str).map(lambda x: experiments.get(x, {}).get("title") or x)
+        order = cells_library_order(display)
+        with grid_area:
+            event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
+                                key=f"afm_browse_grid_{s.get('_afm_grid_generation', 0)}", admin=is_admin())
+        if is_admin() and isinstance(event, dict) and event.get("action") in ("trash", "group") and event.get("token") != s.get("_afm_grid_event"):
+            s["_afm_grid_event"] = event.get("token")
+            ids = sorted(set(map(str, event.get("cells", []))) & set(table["Cell"].astype(str)))
+            if ids:
+                s["_afm_bulk_pending"] = dict(action=event["action"], ids=ids)
+                st.rerun()
+        if isinstance(event, dict) and event.get("action") == "open":
+            cell = str(event.get("cell", ""))
+            token = event.get("token")
+            if cell in set(table["Cell"].astype(str)) and token != s.get("_afm_grid_event"):
+                s["_afm_grid_event"] = token
+                s["_afm_pending_cell"] = cell
+                st.rerun()
+        st.download_button(
             "💾 This list (CSV)",
             table.drop(columns=["_normal_share"],
-                       errors="ignore").to_csv(index=False).encode("utf-8"),
+                       errors="ignore").reindex(columns=cells_library_order(table)).rename(columns=CELLS_MEASUREMENT_HEADERS).to_csv(index=False).encode("utf-8"),
                            file_name="cells.csv", mime="text/csv",
                            key="cellsb_listcsv", **STRETCH)
         return
@@ -49661,11 +49915,13 @@ def cells_card_box(store, cell, open_it=None):
                 "cantilever": card.get("cantilever") or "",
                 "k": card.get("k") or row.get("k (N/m)") or "",
                 "cell_type": card.get("cell_type") or "",
+                "loading_type": card.get("loading_type") or "",
                 "sample": card.get("sample") or "",
                 "condition": card.get("condition") or "",
                 "notes": card.get("notes") or "",
                 "cover": card.get("cover") or "",
                 "video": card.get("video") or ""}
+    defaults.update({field: card.get(field) or "" for field in CELL_AFM_FIELDS.values()})
     for name, value in defaults.items():
         s.setdefault(key(name), str(value))
     filled = any(str(card.get(f) or "").strip() for f in defaults
@@ -49698,7 +49954,12 @@ def cells_card_box(store, cell, open_it=None):
         b3.text_input("Condition", key=key("condition"),
                       placeholder="control, drug, stretched…",
                       help="What 📊 Across cells can group the cells by.")
+        st.selectbox("Type of Loading", loading_options(s.get(key("loading_type"))), key=key("loading_type"))
         st.text_area("Notes", key=key("notes"), height=70)
+        st.markdown("**AFM measurements**")
+        st.caption("Enter measured forces in nN and height in µm; leave unknown values blank.")
+        for label, field in CELL_AFM_FIELDS.items():
+            st.text_input(label, key=key(field))
         names = [p["name"] for p in pictures]
         videos = [p["name"] for p in pictures if p["kind"] == "video"]
         d1, d2 = st.columns(2)
@@ -49861,7 +50122,7 @@ def cells_video_box(cell, pictures):
             if v2.button("⬇️ Load it", key="cellsb_vidload", type="primary",
                          **STRETCH):
                 try:
-                    with st.spinner("Reading the video from OneDrive…"):
+                    with _timed_spinner("Reading the video from OneDrive…"):
                         data = cell_store().cell_file(
                             cell, chosen["name"], chosen.get("folder", ""))
                     import tempfile
@@ -50026,7 +50287,7 @@ def cells_backup(store, cell):
                                "Every analysis and raw file of this cell."):
                 status = col.empty()
                 try:
-                    with st.spinner("Reading OneDrive…"):
+                    with _timed_spinner("Reading OneDrive…"):
                         def tell(rel):
                             status.caption(f"⬇️ {rel}")
                         data, left = (store.cell_archive(cell, progress=tell)
@@ -51136,6 +51397,53 @@ def cells_to_force_motion(cell, name, when):
     app_open_tab("🤝 Force and motion")
 
 
+def cells_video_overview(cell, mine):
+    """Read saved video traces only, never rerun tracking to draw a preview."""
+    if mine.empty or not {"kind", "name", "item_id"}.issubset(mine.columns):
+        return
+    videos = mine[(mine["kind"].astype(str) == "data") &
+                  mine["name"].astype(str).str.contains("Video analysis", case=False, na=False)]
+    if videos.empty:
+        return
+    if "saved_at" in videos:
+        videos = videos.sort_values("saved_at", ascending=False)
+    rows = {str(r["item_id"]): r for r in videos.to_dict("records")}
+    with st.container(border=True):
+        st.markdown("#### Video analysis · Overview")
+        item = st.selectbox("Recording", list(rows),
+            format_func=lambda k: str(rows[k].get("name", k)) + " · " + fm_when(rows[k]),
+            key=f"cells_video_choice_{cell}")
+        cache = st.session_state.setdefault("_cells_video_preview", {})
+        key = (cell, item, cells_stamp())
+        try:
+            if key not in cache:
+                trace = fm_cell_trace(cell, item)
+                if len(cache) >= 4:
+                    cache.pop(next(iter(cache)))
+                cache[key] = trace
+            t, y, unit = cache[key]
+            fig = go.Figure(go.Scatter(x=t, y=y, mode="lines",
+                line=dict(color="#2878d0", width=1.5), connectgaps=False))
+            fig.update_layout(height=330, margin=dict(l=12,r=12,t=12,b=12),
+                xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})",
+                hovermode="x unified")
+            st.plotly_chart(fig, **STRETCH, key=f"cells_video_trace_{cell}_{item}",
+                            config={"displaylogo": False})
+        except Exception as exc:
+            st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
+        if st.toggle("Show this recording's saved values", value=True, key=f"cells_video_values_{cell}_{item}"):
+            try:
+                tables = st.session_state.setdefault("_cells_video_tables", {})
+                if key not in tables:
+                    raw = cells_item_file(cell_store(), cell, "data", item, "table.csv")
+                    if len(tables) >= 4:
+                        tables.pop(next(iter(tables)))
+                    tables[key] = pd.read_csv(io.BytesIO(bytes(raw)))
+                st.dataframe(tables[key], hide_index=True, **STRETCH)
+            except Exception as exc:
+                st.caption(f"Saved values unavailable: {exc}")
+
+
 def cells_at_a_glance(store, cell, card, mine):
     """
     What a cell is, the moment it opens: its picture on the left, what
@@ -51527,11 +51835,60 @@ def cells_files_panel(cell, files):
               args=(cell,), **STRETCH)
 
 
+def cells_workspace_panel(store, cell, rows):
+    from cell_workspace import floating_plots
+    st.markdown("#### Saved analyses")
+    records = {f"{r.get('kind')}:{r.get('item_id')}": r for r in rows}
+    if not records:
+        st.caption("No saved analyses yet.")
+        return
+    st.dataframe(pd.DataFrame([{"Analysis": str(r.get("name") or ""),
+        "Type": str(r.get("kind") or ""), "Saved": str(r.get("saved_at") or ""),
+        "Source": str(r.get("source") or "")} for r in records.values()]),
+        hide_index=True, height=220, **STRETCH)
+    choices = st.multiselect("Open plots in workspace", list(records),
+        format_func=lambda x: str(records[x].get("name") or x),
+        key=f"workspace_choices_{cell}")
+    cache = st.session_state.setdefault("_workspace_figures", {})
+    figures = []
+    for choice in choices:
+        r = records[choice]
+        kind, item = str(r.get("kind")), str(r.get("item_id"))
+        key = (cell, choice, str(r.get("saved_at")), cells_stamp())
+        try:
+            if key not in cache:
+                try:
+                    fig = pio.from_json(cells_item_file(store, cell, kind, item, "figure.json").decode("utf-8"))
+                except Exception:
+                    if kind == "data" and "video analysis" in str(r.get("name", "")).lower():
+                        t, y, unit = fm_cell_trace(cell, item)
+                        fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
+                        fig.update_layout(xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})")
+                    elif kind == "beats":
+                        t, y, unit = fm_force_trace(cell, item)
+                        fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
+                        fig.update_layout(xaxis_title="Time (s)", yaxis_title=unit)
+                    else:
+                        raise ValueError("No saved Plotly figure; open the original analysis or save its figure first.")
+                if len(cache) >= 12:
+                    cache.pop(next(iter(cache)))
+                cache[key] = fig
+            figures.append((choice, str(r.get("name") or choice), cache[key]))
+        except Exception as exc:
+            st.warning(f"{r.get('name')}: {exc}")
+    if figures:
+        floating_plots(cell, figures)
+    else:
+        st.caption("Choose saved figures or video / beat traces to arrange them in the workspace.")
+
+
 def cells_one(store, items):
     """🧫 One cell: its card, its pictures, everything saved in it (each
     opened again on its tab), its fitted moduli and its raw files; more of
     each added here or from any tab. -> the cell ('' for none)."""
     s = st.session_state
+    st.button("← Back to Cell Library", key="cells_back_library",
+              on_click=lambda: s.update(cells_mode=CELLS_MODES[0]))
     p1, p3 = st.columns([3, 1.2], vertical_alignment="bottom")
     with p1:
         cell = db_cell_picker("cells")
@@ -51565,7 +51922,6 @@ def cells_one(store, items):
              card.get("condition") or ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
-    cells_at_a_glance(store, cell, card, mine)
     if not mine.empty:
         st.button("▶️ Pick up where I left off", key="cellsb_resume",
                   type="primary", on_click=cells_resume, args=(cell,),
@@ -51583,8 +51939,6 @@ def cells_one(store, items):
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
-    cells_figures(store, cell, rows)
-    cells_tests_box(store, cell, rows)
     fresh = not rows and not files
     if fresh:
         # nothing in it yet: what the cell is comes first, then its
@@ -51602,19 +51956,20 @@ def cells_one(store, items):
         of_item = str(r.get("of_item") or "")
         if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
             filed.setdefault(of_item, []).append(str(r.get("name") or ""))
-    k1, k2, k3 = st.columns(3, gap="medium")
-    with k1.container(border=True):
-        cells_items_panel(cell, analyses, "🔬 Analyses, processed", "analyses",
-                          "Your worked versions of the recordings (Beat "
-                          "analysis, AFM output, force curves, Fourier…): "
-                          "the baseline, peaks, beat types and marks by "
-                          "hand, as you left them.", filed=filed)
-    with k2.container(border=True):
-        cells_items_panel(cell, plots, "📈 Plots", "plots",
-                          "Stack & compare, Series and 📊 Across cells "
-                          "plots saved in it.")
-    with k3.container(border=True):
+    left, main = st.columns([1.2, 3], gap="medium")
+    with left.container(border=True):
         cells_files_panel(cell, files)
+    with main:
+        st.markdown("#### Cell image and video data")
+        cells_at_a_glance(store, cell, card, mine)
+        cells_video_overview(cell, mine)
+        cells_workspace_panel(store, cell, rows)
+        with st.expander("Manage saved analyses and plots"):
+            cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
+            cells_items_panel(cell, plots, "Plots", "plots", "No plots yet.")
+        with st.expander("Saved figure tools and tests"):
+            cells_figures(store, cell, rows)
+            cells_tests_box(store, cell, rows)
     cells_send_box(cell, rows, files)
     if not mine.empty and "analysed_by" in mine:
         names = sorted({str(v).strip() for v in mine["analysed_by"]
@@ -51648,14 +52003,136 @@ def cells_read_again():
     db_cards(refresh=True)
     s.pop("_db_pics", None)
     s.pop("_cells_fitted", None)
+    s.pop("_cells_video_preview", None)
+    s.pop("_cells_video_tables", None)
     # the cards' fields filled again from the cards as read now
     for key in [k for k in s if str(k).startswith(("_cells_files_",
                                                     "cellcard_"))]:
         s.pop(key, None)
 
 
+def cells_experiment_notebook(store):
+    """Experiment-level notebook; each child remains a normal cell record."""
+    s = st.session_state
+    st.subheader("Experiment notebook")
+    st.caption("Create an experiment once, then add individual cells as you work. Files can be attached later.")
+    if s.get("_db_read_error"):
+        st.warning("Refresh the cell library successfully before editing the notebook.")
+        return
+    try:
+        if "_nb_experiments" not in s:
+            s["_nb_experiments"] = store.load_experiments()
+        experiments = s["_nb_experiments"]
+    except Exception as exc:
+        st.error(f"Could not read experiments: {exc}")
+        return
+    if st.button("Refresh experiments", key="nb9_refresh"):
+        s.pop("_nb_experiments", None)
+        st.rerun()
+    ids = sorted(experiments, key=lambda x: (experiments[x].get("date", ""), x), reverse=True)
+    options = [""] + ids
+    if s.get("nb9_selected") not in options:
+        s["nb9_selected"] = ""
+    if s.get("_nb9_next") in options:
+        s["nb9_selected"] = s.pop("_nb9_next")
+    selected = st.selectbox("Experiment", options, key="nb9_selected", format_func=lambda x: f"{experiments[x]['date']} · {experiments[x].get('title') or x}" if x else "+ New experiment")
+    record = experiments.get(selected, {})
+    key = "nb9_parent_" + (selected or "new")
+    import datetime as dt
+    try:
+        day = dt.date.fromisoformat(record.get("date", ""))
+    except ValueError:
+        day = dt.date.today()
+    with st.form(key):
+        date = st.date_input("Experiment date", value=day)
+        title = st.text_input("Experiment title", value=record.get("title", ""))
+        a, b = st.columns(2)
+        k = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
+        probe = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+        notes = st.text_area("Experiment description / general notes", value=record.get("notes", ""), height=220)
+        save = st.form_submit_button("Save experiment", type="primary")
+    if save:
+        try:
+            if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+                raise ValueError("Spring constant must be positive and finite.")
+            import uuid
+            eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
+            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes)
+            store.save_experiment(updated)
+            s["_nb_experiments"] = store.load_experiments()
+            s["_nb9_next"] = eid
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save experiment: {exc}")
+    if not selected:
+        st.info("Save the experiment first to start adding cells.")
+        return
+    cards = db_cards()
+    children = cards[cards["sample"].astype(str) == selected] if "sample" in cards else pd.DataFrame()
+    st.markdown(f"### Individual cells ({len(children)})")
+    st.caption("Each cell has its own notes, conditions, files and analyses. The experiment ID is stored in its Sample field; keep that field unchanged to retain the link.")
+    for _, row in children.iterrows():
+        cell = str(row["cell"])
+        with st.expander(f"{cell} · {row.get('name') or 'Cell notebook'}"):
+            with st.form("nb9_child_" + cell):
+                name = st.text_input("Cell title", value=str(row.get("name", "")))
+                a, b = st.columns(2)
+                typ = a.text_input("Cell type", value=str(row.get("cell_type", "")))
+                condition = b.text_input("Condition / treatment", value=str(row.get("condition", "")))
+                opts = loading_options(row.get("loading_type", ""))
+                loading = st.selectbox("Type of Loading", opts, index=opts.index(str(row.get("loading_type") or "")))
+                ck = a.text_input("Spring constant (N/m)", value=str(row.get("k", "")))
+                cp = b.text_input("Cantilever / probe", value=str(row.get("cantilever", "")))
+                cn = st.text_area("Cell observations, protocol and planned file names", value=str(row.get("notes", "")), height=180)
+                edit = st.form_submit_button("Save cell notes")
+            if edit:
+                try:
+                    if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                        raise ValueError("Spring constant must be positive and finite.")
+                    current = store.load_cell_info(cell)
+                    if current is None:
+                        raise ValueError("Could not read the current cell card; no changes saved.")
+                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn)
+                    store.save_cell_info(current)
+                    db_cards(refresh=True)
+                    st.success("Cell notes saved.")
+                except Exception as exc:
+                    st.error(str(exc))
+            st.button("Open cell · files, graphs and analyses", key="nb9_open_" + cell, on_click=cells_open_card, args=(cell,))
+    with st.expander("＋ Add individual cell", expanded=children.empty):
+        with st.form("nb9_add_" + selected, clear_on_submit=False):
+            cell = st.text_input("Unique cell ID")
+            name = st.text_input("Cell title (optional)")
+            a, b = st.columns(2)
+            typ = a.text_input("Cell type")
+            condition = b.text_input("Condition / treatment")
+            loading = st.selectbox("Type of Loading", LOADING_TYPES)
+            ck = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
+            cp = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+            cn = st.text_area("Cell observations and protocol", height=160)
+            files = st.text_area("Planned files / recording details")
+            add = st.form_submit_button("Add cell to experiment", type="primary")
+        if add:
+            try:
+                cell = cell.strip()
+                if not cell or onedrive_store.safe_name(cell) != cell:
+                    raise ValueError("Enter a valid unique cell ID.")
+                if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                    raise ValueError("Spring constant must be positive and finite.")
+                if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
+                    raise ValueError("That cell ID already exists; choose a unique ID.")
+                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
+                db_cards(refresh=True)
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not add cell: {exc}")
+
+
 def cells_tab():
     s = st.session_state
+    pending = s.pop("_afm_pending_cell", None)
+    if pending:
+        cells_open_card(pending)
     h1, h2 = st.columns([3, 1.3], vertical_alignment="center")
     h1.caption("Every cell in one place: its card (its ID, date, "
                "cantilever…), its pictures and everything saved in it from "
@@ -51680,6 +52157,7 @@ def cells_tab():
         (st.success if note.startswith("✅") else st.warning)(note)
     od_old_store_note("a cell's own name, merging two cells and the "
                       "figures' tags")
+    db_warm()
     db_items()
     db_cards()
     if s.get("_db_read_error"):
@@ -51704,11 +52182,15 @@ def cells_tab():
                        "which saved figures in a folder of its own. This "
                        "walks the cells' folders and puts whatever it "
                        "finds back in the list.")
+    if s["cells_mode"] == CELLS_MODES[2]:
+        cells_experiment_notebook(store)
+        return
     items = db_items()
     if s["cells_mode"] == CELLS_MODES[0]:
         with st.container(border=True):
             cells_gallery(cells_catalog())
-        cells_every_beat_table(items)
+        if st.toggle("Show database exports", key="cells_exports"):
+            cells_every_beat_table(items)
         cells_backup(store, str(s.get("db_cell") or ""))
         return
     cell = cells_one(store, items)
@@ -55291,7 +55773,7 @@ def fdb_save_part(cell, who):
                     if not group else
                     "They were saved as one analysis, so they are written "
                     "again together."):
-                with st.spinner(f"Saving to {came['cell']}…"):
+                with _timed_spinner(f"Saving to {came['cell']}…"):
                     try:
                         db_save_item(
                             "beats",
@@ -55319,7 +55801,7 @@ def fdb_save_part(cell, who):
                      "(before, after, the cue…), each with its settings, "
                      "peaks and marks, and the figures drawn here (the ⚖️ "
                      "comparisons). It opens again with all of them."):
-            with st.spinner(f"Saving to {cell}…"):
+            with _timed_spinner(f"Saving to {cell}…"):
                 try:
                     whole = db_save_item("beats", bt_db_package_all, cell,
                                          name, notes, who)
@@ -55342,7 +55824,7 @@ def fdb_save_part(cell, who):
                            "its own name, with these notes.") \
         if many else False
     if one:
-        with st.spinner(f"Saving to {cell}…"):
+        with _timed_spinner(f"Saving to {cell}…"):
             try:
                 saved = db_save_item(kind, package, cell, name, notes, who)
                 filed = (bt_signal_saved(s.get("bt_pick"), cell, name,
@@ -55359,7 +55841,7 @@ def fdb_save_part(cell, who):
                 st.error(f"Could not save it: {exc}")
     if every:
         done, failed = [], []
-        bar = st.progress(0.0)
+        bar = _timed_progress(0.0)
         for n, sid in enumerate(list(sets), start=1):
             label = str(sets[sid].get("name") or sid)
             try:
