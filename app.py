@@ -807,6 +807,11 @@ st.set_page_config(
 )
 
 
+from afm_permissions import is_admin, require_admin, admin_panel
+if onedrive_store is not None:
+    onedrive_store.AFM_ACCESS_CONTROL = True
+admin_panel()
+
 def page_reload():
     """The page loaded again from the start: a new session, every upload
     box empty (Streamlit's upload boxes keep their files in the page, so
@@ -11820,6 +11825,8 @@ def od_store():
                                     OneDriveStore)
         except Exception:
             pass
+    if onedrive_store is not None:
+        onedrive_store.AFM_ACCESS_CONTROL = True
     # an older onedrive_store.py does not know every folder this app.py
     # saves into (📌 Figures, 📊 Across cells). Taught here, so that a
     # figure is written where it is looked for, and so that the store's
@@ -12344,6 +12351,7 @@ def cells_ensure_card(store, cell, **fields):
 def cells_save_name(cell, key):
     """💾 A cell's name, kept on its card at once (named while its video
     is being looked through, say)."""
+    require_admin()
     s = st.session_state
     name = str(s.get(key) or "").strip()
     try:
@@ -12361,6 +12369,8 @@ def cells_save_name(cell, key):
 def cells_name_row(cell, where, label="Name this cell"):
     """A cell's name, typed and kept here: while its video is being looked
     through, a cell can be named as soon as it is recognised."""
+    if not is_admin():
+        return
     s = st.session_state
     key = f"cellsname_{where}_{cell}"
     if key not in s:
@@ -12947,6 +12957,8 @@ def cells_rename_box(cell, kind, item, row, where, drawn=None, figure=None):
     look, and the picture of it — all written back into the figure that
     is saved, so what is kept is what you set here.
     """
+    if not is_admin():
+        return
     s = st.session_state
     key = f"cellsrn_{where}_{item}"
     if key not in s:
@@ -13473,13 +13485,13 @@ def db_cell_picker(where):
     s = st.session_state
     current = str(s.get("db_cell") or "")
     options = sorted(set(db_cells()) | ({current} if current else set()),
-                     key=str.lower) + [DB_NEW_CELL]
-    s[f"dbc_{where}"] = current or DB_NEW_CELL
+                     key=str.lower) + ([DB_NEW_CELL] if is_admin() else [""])
+    s[f"dbc_{where}"] = current or (DB_NEW_CELL if is_admin() else "")
     st.selectbox("Cell", options, key=f"dbc_{where}",
                  on_change=db_cell_chosen, args=(where,),
                  help="Everything saved goes into this cell's folder. It is "
                       "the same cell on every tab until you change it.")
-    if not current:
+    if not current and is_admin():
         video = db_video_id()
         if video and video in db_cells():
             video = ""
@@ -49161,7 +49173,7 @@ CELL_AFM_FIELDS = {
 CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
                "Young's Modulus Ec (kPa)": "Ec_kPa",
                "Young's Modulus En (kPa)": "En_kPa"}
-CELL_LIBRARY_ORDER = ["Preview", "Name", "Cell", "Date", "Relaxed", "Contracted",
+CELL_LIBRARY_ORDER = ["Name", "Preview", "Cell", "Date", "Relaxed", "Contracted",
                       "Width", "Area", "Cantilever", "Cell type", "Type of Loading",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
@@ -49630,6 +49642,9 @@ def cells_bulk_action(store, ids, action, experiment=None):
 
 def cells_bulk_controls(store, catalog, experiments):
     s = st.session_state
+    if not is_admin():
+        s.pop("_afm_bulk_pending", None)
+        return
     pending = s.get("_afm_bulk_pending")
     if not pending:
         return
@@ -49668,28 +49683,29 @@ def cells_gallery(catalog):
     on its own and makes it the cell every tab saves in."""
     s = st.session_state
     st.markdown(f"#### 🗂 All cells ({len(catalog)})")
-    with st.container(border=True):
-        n1, n2, n3, n4 = st.columns([2.6, 1.2, 1, 1.3],
-                                    vertical_alignment="bottom")
-        n1.text_input("A new cell: its name or ID", key="cells_newname",
-                      on_change=cells_make,
-                      placeholder="2026-11-27_03, “well B3”… then Enter",
-                      help="A cell is made with nothing in it. Its files, "
-                           "pictures and card go in whenever you like, and "
-                           "every tab saves into it from then on.")
-        n2.button(f"📅 {db_next_id()}", key="cellsb_today", **STRETCH,
-                  on_click=cells_make_next,
-                  help="Today's date and the next number free among "
-                       "today's cells, as a cell's video is named.")
-        n3.button("➕ New cell", key="cellsb_new", type="primary",
-                  on_click=cells_make, **STRETCH,
-                  help="Make the cell typed on the left.")
-        n4.button("🔗 Merge two cells", key="cellsb_mergeopen", **STRETCH,
-                  on_click=lambda: s.update(_cells_merge_open=True),
-                  disabled=len(catalog) < 2,
-                  help="Two entries of one cell put together: everything "
-                       "moves into the ID you keep."
-                       if len(catalog) > 1 else "Two cells are needed.")
+    if is_admin():
+        with st.container(border=True):
+            n1, n2, n3, n4 = st.columns([2.6, 1.2, 1, 1.3],
+                                        vertical_alignment="bottom")
+            n1.text_input("A new cell: its name or ID", key="cells_newname",
+                          on_change=cells_make, disabled=not is_admin(),
+                          placeholder="2026-11-27_03, “well B3”… then Enter",
+                          help="A cell is made with nothing in it. Its files, "
+                               "pictures and card go in whenever you like, and "
+                               "every tab saves into it from then on.")
+            n2.button(f"📅 {db_next_id()}", key="cellsb_today", **STRETCH,
+                      on_click=cells_make_next, disabled=not is_admin(),
+                      help="Today's date and the next number free among "
+                           "today's cells, as a cell's video is named.")
+            n3.button("➕ New cell", key="cellsb_new", type="primary",
+                      on_click=cells_make, disabled=not is_admin(), **STRETCH,
+                      help="Make the cell typed on the left.")
+            n4.button("🔗 Merge two cells", key="cellsb_mergeopen", **STRETCH,
+                      on_click=lambda: s.update(_cells_merge_open=True),
+                      disabled=not is_admin() or len(catalog) < 2,
+                      help="Two entries of one cell put together: everything "
+                           "moves into the ID you keep."
+                           if len(catalog) > 1 else "Two cells are needed.")
     if catalog.empty:
         st.caption("No cell yet: name one above (📅 gives today's next "
                    "ID). It starts empty — add its files and pictures on "
@@ -49700,7 +49716,7 @@ def cells_gallery(catalog):
     for name in catalog["Cell"].astype(str):
         groups.setdefault(cells_same_cell(name), []).append(name)
     doubled = [sorted(g) for g in groups.values() if len(g) > 1]
-    if doubled:
+    if doubled and is_admin():
         with st.container(border=True):
             st.warning("The same cell written two ways, by the look of it: "
                        + "; ".join(" and ".join(cells_md(c) for c in g)
@@ -49716,7 +49732,8 @@ def cells_gallery(catalog):
                       on_click=lambda: s.update(
                           cellsm_a=doubled[0][0], cellsm_b=doubled[0][1],
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
-    cells_merge_two(catalog)
+    if is_admin():
+        cells_merge_two(catalog)
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
@@ -49728,12 +49745,13 @@ def cells_gallery(catalog):
         s["cells_view"] = s.get("_cells_view_last") or CELLS_VIEW[1]
     c3.segmented_control("View", CELLS_VIEW, key="cells_view")
     s["_cells_view_last"] = s["cells_view"]
-    c4.toggle("✏️ Edit", key="cells_edit",
-              disabled=s["cells_view"] != CELLS_VIEW[1],
-              help="Change names, dates, conditions, tags and notes "
-                   "straight in the table, for as many cells as you "
-                   "like at once, then save them together. Only in "
-                   "📋 Table.")
+    if is_admin():
+        c4.toggle("✏️ Edit", key="cells_edit",
+                  disabled=not is_admin() or s["cells_view"] != CELLS_VIEW[1],
+                  help="Change names, dates, conditions, tags and notes "
+                       "straight in the table, for as many cells as you "
+                       "like at once, then save them together. Only in "
+                       "📋 Table.")
     store = cell_store()
     try:
         if "_nb_experiments" not in s:
@@ -49779,7 +49797,7 @@ def cells_gallery(catalog):
         return
     if s["cells_view"] == CELLS_VIEW[1]:
         table = shown.drop(columns=["_card"])
-        if s.get("cells_edit"):
+        if is_admin() and s.get("cells_edit"):
             cells_edit_table(table)
             return
         # Keep the full library scrollable; only request thumbnails for a bounded page.
@@ -49804,8 +49822,8 @@ def cells_gallery(catalog):
         order = cells_library_order(display)
         with grid_area:
             event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
-                                key=f"afm_browse_grid_{s.get('_afm_grid_generation', 0)}")
-        if isinstance(event, dict) and event.get("action") in ("trash", "group") and event.get("token") != s.get("_afm_grid_event"):
+                                key=f"afm_browse_grid_{s.get('_afm_grid_generation', 0)}", admin=is_admin())
+        if is_admin() and isinstance(event, dict) and event.get("action") in ("trash", "group") and event.get("token") != s.get("_afm_grid_event"):
             s["_afm_grid_event"] = event.get("token")
             ids = sorted(set(map(str, event.get("cells", []))) & set(table["Cell"].astype(str)))
             if ids:
@@ -49892,6 +49910,8 @@ def cells_card_box(store, cell, open_it=None):
     type, sample, condition, notes, the picture shown for it and its
     video; saved in its folder and in the list of every cell. Open while
     nothing has been filled in yet (the date its ID holds apart)."""
+    if not is_admin():
+        return
     s = st.session_state
     card = db_card(cell)
     row = cells_catalog()
@@ -49972,6 +49992,7 @@ def cells_card_box(store, cell, open_it=None):
 def cells_save_card(cell, names):
     """💾 A cell's card as typed, into its folder and the list of every
     cell; a date in any spelling written YYYY-MM-DD."""
+    require_admin()
     s = st.session_state
     store = cell_store()
     info = {"cell": cell}
@@ -50092,6 +50113,8 @@ def cells_use_frame(cell):
 def cells_video_box(cell, pictures):
     """🎞 The cell's picture taken from its video: the moment and the part
     of the frame (zoomed in), seen before it is kept."""
+    if not is_admin():
+        return
     s = st.session_state
     videos = [p for p in pictures if p["kind"] == "video"]
     if not videos:
@@ -50213,28 +50236,30 @@ def cells_pictures_box(cell):
                               args=(cell, picture["name"],
                                     picture.get("folder", "")), **STRETCH)
                 here = cover is not None and cover["name"] == picture["name"]
-                st.button("⭐ Shown for the cell" if here
-                          else "☆ Show for the cell",
-                          key=f"cellsp_cover_{cell}_{start + n}",
-                          on_click=cells_set_cover,
-                          args=(cell, picture["name"]),
-                          disabled=here or not picture.get("thumb"),
-                          **STRETCH,
-                          help="The picture on the cell's card in 🗂 All "
-                               "cells." if here else
-                          "Show this one on the cell's card.")
+                if is_admin():
+                    st.button("⭐ Shown for the cell" if here
+                              else "☆ Show for the cell",
+                              key=f"cellsp_cover_{cell}_{start + n}",
+                              on_click=cells_set_cover,
+                              args=(cell, picture["name"]),
+                              disabled=here or not picture.get("thumb"),
+                              **STRETCH,
+                              help="The picture on the cell's card in 🗂 All "
+                                   "cells." if here else
+                              "Show this one on the cell's card.")
     if len(pictures) > len(shown):
         st.button(f"Show all {len(pictures)}", key=f"cellsb_allpics_{cell}",
                   on_click=lambda: s.update(
                       {f"_cells_allpics_{cell}": True}))
-    u1, u2 = st.columns([3, 1], vertical_alignment="bottom")
-    u1.file_uploader("Add photos or the cell's video", type=None,
-                     accept_multiple_files=True,
-                     key=f"cellsp_{int(s.get('_cells_picver', 0) or 0)}",
-                     help="Into the cell's Pictures folder in OneDrive. "
-                          "Its ID is its video's name.")
-    u2.button("⬆️ Add them", key=f"cellsb_addpics_{cell}",
-              on_click=cells_add_pictures, args=(cell,), **STRETCH)
+    if is_admin():
+        u1, u2 = st.columns([3, 1], vertical_alignment="bottom")
+        u1.file_uploader("Add photos or the cell's video", type=None,
+                         accept_multiple_files=True,
+                         key=f"cellsp_{int(s.get('_cells_picver', 0) or 0)}",
+                         help="Into the cell's Pictures folder in OneDrive. "
+                              "Its ID is its video's name.")
+        u2.button("⬆️ Add them", key=f"cellsb_addpics_{cell}",
+                  on_click=cells_add_pictures, args=(cell,), **STRETCH)
 
 
 def cells_add_files(cell):
@@ -50885,6 +50910,8 @@ def cells_merge_two(catalog):
 def cells_merge_box(cell, every):
     """🔗 Two entries of the same cell made into one: the other cell
     chosen, what will move shown, then yes."""
+    if not is_admin():
+        return
     s = st.session_state
     others = [c for c in every if str(c) != str(cell)]
     if not others:
@@ -50928,6 +50955,8 @@ def cells_merge_box(cell, every):
 
 def cells_delete_box(cell):
     """The question before deleting: yes, or keep it."""
+    if not is_admin():
+        return
     s = st.session_state
     what = s.get("_cells_del")
     if not what or what.get("cell") != cell:
@@ -51659,12 +51688,13 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
                                         "it: ")
                        + ", ".join(str(m) for m in made[:3])
                        + ("…" if len(made) > 3 else ""))
-        i4.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
-                  args=(cell, {"type": "item", "kind": kind,
-                               "item_id": str(row.get("item_id")),
-                               "label": str(row.get("name"))}),
-                  help="Delete it (to OneDrive's recycle bin, after you "
-                       "say yes).")
+        if is_admin():
+            i4.button("🗑", key=f"cellsd_{key}_{n}", on_click=cells_delete_ask,
+                      args=(cell, {"type": "item", "kind": kind,
+                                   "item_id": str(row.get("item_id")),
+                                   "label": str(row.get("name"))}),
+                      help="Delete it (to OneDrive's recycle bin, after you "
+                           "say yes).")
     if len(rows) > 30:
         st.caption(f"…and {len(rows) - 30} older ones (☁️ Database, "
                    "📂 Browse).")
@@ -51730,6 +51760,8 @@ def cells_tag_set(cell, name, n):
 def cells_tag_pick(where, cell, name, n, used=()):
     """The tag box of one file: the usual ones, the ones this cell
     already uses, and any other typed in."""
+    if not is_admin():
+        return
     tags = cells_tags(cell)
     now = str(tags.get(str(name)) or "")
     # the compressions this cell already has, then the next one free, so
@@ -51809,19 +51841,21 @@ def cells_files_panel(cell, files):
                     "what": "ibw" if low.endswith(".ibw") else "file",
                     "name": str(f["name"]),
                     "label": f"📎 {f['name']}"}, f"cellssf_{n}")
-        i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
-                  args=(cell, {"type": "file", "name": f["name"],
-                               "label": f["name"]}),
-                  help="Delete it (to OneDrive's recycle bin, after you "
-                       "say yes).")
-    st.file_uploader("Add a file to this cell (or several)",
-                     accept_multiple_files=True,
-                     key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}",
-                     help="The recordings themselves: AFM .ibw, CSV, TXT, "
-                          "anything else you keep with the cell. A file of "
-                          "the same name takes the old one's place.")
-    st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
-              args=(cell,), **STRETCH)
+        if is_admin():
+            i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
+                      args=(cell, {"type": "file", "name": f["name"],
+                                   "label": f["name"]}),
+                      help="Delete it (to OneDrive's recycle bin, after you "
+                           "say yes).")
+    if is_admin():
+        st.file_uploader("Add a file to this cell (or several)",
+                         accept_multiple_files=True,
+                         key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}",
+                         help="The recordings themselves: AFM .ibw, CSV, TXT, "
+                              "anything else you keep with the cell. A file of "
+                              "the same name takes the old one's place.")
+        st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
+                  args=(cell,), **STRETCH)
 
 
 def cells_workspace_panel(store, cell, rows):
@@ -51900,10 +51934,40 @@ def cells_one(store, items):
         mine = items[items["cell"].astype(str) == cell]
     card = db_card(cell)
     named = str(card.get("name") or "").strip()
-    st.markdown(f"#### {cells_md(cell)}" + (
-        " <span style='font-size:0.72em;opacity:0.75'>"
-        f"{html.escape(named)}</span>" if named else ""),
-        unsafe_allow_html=True)
+    heading, edit = st.columns([4, 1], vertical_alignment="center")
+    heading.subheader(named or cell)
+    heading.caption(f"Cell ID: {cell}")
+    if is_admin():
+        edit_key = f"_afm_edit_header_{cell}"
+        if edit.button("✏️ Edit", key=f"afm_edit_{cell}"):
+            s[edit_key] = not s.get(edit_key, False)
+        if s.get(edit_key):
+            with st.form(f"afm_header_form_{cell}"):
+                new_name = st.text_input("Cell name", value=named)
+                save = st.form_submit_button("Save name", type="primary")
+                cancel = st.form_submit_button("Cancel")
+            if cancel:
+                s.pop(edit_key, None)
+                st.rerun()
+            if save:
+                try:
+                    require_admin()
+                    if not new_name.strip():
+                        raise ValueError("Enter a cell name.")
+                    current = store.load_cell_info(cell)
+                    if current is None:
+                        if cell not in store.cell_names():
+                            raise ValueError("Cell no longer exists.")
+                        current = {"cell": cell}
+                    current.update(cell=cell, name=new_name.strip())
+                    store.save_cell_info(current)
+                    db_cards(refresh=True)
+                    s[f"cellcard_name_{cell}"] = new_name.strip()
+                    s.pop(edit_key, None)
+                    s["_cells_note"] = "✅ Cell name saved."
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save name: {exc}")
     about = [f"📅 {card.get('date')}" if card.get("date") else "",
              f"🔧 {card.get('cantilever')}" if card.get("cantilever")
              else "", f"k {card.get('k')} N/m" if card.get("k") else "",
@@ -52002,6 +52066,8 @@ def cells_read_again():
 
 def cells_experiment_notebook(store):
     """Experiment-level notebook; each child remains a normal cell record."""
+    if not is_admin():
+        return
     s = st.session_state
     st.subheader("Experiment notebook")
     st.caption("Create an experiment once, then add individual cells as you work. Files can be attached later.")
@@ -52131,16 +52197,17 @@ def cells_tab():
         db_status_line("cells")
     store = cell_store()
     if store is None:
-        if onedrive_store is not None:
-            od_setup_steps("cells")
-        else:
-            st.info("Connect OneDrive (above) to see the cells.", icon="🗂")
-        st.divider()
-        od_check_box("cells")
+        st.info("Cell library unavailable: OneDrive is not connected.")
+        if is_admin():
+            with st.expander("Connection settings and diagnostics"):
+                if onedrive_store is not None:
+                    od_setup_steps("cells")
+                od_check_box("cells")
         return
-    od_keep_box()
-    with st.expander("🩺 The connection"):
-        od_check_box("cells_ok")
+    if is_admin():
+        with st.sidebar.expander("OneDrive connection settings"):
+            od_keep_box()
+            od_check_box("cells_ok")
     note = s.pop("_cells_note", None)
     if note:
         (st.success if note.startswith("✅") else st.warning)(note)
