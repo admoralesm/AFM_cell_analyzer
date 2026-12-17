@@ -563,6 +563,17 @@ except Exception as exc:  # pragma: no cover
     va = None
     VIDEO_IMPORT_ERROR = str(exc)
 
+# The video tab's tracking panel. It lives in its own file so that a
+# change to it is a twenty-kilobyte upload rather than this whole file;
+# it imports nothing from here, and is handed what it needs instead.
+try:
+    import video_panel
+
+    VIDEO_PANEL_ERROR = None
+except Exception as exc:  # pragma: no cover - only on a broken deploy
+    video_panel = None
+    VIDEO_PANEL_ERROR = str(exc)
+
 # The four-marker video tracker. Optional in the same way as the rest: a
 # deploy without cell_tracking.py, or without OpenCV, loses the Cell motion
 # tab and nothing else.
@@ -31191,237 +31202,34 @@ with tab_motion:
             with motion_auto_tab:
                 auto_panel(motion_path, details, run_slot=auto_run_slot)
             with motion_track_tab:
-                st.subheader("Automatic tracking · four fiducial points")
-                st.caption("Mark four points using Cell definition → Four points in the video viewer above, then start tracking. Review the range and settings below before running.")
-                tracking_launch = st.container()
-
-                # ---- 1 · where it starts, and the corners -----------------
-                start_frame = int(clamp_int(
-                    st.session_state.get("mt_start", 0), 0, last))
-                st.session_state["mt_start"] = start_frame
-                frame_bgr = motion_frame(motion_path, video_signature(),
-                                         start_frame)
-                if frame_bgr is None:
-                    st.error(f"Could not read frame {start_frame}.")
+                st.subheader("Automatic tracking · four points on the cell")
+                st.caption(
+                    "Press 🔍 Find the cell to put the four points on it "
+                    "from its own outline, or mark them yourself with "
+                    "Cell definition → Four points in the viewer above. "
+                    "Check the range and the settings, then track.")
+                if video_panel is None:
+                    st.error(
+                        "video_panel.py did not load, so automatic "
+                        f"tracking is unavailable: {VIDEO_PANEL_ERROR}. "
+                        "Upload video_panel.py beside app.py.")
                 else:
-                    markers = motion_markers()
-                    if HAS_CANVAS and not st.session_state.get(
-                            "mt_canvas_error"):
-                        g1, g2 = st.columns([4, 1])
-                        g1.markdown(
-                            f"**1 · Fiducial markers:** {len(markers)}/4 on "
-                            f"the reference frame {start_frame} (t = "
-                            f"{ct.format_time(start_frame / fps)}). Placed "
-                            f"on the image above with **🧫 Cell definition "
-                            f"→ ③ Four points**; the frame displayed "
-                            f"becomes the reference frame.")
-                        g2.button("Show frame", key="mt_goto_start",
-                                  on_click=st.session_state.__setitem__,
-                                  args=("vw_frame", start_frame), **STRETCH)
-                    else:
-                        markers = motion_pick_panel(
-                            frame_bgr, microns=motion_microns())
-                    area_anchored = (st.session_state.get("mt_method", "")
-                                     .startswith("Area"))
-
-                    # ---- 2 · how far to read -------------------------------
-                    st.markdown("**2 · How far to read**")
-                    stored_end = st.session_state.get("mt_end", 0)
-                    st.session_state["mt_end"] = int(clamp_int(
-                        last if not stored_end else stored_end,
-                        int(start_frame), last))
-                    end_frame = st.slider(
-                        "Read to frame", int(start_frame),
-                        max(last, int(start_frame)), key="mt_end",
-                        help="Nothing past this frame is tracked. Stop before the "
-                             "cell leaves the field or the probe covers it.")
-                    span = int(end_frame) - int(start_frame) + 1
-                    st.caption(
-                        f"{span:,} frames · {span / fps:.2f} s of video. "
-                        + ("Long runs take a while: tracking reads every frame."
-                           if span > 1500 else
-                           "About a second of work per few hundred frames."))
-
-                    # ---- 5 · how it is tracked -----------------------------
-                    with st.expander("⚙️ How it is tracked, and in what units"):
-                        st.radio(
-                            "Tracker",
-                            ("Area-anchored (v1.7)", "Patch of features (v1.6)"),
-                            key="mt_method", horizontal=True,
-                            help="Area-anchored: each marker is found on every "
-                                 "frame by matching its own circle against "
-                                 "the first frame, sub-pixel and independent "
-                                 "of brightness, so errors cannot add up. "
-                                 "Patch of features: the older tracker, a "
-                                 "dozen optical-flow features per marker, "
-                                 "kept for comparison.")
-                        area_anchored = (st.session_state.get("mt_method", "")
-                                         .startswith("Area"))
-                        if area_anchored:
-                            st.slider(
-                                "Tracking area radius (px)",
-                                int(ct.TRACK_AREA_RADIUS_MIN),
-                                int(ct.TRACK_AREA_RADIUS_MAX),
-                                key="mt_radius",
-                                help="The ring drawn on each marker. Its "
-                                     "pixels are what the marker is found "
-                                     "from. Bigger is steadier, smaller "
-                                     "follows the cell's own deformation "
-                                     "more closely. Keep the rings off the "
-                                     "probe and off each other.")
-                        o1, o2 = st.columns(2)
-                        with o1:
-                            st.number_input(
-                                "µm per pixel (0 = report in pixels)",
-                                0.0, 100.0, step=0.001, format="%.4f",
-                                key="mt_um_per_px",
-                                help="Everything is reported in pixels unless "
-                                     "this is set. A sphere of known diameter is "
-                                     "the usual way to get it: diameter in µm "
-                                     "divided by its diameter in pixels. Left "
-                                     "at 0, the sphere marked with ⚪ Sphere "
-                                     "on the picture is used if there is one.")
-                            if (float(st.session_state.get("mt_um_per_px", 0)
-                                      or 0) <= 0 and sphere_scale()):
-                                st.caption(f"Using the probe sphere's "
-                                           f"{sphere_scale():.4f} µm/px.")
-                            st.number_input(
-                                "Tracking window (px)", 7, 101, step=2,
-                                key="mt_window",
-                                disabled=area_anchored,
-                                help="How far around each marker the tracker "
-                                     "looks. Wide enough to cover how far a "
-                                     "marker moves between frames, narrow enough "
-                                     "not to swallow its neighbours. 41 suits "
-                                     "10x video of a beating cell.")
-                            st.slider(
-                                "Contrast", 0.5, 3.0, step=0.1, key="mt_contrast",
-                                help="Applied to the frames the tracker sees, not "
-                                     "to the video. Raise it on a flat, dim "
-                                     "field; it changes what is trackable, not "
-                                     "what is measured.")
-                        with o2:
-                            st.checkbox(
-                                "Gentle tracking", key="mt_gentle",
-                                disabled=area_anchored,
-                                help="Softer corrections and wider smoothing: a "
-                                     "calmer trace, a little slower to follow a "
-                                     "sharp move.")
-                            st.checkbox(
-                                "Keep tracking under the probe", key="mt_follow",
-                                help="A marker that goes out of sight is moved by "
-                                     "the motion of the three still tracked, so "
-                                     "its displacement goes on counting as cell "
-                                     "motion. Off, it freezes where it was last "
-                                     "seen, which reads as the cell stopping.")
-                            st.checkbox(
-                                "Let go of the probe", key="mt_unstick",
-                                value=st.session_state.get("mt_unstick",
-                                                           True),
-                                help="The probe is a hard, high-contrast "
-                                     "edge that sits perfectly still, so a "
-                                     "marker can lock onto it with a "
-                                     "better match than it ever had on the "
-                                     "cell, and then stop moving while the "
-                                     "cell goes on beating. Nothing else "
-                                     "calls that lost, because it is being "
-                                     "found. This spots a marker that has "
-                                     "stopped moving with the others while "
-                                     "they are plainly moving, and carries "
-                                     "it by their motion instead — so the "
-                                     "length is still measured from where "
-                                     "the marker would have been, not from "
-                                     "where the probe is.")
-                            st.checkbox(
-                                "Snap the picks onto corners", key="mt_subpix",
-                                help="Moves each pick to the nearest corner to "
-                                     "sub-pixel accuracy before tracking. A click "
-                                     "is worth about two pixels; everything here "
-                                     "is measured in tenths of one.")
-                            st.checkbox(
-                                "Anchor against the first frame", key="mt_anchor",
-                                disabled=area_anchored,
-                                help="Each frame, check the tracker against a "
-                                     "template of the marker as it was on the "
-                                     "first frame. This is what stops slow drift "
-                                     "over a few hundred frames, and what "
-                                     "recovers a marker that is lost outright.")
-
-                    # ---- 6 · track ----------------------------------------
-                    ready = len(markers) == 4
-                    if not ready:
-                        st.info(
-                            f"Select {4 - len(markers)} more corner"
-                            f"{'' if 4 - len(markers) == 1 else 's'} to track.",
-                            icon="🖱️")
-                    corrections = {
-                        f: p for f, p in motion_corrections().items()
-                        if int(start_frame) < f <= int(end_frame)}
-                    signature = repr((
-                        motion_path, video_signature(), start_frame, end_frame,
-                        [tuple(np.round(p, 2)) for p in markers],
-                        int(st.session_state.get("mt_window", 41)),
-                        float(st.session_state.get("mt_contrast", 1.0)),
-                        bool(st.session_state.get("mt_gentle", True)),
-                        bool(st.session_state.get("mt_subpix", True)),
-                        bool(st.session_state.get("mt_anchor", True)),
-                        str(st.session_state.get("mt_method", "")),
-                        int(st.session_state.get("mt_radius", 15)),
-                        sorted((f, tuple(np.round(np.ravel(p), 2)))
-                               for f, p in corrections.items()),
-                    ))
-                    go_label = ("▶️ Track the four corners" if not corrections
-                                else f"▶️ Track the four corners with "
-                                     f"{len(corrections)} correction"
-                                     f"{'' if len(corrections) == 1 else 's'}")
-                    if tracking_launch.button("▶️ Start Automatic Tracking", key="mt_go",
-                                 disabled=not ready, type="primary", **STRETCH):
-                        motion_track(motion_path, frame_bgr, markers,
-                                     start_frame, end_frame, area_anchored,
-                                     corrections, signature)
-
-                    # ---- 7 · the readings ---------------------------------
-                    result = st.session_state.get("mt_result")
-                    if result is not None:
-                        # Settled here rather than at tracking time: whether a
-                        # lost marker follows the group is a reading of the same
-                        # track, so the switch takes effect at once instead of
-                        # asking for the whole video again.
-                        held, _fixed = ct.settle(
-                            result,
-                            follow_under_probe=bool(
-                                st.session_state.get("mt_follow", True)),
-                            free_stuck=bool(
-                                st.session_state.get("mt_unstick", True)))
-                        st.markdown("**5 · What the corners did**")
-                        if st.session_state.get("mt_signature") != signature:
-                            st.warning(
-                                "Something has changed since this was tracked — "
-                                "the corners, the range or a setting. What is "
-                                "below is the previous reading; press **▶️ Track "
-                                "the four corners** to redo it.", icon="⚠️")
-                        microns = motion_microns() or 0.0
-                        motion_results_panel(result, held,
-                                             microns if microns > 0 else None)
-
-                        # ---- 8 · corrections ------------------------------
-                        st.markdown("**6 · Trajectory correction**")
-                        st.caption(
-                            "Where a fiducial drifted off its feature: "
-                            "display that frame above, choose **✏️ "
-                            "Trajectory correction**, select the fiducial, "
-                            "click its true position and save it as a "
-                            "**✅ Keyframe**. Re-tracking distributes each "
-                            "offset linearly over the preceding interval.")
-                        if corrections and ready and st.button(
-                                f"🔁 Re-track with {len(corrections)} "
-                                f"correction{'' if len(corrections) == 1 else 's'}",
-                                key="mt_retrack", type="primary", **STRETCH):
-                            if motion_track(motion_path, frame_bgr, markers,
-                                            start_frame, end_frame,
-                                            area_anchored, corrections,
-                                            signature):
-                                rerun_keeping_settings()
+                    video_panel.tracking_panel(
+                        st=st, np=np, ct=ct, va=va,
+                        motion_path=motion_path, fps=fps, last=last,
+                        STRETCH=STRETCH, HAS_CANVAS=HAS_CANVAS,
+                        clamp_int=clamp_int,
+                        motion_frame=motion_frame,
+                        video_signature=video_signature,
+                        motion_markers=motion_markers,
+                        motion_pick_panel=motion_pick_panel,
+                        motion_microns=motion_microns,
+                        sphere_scale=sphere_scale,
+                        motion_corrections=motion_corrections,
+                        motion_track=motion_track,
+                        motion_results_panel=motion_results_panel,
+                        rerun_keeping_settings=rerun_keeping_settings,
+                    )
 
 
 with tab_video:
