@@ -309,6 +309,8 @@ def _retry_gap(attempt, exc=None):
     return max(min(asked, RETRY_GAP_MOST), RETRY_GAP * (2 ** attempt))
 
 
+AFM_ACCESS_CONTROL = False
+
 def _request(method, url, token=None, data=None, headers=None, timeout=60,
              raw=False, tries=None):
     """
@@ -319,6 +321,12 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
     record.json is valid JSON, so parsing by content would hand back a dict
     where the caller asked for the file, and the file would look empty.
     """
+    if AFM_ACCESS_CONTROL and method.upper() not in ("GET", "HEAD"):
+        from afm_permissions import write_allowed
+        # Authentication is not a database mutation.
+        if not (url.startswith(LOGIN + "/") and "/oauth2/" in url):
+            if not write_allowed():
+                raise OneDriveError("Administrator access required for database modifications.")
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -868,7 +876,7 @@ class OneDriveStore:
         # Only independent small files overlap. Large uploads remain serial
         # and the metadata/index is written only after all uploads succeed.
         targets = [(folder.casefold(), name.casefold()) for folder, name, _ in jobs]
-        if (len(jobs) < 2 or len(set(targets)) != len(targets)
+        if (AFM_ACCESS_CONTROL or len(jobs) < 2 or len(set(targets)) != len(targets)
                 or any(not isinstance(data, (str, bytes)) or
                        len(data.encode("utf-8") if isinstance(data, str) else data)
                        > SIMPLE_UPLOAD_LIMIT for _, _, data in jobs)):
@@ -1009,6 +1017,28 @@ class OneDriveStore:
                 f"{safe_name(item_id)}")
 
     def save_item(self, record, files):
+        if not AFM_ACCESS_CONTROL:
+            return self._save_item_impl(record, files)
+        from afm_permissions import is_admin, analysis_write
+        if is_admin():
+            return self._save_item_impl(record, files)
+        import uuid
+        cell = str(record.get("cell", "")).strip()
+        kind = str(record.get("kind", ""))
+        if not cell or kind not in self.ITEM_FOLDERS:
+            raise OneDriveError("Choose an existing cell and supported analysis type.")
+        if safe_name(cell) not in self.cell_folders():
+            raise OneDriveError("Only an administrator can create cells.")
+        # Every researcher save is a new immutable analysis, even if the UI
+        # supplied an old item ID. Never reuse a previous result folder.
+        record = dict(record, item_id=f"{plain_name(record.get('item_id') or 'analysis')[:100]} {uuid.uuid4().hex}")
+        for rel in files:
+            if any(part in (".", "..") for part in str(rel).replace("\\", "/").split("/")):
+                raise OneDriveError("Invalid analysis file path.")
+        with analysis_write():
+            return self._save_item_impl(record, files)
+
+    def _save_item_impl(self, record, files):
         """
         Write one analysis into its cell's folder: ``record`` names the
         ``cell``, the ``kind`` (a key of ITEM_FOLDERS) and the ``item_id``;
