@@ -50216,8 +50216,12 @@ def cells_gallery(catalog):
                             key="cells_thumb_page") if show_pics else 1
         display = table.copy()
         if show_pics:
+            cells_thumb_budget(reset=True)
             names = list(table["Cell"].iloc[(page-1)*page_size:page*page_size])
             pictures = db_pictures(names)
+            if s.get("_db_pics_error"):
+                st.caption("⚠️ The pictures could not be read from "
+                           f"OneDrive: {s['_db_pics_error'][:160]}")
             thumbs = {}
             for cell in names:
                 cover = cells_cover(db_card(cell), pictures.get(cell, []))
@@ -50255,6 +50259,7 @@ def cells_gallery(catalog):
     many = int(s.get("_cells_many", CELLS_PER_PAGE) or CELLS_PER_PAGE)
     page = shown.head(many)
     pictures = db_pictures(list(page["Cell"]))
+    cells_thumb_budget(reset=True)
     if s.get("_db_pics_error"):
         st.caption(f"⚠️ The pictures could not be read: "
                    f"{s['_db_pics_error'][:160]}")
@@ -50711,11 +50716,44 @@ def cells_local_thumb(cell, picture, height=170):
     return made
 
 
-def cells_picture_src(cell, picture, height=170):
+CELLS_THUMBS_PER_RUN = 8            # how many to make in one go
+
+
+def cells_thumb_budget(reset=False):
+    """
+    How many thumbnails may still be made in this run.
+
+    Making one means reading the whole file, so a page of two dozen
+    cells that OneDrive has no thumbnails for would fetch two dozen
+    images before the list appeared. A few are made each run and the
+    rest on the runs after, from the cache, so the page is never held
+    up. Each one made is kept for the session, so a page settles after
+    a few interactions and then costs nothing.
+    """
+    s = st.session_state
+    if reset:
+        s["_cells_thumb_left"] = CELLS_THUMBS_PER_RUN
+    return int(s.get("_cells_thumb_left", CELLS_THUMBS_PER_RUN) or 0)
+
+
+def cells_picture_src(cell, picture, height=170, make=True):
     """Where to show a picture from: OneDrive's thumbnail, else one made
     here. '' when it cannot be shown at all."""
-    return (picture.get("large") or picture.get("thumb")
-            or cells_local_thumb(cell, picture, height) or "")
+    ready = picture.get("large") or picture.get("thumb")
+    if ready:
+        return ready
+    if not make:
+        return ""
+    s = st.session_state
+    key = (str(cell), str(picture.get("folder") or ""),
+           str(picture.get("name") or ""), int(height))
+    # one already made costs nothing and is never rationed
+    if key in s.get("_cells_localthumb", {}):
+        return s["_cells_localthumb"][key] or ""
+    if cells_thumb_budget() <= 0:
+        return ""
+    s["_cells_thumb_left"] = cells_thumb_budget() - 1
+    return cells_local_thumb(cell, picture, height) or ""
 
 
 def cells_pictures_box(cell):
@@ -50730,9 +50768,22 @@ def cells_pictures_box(cell):
                  help="Read the cell's pictures again, thumbnails and all."):
         s.pop("_cells_picbytes", None)
         pictures = db_pictures([cell], refresh=True).get(cell, [])
+    if s.get("_db_pics_error"):
+        st.caption("⚠️ The pictures could not be read from OneDrive: "
+                   f"{s['_db_pics_error'][:200]}")
     if not pictures:
-        st.caption("No photos or videos yet: add microscope photos or the "
-                   "cell's video below.")
+        st.caption(
+            "No photos or videos found. OneDrive was asked for the image "
+            f"and video files in **{cell}**'s own folder, its **Files** "
+            "and its **Pictures** folder. If you have put pictures there "
+            "and they are not listed, press 🔄 above; if they still are "
+            "not, the names may have an extension the app does not count "
+            "as a picture.")
+    elif not any(pic.get("thumb") for pic in pictures):
+        st.caption(
+            f"OneDrive has not made thumbnails for these {len(pictures)} "
+            "file(s) yet, so the app is showing the files themselves.")
+    cells_thumb_budget(reset=True)
     cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
     every = bool(s.get(f"_cells_allpics_{cell}"))
