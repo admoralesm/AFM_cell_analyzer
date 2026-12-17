@@ -49586,10 +49586,7 @@ def cells_table_selected(key, names):
     """Selection callback runs before the mode widget is instantiated."""
     event = st.session_state.get(key) or {}
     rows = event.get("selection", {}).get("rows", [])
-    if rows and 0 <= rows[0] < len(names):
-        st.session_state["_cells_table_generation"] = int(
-            st.session_state.get("_cells_table_generation", 0)) + 1
-        cells_open_card(names[rows[0]])
+    st.session_state["_cells_selected_ids"] = [names[i] for i in rows if 0 <= i < len(names)]
 
 
 def cells_gallery(catalog):
@@ -49702,35 +49699,18 @@ def cells_gallery(catalog):
             display.insert(0, "Preview", display["Cell"].map(thumbs))
         if "Preview" not in display:
             display.insert(0, "Preview", None)
+        from cell_workspace import browse_grid
+        display["Experiment"] = display["Sample"].astype(str)
         order = cells_library_order(display)
-        table_key = f"cells_table_{s.get('_cells_table_generation', 0)}"
-        names = tuple(table["Cell"].astype(str))
-        # Accessible fallback for browsers where row selection is awkward.
-        def open_choice():
-            chosen = s.get("cells_table_open_choice")
-            if chosen in names:
-                cells_open_card(chosen)
-        st.selectbox("Open cell directly", names, index=None,
-                     key="cells_table_open_choice", on_change=open_choice,
-                     placeholder="Choose a cell to open immediately")
-        st.caption("Click any cell row to open its video graphs and details. "
-                   "Measurements retain their saved units; shortening is a distance.")
-        st.dataframe(
-            display, hide_index=True, height=560, **STRETCH, key=table_key,
-            on_select=lambda: cells_table_selected(table_key, names),
-            selection_mode="single-row",
-            column_order=order,
-            column_config={
-                **CELLS_MEASUREMENT_HEADERS,
-                "Preview": st.column_config.ImageColumn("Preview", width="small", pinned=True),
-                "Name": st.column_config.TextColumn("Name", pinned=True),
-                "Cell": st.column_config.TextColumn("Cell", pinned=True),
-                "Date": st.column_config.TextColumn("Date", pinned=True),
-                "_normal_share": None,
-                "Normality": st.column_config.TextColumn(
-                    help="How many of the cell's measures scatter in the "
-                         "ordinary way, from the newest Shapiro-Wilk run "
-                         "kept in it. Blank means none has been kept.")})
+        event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
+                            key="afm_browse_grid")
+        if isinstance(event, dict) and event.get("action") == "open":
+            cell = str(event.get("cell", ""))
+            token = event.get("token")
+            if cell in set(table["Cell"].astype(str)) and token != s.get("_afm_grid_event"):
+                s["_afm_grid_event"] = token
+                s["_afm_pending_cell"] = cell
+                st.rerun()
         st.download_button(
             "💾 This list (CSV)",
             table.drop(columns=["_normal_share"],
@@ -51737,6 +51717,53 @@ def cells_files_panel(cell, files):
               args=(cell,), **STRETCH)
 
 
+def cells_workspace_panel(store, cell, rows):
+    from cell_workspace import floating_plots
+    st.markdown("#### Saved analyses")
+    records = {f"{r.get('kind')}:{r.get('item_id')}": r for r in rows}
+    if not records:
+        st.caption("No saved analyses yet.")
+        return
+    st.dataframe(pd.DataFrame([{"Analysis": str(r.get("name") or ""),
+        "Type": str(r.get("kind") or ""), "Saved": str(r.get("saved_at") or ""),
+        "Source": str(r.get("source") or "")} for r in records.values()]),
+        hide_index=True, height=220, **STRETCH)
+    choices = st.multiselect("Open plots in workspace", list(records),
+        format_func=lambda x: str(records[x].get("name") or x),
+        key=f"workspace_choices_{cell}")
+    cache = st.session_state.setdefault("_workspace_figures", {})
+    figures = []
+    for choice in choices:
+        r = records[choice]
+        kind, item = str(r.get("kind")), str(r.get("item_id"))
+        key = (cell, choice, str(r.get("saved_at")), cells_stamp())
+        try:
+            if key not in cache:
+                try:
+                    fig = pio.from_json(cells_item_file(store, cell, kind, item, "figure.json").decode("utf-8"))
+                except Exception:
+                    if kind == "data" and "video analysis" in str(r.get("name", "")).lower():
+                        t, y, unit = fm_cell_trace(cell, item)
+                        fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
+                        fig.update_layout(xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})")
+                    elif kind == "beats":
+                        t, y, unit = fm_force_trace(cell, item)
+                        fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
+                        fig.update_layout(xaxis_title="Time (s)", yaxis_title=unit)
+                    else:
+                        raise ValueError("No saved Plotly figure; open the original analysis or save its figure first.")
+                if len(cache) >= 12:
+                    cache.pop(next(iter(cache)))
+                cache[key] = fig
+            figures.append((choice, str(r.get("name") or choice), cache[key]))
+        except Exception as exc:
+            st.warning(f"{r.get('name')}: {exc}")
+    if figures:
+        floating_plots(cell, figures)
+    else:
+        st.caption("Choose saved figures or video / beat traces to arrange them in the workspace.")
+
+
 def cells_one(store, items):
     """🧫 One cell: its card, its pictures, everything saved in it (each
     opened again on its tab), its fitted moduli and its raw files; more of
@@ -51777,8 +51804,6 @@ def cells_one(store, items):
              card.get("condition") or ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
-    cells_video_overview(cell, mine)
-    cells_at_a_glance(store, cell, card, mine)
     if not mine.empty:
         st.button("▶️ Pick up where I left off", key="cellsb_resume",
                   type="primary", on_click=cells_resume, args=(cell,),
@@ -51796,8 +51821,6 @@ def cells_one(store, items):
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
-    cells_figures(store, cell, rows)
-    cells_tests_box(store, cell, rows)
     fresh = not rows and not files
     if fresh:
         # nothing in it yet: what the cell is comes first, then its
@@ -51815,19 +51838,20 @@ def cells_one(store, items):
         of_item = str(r.get("of_item") or "")
         if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
             filed.setdefault(of_item, []).append(str(r.get("name") or ""))
-    k1, k2, k3 = st.columns(3, gap="medium")
-    with k1.container(border=True):
-        cells_items_panel(cell, analyses, "🔬 Analyses, processed", "analyses",
-                          "Your worked versions of the recordings (Beat "
-                          "analysis, AFM output, force curves, Fourier…): "
-                          "the baseline, peaks, beat types and marks by "
-                          "hand, as you left them.", filed=filed)
-    with k2.container(border=True):
-        cells_items_panel(cell, plots, "📈 Plots", "plots",
-                          "Stack & compare, Series and 📊 Across cells "
-                          "plots saved in it.")
-    with k3.container(border=True):
+    left, main = st.columns([1.2, 3], gap="medium")
+    with left.container(border=True):
         cells_files_panel(cell, files)
+    with main:
+        cells_workspace_panel(store, cell, rows)
+        with st.expander("Manage saved analyses and plots"):
+            cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
+            cells_items_panel(cell, plots, "Plots", "plots", "No plots yet.")
+        with st.expander("Saved figure tools and tests"):
+            cells_figures(store, cell, rows)
+            cells_tests_box(store, cell, rows)
+        with st.expander("Cell overview and video data"):
+            cells_video_overview(cell, mine)
+            cells_at_a_glance(store, cell, card, mine)
     cells_send_box(cell, rows, files)
     if not mine.empty and "analysed_by" in mine:
         names = sorted({str(v).strip() for v in mine["analysed_by"]
@@ -51988,6 +52012,9 @@ def cells_experiment_notebook(store):
 
 def cells_tab():
     s = st.session_state
+    pending = s.pop("_afm_pending_cell", None)
+    if pending:
+        cells_open_card(pending)
     h1, h2 = st.columns([3, 1.3], vertical_alignment="center")
     h1.caption("Every cell in one place: its card (its ID, date, "
                "cantilever…), its pictures and everything saved in it from "
