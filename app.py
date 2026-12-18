@@ -11837,8 +11837,10 @@ def od_teach_pictures(cls):
             found = dict(first(self, cells) or {})
         except Exception as exc:
             found, why = {}, exc
-        if any(found.get(cell) for cell in cells):
-            return found
+        if why is None:
+            return {cell: found.get(cell, []) for cell in cells}
+        if not any(code in str(why) for code in ("400", "405", "501")):
+            raise why
         try:
             plain = _od_pictures_plain(self, cells[:OD_PICTURES_PLAIN_FOR])
         except Exception:
@@ -12012,6 +12014,26 @@ def db_touch():
     s["_db_ver"] = int(s.get("_db_ver", 0) or 0) + 1
 
 
+def db_browse(store, method, *args, refresh=False):
+    if hasattr(store, "browse"):
+        return store.browse(method, *args, refresh=refresh)
+    return getattr(store, method)(*args)
+
+
+def db_index_names(store, items, cards=None):
+    # OneDrive folder listing is needed for unindexed legacy cells, but is
+    # cached and never triggers an automatic repair during normal browsing.
+    cards = db_browse(store, "load_cells_index") if cards is None else cards
+    names = set(str(c) for c in cards.get("cell", []) if str(c).strip())
+    if "cell" in items:
+        names.update(str(c) for c in items["cell"].dropna() if str(c).strip())
+    names.update(db_browse(store, "cell_folders"))
+    fitted = db_browse(store, "load_index")
+    if "cell_id" in fitted:
+        names.update(str(c) for c in fitted["cell_id"].dropna() if str(c).strip())
+    return sorted(names, key=str.lower)
+
+
 def db_items(refresh=False):
     """Every item saved in any cell (one line each), read once and kept
     until something is saved or 🔄 is pressed; None when not connected."""
@@ -12031,19 +12053,23 @@ def db_items(refresh=False):
             s["_db_cells"] = list(holder.get("cells") or [])
             return s["_db_items"]
         try:
-            s["_db_items"] = store.load_items_index()
+            fresh_items = db_browse(store, "load_items_index", refresh=refresh)
+            names = db_index_names(store, fresh_items) if hasattr(store, "cell_folders") else store.cell_names()
+            s["_db_items"] = fresh_items
             db_touch()
-            s["_db_cells"] = store.cell_names(items=s["_db_items"]) if isinstance(store, onedrive_store.OneDriveStore) else store.cell_names()
+            s["_db_cells"] = names
             s.pop("_db_read_error", None)
-            db_lists_mended(store, holder)
             if shared:
                 holder.update(items=s["_db_items"].copy(),
                               cells=list(s["_db_cells"]),
                               read_at=time.time())
         except Exception as exc:
-            s["_db_items"] = pd.DataFrame()
+            if s.get("_db_items") is None:
+                s["_db_items"] = (holder or {}).get("items")
+                if s["_db_items"] is None:
+                    s["_db_items"] = pd.DataFrame()
+                s["_db_cells"] = list((holder or {}).get("cells") or [])
             db_touch()
-            s["_db_cells"] = []
             s["_od_problem"] = f"could not read the database: {exc}"
             s["_db_read_error"] = f"the list of saved analyses: {exc}"
     return s["_db_items"]
@@ -12169,13 +12195,16 @@ def db_cards(refresh=False):
             db_touch()
         else:
             try:
-                s["_db_cards"] = store.load_cells_index()
+                s["_db_cards"] = db_browse(store, "load_cells_index", refresh=refresh)
                 db_touch()
             except Exception as exc:
-                s["_db_cards"] = pd.DataFrame()
+                if s.get("_db_cards") is None:
+                    s["_db_cards"] = (holder or {}).get("cards")
+                    if s["_db_cards"] is None:
+                        s["_db_cards"] = pd.DataFrame()
                 db_touch()
                 s["_db_read_error"] = f"the list of cells: {exc}"
-            if shared:
+            if shared and not s.get("_db_read_error"):
                 holder.update(cards=s["_db_cards"].copy(),
                               cards_at=time.time())
     return s["_db_cards"]
@@ -12202,10 +12231,13 @@ def db_warm():
     if shared and holder.get("cards") is not None and fresh < DB_SHARED_FOR:
         return
     try:
-        cards, items = store.load_indexes()
-        names = (store.cell_names(items=items, cards=cards)
-                 if isinstance(store, onedrive_store.OneDriveStore)
-                 else store.cell_names())
+        if hasattr(store, "browse"):
+            cards = db_browse(store, "load_cells_index")
+            items = db_browse(store, "load_items_index")
+            names = db_index_names(store, items, cards)
+        else:
+            cards, items = store.load_indexes()
+            names = store.cell_names()
     except Exception as exc:
         s["_db_read_error"] = f"the database: {exc}"
         return
@@ -12213,7 +12245,6 @@ def db_warm():
     s.pop("_db_read_error", None)
     s["_db_cells"] = names
     db_touch()
-    db_lists_mended(store, holder)
     if shared:
         holder.update(cards=s["_db_cards"].copy() if s.get("_db_cards") is not None else None,
                       cards_at=time.time(), items=s["_db_items"].copy(),
@@ -12243,20 +12274,25 @@ def db_pictures(cells, refresh=False):
             or now - kept[c][0] > CELLS_PICTURES_FOR]
     if need:
         try:
-            found = store.cell_pictures(need)
+            found = db_browse(store, "cell_pictures", need, refresh=refresh)
             s.pop("_db_pics_error", None)
         except Exception as exc:
             found = {}
             s["_db_pics_error"] = str(exc)
         for cell in need:
-            mine = found.get(cell, [])
+            if cell not in found:
+                continue
+            mine = found[cell]
             # a photo just added has no thumbnail for a moment: read again
             # in a minute or two, not in twenty
             soon = any(p["kind"] == "image" and not p.get("thumb")
                        for p in mine)
             kept[cell] = (now - CELLS_PICTURES_FOR + 120 if soon else now,
                           mine)
-    return {c: kept[c][1] for c in cells if c in kept}
+    result = {c: kept[c][1] for c in cells if c in kept}
+    while len(kept) > 160:
+        kept.pop(next(iter(kept)))
+    return result
 
 
 def db_fitted():
@@ -12265,7 +12301,7 @@ def db_fitted():
     if s.get("_cells_fitted") is None:
         store = cell_store()
         try:
-            s["_cells_fitted"] = store.load_index()
+            s["_cells_fitted"] = db_browse(store, "load_index")
             db_touch()
         except Exception:
             s["_cells_fitted"] = pd.DataFrame()
@@ -12389,7 +12425,9 @@ def cells_item_file(store, cell, kind, item, rel):
     item = str(item)
     try:
         return store.item_file(cell, kind, item, rel)
-    except Exception:
+    except Exception as exc:
+        if not onedrive_store._missing(exc):
+            raise
         plain = onedrive_store.safe_name(kind)
         where = (getattr(store, "ITEM_FOLDERS", {}) or {}).get(kind)
         if not where or where == plain:
@@ -13272,10 +13310,14 @@ def tab_files_box(cell, kind):
     store = cell_store()
     if s.get(f"_cells_files_{cell}") is None:
         try:
-            s[f"_cells_files_{cell}"] = store.cell_files(cell)
-        except Exception:
-            s[f"_cells_files_{cell}"] = []
-    files = s[f"_cells_files_{cell}"] or []
+            s[f"_cells_files_{cell}"] = db_browse(store, "cell_files", cell)
+        except Exception as exc:
+            st.warning(f"Could not list raw files: {exc}")
+    files = s.get(f"_cells_files_{cell}", []) or []
+    file_keys = [k for k in s if str(k).startswith("_cells_files_")]
+    for old in file_keys[:-24]:
+        if old != f"_cells_files_{cell}":
+            s.pop(old, None)
     readable = [f["name"] for f in files
                 if str(f["name"]).lower().endswith(CELLS_READABLE)]
     st.markdown(f"**📎 Its raw files ({len(files)})**")
@@ -49994,6 +50036,14 @@ def cells_bulk_controls(store, catalog, experiments):
             st.rerun()
 
 
+def cells_navigation_rerun():
+    from streamlit.errors import StreamlitAPIException
+    try:
+        st.rerun(scope="fragment")
+    except (StreamlitAPIException, TypeError, ValueError):
+        st.rerun()
+
+
 def cells_gallery(catalog):
     """🗂 All cells: a card each (its picture, ID, date, cantilever and
     what is saved), or a table, searched and sorted; Open shows the cell
@@ -50072,7 +50122,7 @@ def cells_gallery(catalog):
     store = cell_store()
     try:
         if "_nb_experiments" not in s:
-            s["_nb_experiments"] = store.load_experiments()
+            s["_nb_experiments"] = db_browse(store, "load_experiments")
         experiments = s["_nb_experiments"]
     except Exception as exc:
         st.warning(f"Experiment list unavailable: {exc}")
@@ -50094,6 +50144,8 @@ def cells_gallery(catalog):
         exp_filter = st.radio("Filter experiment", options, format_func=experiment_label, key="afm_experiment_filter", label_visibility="collapsed")
         if st.button("Refresh experiments", key="afm_exp_refresh"):
             s.pop("_nb_experiments", None)
+            from afm_request_manager import MANAGER
+            MANAGER.invalidate()
             st.rerun()
         st.caption("Create experiments in the Experiment Notebook.")
     if exp_filter != "All cells":
@@ -50119,12 +50171,13 @@ def cells_gallery(catalog):
             return
         # Keep the full library scrollable; only request thumbnails for a bounded page.
         show_pics = st.toggle("Show thumbnails", value=True, key="cells_table_pics")
-        page_size = 24
+        page_size = 12
         pages = max(1, (len(table) + page_size - 1) // page_size)
         page = st.selectbox("Thumbnail page", range(1, pages + 1),
                             key="cells_thumb_page") if show_pics else 1
         display = table.copy()
         if show_pics:
+            st.toggle("Generate missing thumbnails (downloads original images)", key="afm_make_missing_thumbs")
             cells_thumb_budget(reset=True)
             names = list(table["Cell"].iloc[(page-1)*page_size:page*page_size])
             pictures = db_pictures(names)
@@ -50134,7 +50187,7 @@ def cells_gallery(catalog):
             thumbs = {}
             for cell in names:
                 cover = cells_cover(db_card(cell), pictures.get(cell, []))
-                thumbs[cell] = (cells_picture_src(cell, cover, 80)
+                thumbs[cell] = (cells_picture_src(cell, cover, 80, make=st.session_state.get("afm_make_missing_thumbs", False))
                                 if cover else None) or None
             display.insert(0, "Preview", display["Cell"].map(thumbs))
         if "Preview" not in display:
@@ -50150,14 +50203,14 @@ def cells_gallery(catalog):
             ids = sorted(set(map(str, event.get("cells", []))) & set(table["Cell"].astype(str)))
             if ids:
                 s["_afm_bulk_pending"] = dict(action=event["action"], ids=ids)
-                st.rerun()
+                cells_navigation_rerun()
         if isinstance(event, dict) and event.get("action") == "open":
             cell = str(event.get("cell", ""))
             token = event.get("token")
             if cell in set(table["Cell"].astype(str)) and token != s.get("_afm_grid_event"):
                 s["_afm_grid_event"] = token
                 s["_afm_pending_cell"] = cell
-                st.rerun()
+                cells_navigation_rerun()
         st.download_button(
             "💾 This list (CSV)",
             table.drop(columns=["_normal_share"],
@@ -50567,7 +50620,8 @@ def cells_picture_bytes(cell, picture):
                               folder=picture.get("folder") or "")
     except Exception:
         data = None
-    kept[key] = data
+    if data is not None:
+        kept[key] = data
     # drop the oldest until the lot fits the budget
     held = sum(len(v or b"") for v in kept.values())
     while held > CELLS_PICTURE_BUDGET and len(kept) > 1:
@@ -50627,11 +50681,12 @@ def cells_local_thumb(cell, picture, height=170):
             made = None
     while len(kept) >= CELLS_PICTURE_KEPT:
         kept.pop(next(iter(kept)))
-    kept[key] = made
+    if made is not None:
+        kept[key] = made
     return made
 
 
-CELLS_THUMBS_PER_RUN = 8            # how many to make in one go
+CELLS_THUMBS_PER_RUN = 2            # how many to make in one go
 
 
 def cells_thumb_budget(reset=False):
@@ -51938,7 +51993,9 @@ def cells_video_overview(cell, mine):
         key = (cell, item, cells_stamp())
         try:
             if key not in cache:
-                trace = fm_cell_trace(cell, item)
+                from afm_request_manager import browsing
+                with browsing():
+                    trace = fm_cell_trace(cell, item)
                 if len(cache) >= 4:
                     cache.pop(next(iter(cache)))
                 cache[key] = trace
@@ -51952,7 +52009,7 @@ def cells_video_overview(cell, mine):
                             config={"displaylogo": False})
         except Exception as exc:
             st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
-        if st.toggle("Show this recording's saved values", value=True, key=f"cells_video_values_{cell}_{item}"):
+        if st.toggle("Show this recording's saved values", value=False, key=f"cells_video_values_{cell}_{item}"):
             try:
                 tables = st.session_state.setdefault("_cells_video_tables", {})
                 if key not in tables:
@@ -52384,7 +52441,9 @@ def cells_workspace_panel(store, cell, rows):
         try:
             if key not in cache:
                 try:
-                    fig = pio.from_json(cells_item_file(store, cell, kind, item, "figure.json").decode("utf-8"))
+                    from afm_request_manager import browsing
+                    with browsing():
+                        fig = pio.from_json(cells_item_file(store, cell, kind, item, "figure.json").decode("utf-8"))
                 except Exception:
                     if kind == "data" and "video analysis" in str(r.get("name", "")).lower():
                         t, y, unit = fm_cell_trace(cell, item)
@@ -52426,7 +52485,7 @@ def cells_one(store, items):
         return ""
     try:
         if s.get("_cells_url", (None,))[0] != cell:
-            s["_cells_url"] = (cell, store.cell_url(cell))
+            s["_cells_url"] = (cell, db_browse(store, "cell_url", cell))
         if s["_cells_url"][1]:
             p3.link_button("↗ The cell's folder", s["_cells_url"][1],
                            **STRETCH)
@@ -52485,17 +52544,22 @@ def cells_one(store, items):
                        "on its tab, to keep analysing.")
     if s.get(f"_cells_files_{cell}") is None:
         try:
-            s[f"_cells_files_{cell}"] = store.cell_files(cell)
-        except Exception:
-            s[f"_cells_files_{cell}"] = []
-    files = s[f"_cells_files_{cell}"]
+            s[f"_cells_files_{cell}"] = db_browse(store, "cell_files", cell)
+        except Exception as exc:
+            st.warning(f"Could not list raw files: {exc}")
+    files = s.get(f"_cells_files_{cell}", []) or []
+    file_keys = [k for k in s if str(k).startswith("_cells_files_")]
+    for old in file_keys[:-24]:
+        if old != f"_cells_files_{cell}":
+            s.pop(old, None)
     rows = (mine.sort_values("saved_at", ascending=False)
             if "saved_at" in mine else mine).to_dict("records")
     analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
-    fresh = not rows and not files
+    fresh = (not rows and not files and f"_cells_files_{cell}" in s
+             and not s.get("_db_read_error"))
     if fresh:
         # nothing in it yet: what the cell is comes first, then its
         # pictures, so a cell made without a video is filled in here
@@ -52503,7 +52567,7 @@ def cells_one(store, items):
                    "add its pictures or files below; every tab's ☁️ "
                    "Database box saves into it from now on.")
         cells_card_box(store, cell, open_it=True)
-        with st.container(border=True):
+        if st.toggle("Open picture and video gallery", key=f"afm_gallery_{cell}"):
             cells_pictures_box(cell)
     st.markdown("#### What is in it")
     # which figures were made from which analysis (📌 under it)
@@ -52518,12 +52582,13 @@ def cells_one(store, items):
     with main:
         st.markdown("#### Cell image and video data")
         cells_at_a_glance(store, cell, card, mine)
-        cells_video_overview(cell, mine)
+        if st.toggle("Load saved video contraction profile", value=True, key=f"afm_video_preview_{cell}"):
+            cells_video_overview(cell, mine)
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
             cells_items_panel(cell, plots, "Plots", "plots", "No plots yet.")
-        with st.expander("Saved figure tools and tests"):
+        if st.toggle("Load saved figure tools and tests", key=f"afm_load_fig_tools_{cell}"):
             cells_figures(store, cell, rows)
             cells_tests_box(store, cell, rows)
     cells_send_box(cell, rows, files)
@@ -52535,7 +52600,7 @@ def cells_one(store, items):
     # then what the cell is: its card and its pictures
     if not fresh:
         cells_card_box(store, cell)
-        with st.container(border=True):
+        if st.toggle("Open picture and video gallery", key=f"afm_gallery_{cell}"):
             cells_pictures_box(cell)
     cells_merge_box(cell, sorted(set(db_cells()) | set(
         cells_catalog()["Cell"].astype(str))))
@@ -52555,8 +52620,17 @@ def cells_read_again():
     """🔄 Everything read from OneDrive again (saved from another window,
     say)."""
     s = st.session_state
+    from afm_request_manager import MANAGER
+    MANAGER.invalidate()
     db_items(refresh=True)
     db_cards(refresh=True)
+    if s.get("_db_read_error"):
+        return
+    s.pop("_nb_experiments", None)
+    s.pop("_workspace_figures", None)
+    s.pop("_cells_figs", None)
+    s.pop("_cells_localthumb", None)
+    s.pop("_cells_picbytes", None)
     s.pop("_db_pics", None)
     s.pop("_cells_fitted", None)
     s.pop("_cells_video_preview", None)
@@ -52579,7 +52653,7 @@ def cells_experiment_notebook(store):
         return
     try:
         if "_nb_experiments" not in s:
-            s["_nb_experiments"] = store.load_experiments()
+            s["_nb_experiments"] = db_browse(store, "load_experiments")
         experiments = s["_nb_experiments"]
     except Exception as exc:
         st.error(f"Could not read experiments: {exc}")
@@ -52698,6 +52772,9 @@ def cells_tab():
                "📊 Across cells compares the cells.")
     with h2:
         db_status_line("cells")
+        from afm_request_manager import MANAGER
+        if MANAGER.remaining():
+            st.caption(f"OneDrive cooldown: {MANAGER.remaining():.0f} s; cached data remains available.")
     store = cell_store()
     if store is None:
         st.info("Cell library unavailable: OneDrive is not connected.")
@@ -52711,6 +52788,8 @@ def cells_tab():
         with st.sidebar.expander("OneDrive connection settings"):
             od_keep_box()
             od_check_box("cells_ok")
+            from afm_request_manager import MANAGER
+            st.caption(f"Graph requests: {MANAGER.stats['requests']} · Local cache hits: {MANAGER.stats['hits']} · Throttling responses: {MANAGER.stats['throttles']}")
     note = s.pop("_cells_note", None)
     if note:
         (st.success if note.startswith("✅") else st.warning)(note)
@@ -52734,13 +52813,24 @@ def cells_tab():
     m2.button("🔄 Read again", key="cellsb_refresh", on_click=cells_read_again,
               **STRETCH, help="Read the database again (after saving from "
                               "another window, say).")
-    if old_folders:
+    if old_folders and is_admin():
         m3.button("🧩 Find older saves", key="cellsb_oldfolders",
                   on_click=db_find_old_items, **STRETCH,
                   help="The onedrive_store.py running is an older one, "
                        "which saved figures in a folder of its own. This "
                        "walks the cells' folders and puts whatever it "
                        "finds back in the list.")
+    if is_admin() and st.toggle("Database maintenance", key="afm_maintenance"):
+        st.caption("Repair scans all cell folders. Use only if the index is incomplete.")
+        if st.button("Repair database indexes", key="afm_repair_indexes"):
+            try:
+                require_admin()
+                store.rebuild_items_index()
+                db_old_folder_items(store)
+                cells_read_again()
+                st.success("Indexes rebuilt.")
+            except Exception as exc:
+                st.error(f"Repair did not complete: {exc}")
     if s["cells_mode"] == CELLS_MODES[2]:
         cells_experiment_notebook(store)
         return
@@ -56589,7 +56679,7 @@ def fdb_body():
         return
     try:
         if s.get("_cells_url", (None,))[0] != cell:
-            s["_cells_url"] = (cell, store.cell_url(cell))
+            s["_cells_url"] = (cell, db_browse(store, "cell_url", cell))
         if s["_cells_url"][1]:
             st.link_button(f"↗ {cell} in OneDrive", s["_cells_url"][1])
     except Exception:

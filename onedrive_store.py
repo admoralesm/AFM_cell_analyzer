@@ -59,6 +59,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from afm_request_manager import MANAGER, CoolingDown, browsing, browsing_enabled, retry_after
 
 _ITEMS_WRITE_LOCK = threading.RLock()
 
@@ -301,12 +302,7 @@ RETRY_UNREACHABLE = 2
 def _retry_gap(attempt, exc=None):
     """How long to wait before going again: what Graph asks for if it
     asked, and otherwise a gap that doubles each time."""
-    asked = 0.0
-    try:
-        asked = float(getattr(exc, "headers", {}).get("Retry-After") or 0)
-    except (AttributeError, TypeError, ValueError):
-        asked = 0.0
-    return max(min(asked, RETRY_GAP_MOST), RETRY_GAP * (2 ** attempt))
+    return max(retry_after(getattr(exc, "headers", None)), min(RETRY_GAP_MOST, RETRY_GAP * (2 ** attempt)))
 
 
 AFM_ACCESS_CONTROL = False
@@ -321,12 +317,43 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
     record.json is valid JSON, so parsing by content would hand back a dict
     where the caller asked for the file, and the file would look empty.
     """
-    if AFM_ACCESS_CONTROL and method.upper() not in ("GET", "HEAD"):
+    graph = url.startswith(GRAPH + "/")
+    read_batch = False
+    if graph and method.upper() == "POST" and url == GRAPH + "/$batch":
+        try:
+            requests = json.loads(data or b"{}")["requests"]
+            read_batch = bool(requests) and all(r.get("method") == "GET" for r in requests)
+        except (ValueError, KeyError, TypeError):
+            pass
+    readonly = method.upper() in ("GET", "HEAD") or read_batch
+    if AFM_ACCESS_CONTROL and not readonly:
         from afm_permissions import write_allowed
-        # Authentication is not a database mutation.
         if not (url.startswith(LOGIN + "/") and "/oauth2/" in url):
             if not write_allowed():
                 raise OneDriveError("Administrator access required for database modifications.")
+    cacheable = graph and token and readonly and browsing_enabled()
+    def fetch():
+        return _request_network(method, url, token, data, headers, timeout, True, tries, graph, read_batch)
+    if cacheable:
+        body = MANAGER.read(MANAGER.key(method.upper() + " " + url, token, data), fetch, ttl=120 if read_batch else 180)
+    else:
+        mutation = not readonly and not url.startswith(LOGIN + "/")
+        try:
+            body = fetch()
+        finally:
+            if mutation:
+                MANAGER.invalidate()
+    if raw:
+        return body
+    if not body:
+        return {}
+    try:
+        return json.loads(body.decode("utf-8"))
+    except ValueError:
+        return {"_raw": body}
+
+
+def _request_network(method, url, token, data, headers, timeout, raw, tries, graph, read_batch):
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -335,17 +362,26 @@ def _request(method, url, token=None, data=None, headers=None, timeout=60,
         request = urllib.request.Request(url, data=data, headers=headers,
                                          method=method)
         try:
-            with _OPENER.open(request, timeout=timeout) as response:
-                body = response.read()
-                if raw:
-                    return body
-                if not body:
-                    return {}
-                try:
-                    return json.loads(body.decode("utf-8"))
-                except ValueError:
-                    return {"_raw": body}
+            def open_request():
+                with _OPENER.open(request, timeout=timeout) as response:
+                    return response.read()
+            body = MANAGER.network(open_request) if graph else open_request()
+            if read_batch:
+                replies = json.loads(body).get("responses", [])
+                throttled = [r for r in replies if r.get("status") in (429, 503)]
+                if throttled:
+                    delay = max(retry_after(r.get("headers"), 15) for r in throttled)
+                    MANAGER.cooldown(delay)
+                    raise OneDriveError(f"OneDrive batch throttled; retry in {delay:.0f} s.")
+                errors = [r for r in replies if r.get("status") not in (200, 404)]
+                if errors:
+                    raise OneDriveError(f"OneDrive batch failed: {errors[0].get('status')}")
+            return body
+        except CoolingDown as exc:
+            raise OneDriveError(str(exc)) from exc
         except urllib.error.HTTPError as exc:
+            if graph and exc.code in (429, 503):
+                raise OneDriveError(f"OneDrive said {exc.code}; retry in {MANAGER.remaining():.0f} s.") from exc
             if exc.code in RETRY_ON and attempt < most:
                 time.sleep(_retry_gap(attempt, exc))
                 continue
@@ -766,7 +802,7 @@ class OneDriveStore:
         ]
 
     def _index_path(self):
-        return f"{self.ensure_folder(self.root_folder)}/{self.INDEX_NAME}"
+        return f"{self.root_folder.strip(chr(47))}/{self.INDEX_NAME}"
 
     def load_index(self):
         """The index as a DataFrame, empty if there is not one yet."""
@@ -775,7 +811,11 @@ class OneDriveStore:
         try:
             text = self._download(self._index_path()).decode("utf-8")
             return pd.read_csv(io.StringIO(text))
-        except Exception:
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+            return pd.DataFrame(columns=self.index_columns())
+        except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=self.index_columns())
 
     def append_to_index(self, record):
@@ -1294,12 +1334,18 @@ class OneDriveStore:
             return self._put_items_index(frame)
 
     def _children(self, path):
-        try:
-            listing = _request("GET", f"{self._by_path(path)}:/children",
-                               token=self.token())
-        except OneDriveError:
-            return []
-        return listing.get("value", [])
+        url = f"{self._by_path(path)}:/children"
+        out = []
+        while url:
+            try:
+                listing = _request("GET", url, token=self.token())
+            except OneDriveError as exc:
+                if _missing(exc) and not out:
+                    return []
+                raise
+            out.extend(listing.get("value", []))
+            url = listing.get("@odata.nextLink")
+        return out
 
     def rebuild_items_index(self):
         """Walk every cell's folders and write the index again from each
@@ -1317,8 +1363,8 @@ class OneDriveStore:
                 try:
                     cards.append(json.loads(self._download(
                         f"{here}/cell.json").decode("utf-8")))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise OneDriveError(f"Repair stopped: could not read card in {here}: {exc}") from exc
             for kind, where in self.ITEM_FOLDERS.items():
                 if where not in inside:
                     continue
@@ -1329,8 +1375,10 @@ class OneDriveStore:
                     try:
                         record = json.loads(self._download(
                             f"{base}/{item['name']}/item.json").decode("utf-8"))
-                    except Exception:
-                        continue
+                    except OneDriveError as exc:
+                        if _missing(exc):
+                            continue
+                        raise
                     rows.append(self.item_row(record))
         if cards:
             # the cards' list too, from each cell.json
@@ -1375,6 +1423,17 @@ class OneDriveStore:
         root = (self.ensure_folder(self.root_folder) if make
                 else str(self.root_folder or "").strip("/"))
         return f"{root}/{self.CELLS_INDEX}"
+
+    def browse(self, method, *args, refresh=False):
+        """Read-only navigation API; no cache is used for mutation code."""
+        if method not in {"load_items_index", "load_cells_index", "load_index",
+                          "cell_folders", "cell_pictures", "cell_files",
+                          "cell_url", "load_experiments", "item_file"}:
+            raise ValueError("Not a navigation read")
+        if refresh:
+            MANAGER.invalidate()
+        with browsing():
+            return getattr(self, method)(*args)
 
     def load_indexes(self):
         """
@@ -1441,8 +1500,10 @@ class OneDriveStore:
             return json.loads(self._download(
                 f"{self.cells_folder()}/{safe_name(cell)}/cell.json")
                 .decode("utf-8"))
-        except Exception:
-            return None
+        except OneDriveError as exc:
+            if _missing(exc):
+                return None
+            raise
 
     def save_many_cells(self, cards):
         """
@@ -1619,7 +1680,7 @@ class OneDriveStore:
     def cell_files(self, cell):
         """The raw files in a cell's Files folder: [{name, size, url}]."""
         out = []
-        for item in self._children(f"{self.cells_folder()}/{safe_name(cell)}"
+        for item in self._children(f"{self.root_folder.strip(chr(47))}/cells/{safe_name(cell)}"
                                    "/Files"):
             if "file" in item:
                 out.append({"name": item.get("name", ""),
@@ -1628,7 +1689,7 @@ class OneDriveStore:
         return out
 
     def cell_url(self, cell):
-        return self.web_url(self.cell_folder(cell))
+        return self.web_url(f"{self.root_folder.strip(chr(47))}/cells/{safe_name(cell)}")
 
     # ------------------------------------------------------------ backups
 
