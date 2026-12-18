@@ -9399,7 +9399,10 @@ def motion_use_file(destination, name):
                   "au_start", "au_end", "au_show", "sp_circle", "sp_edge",
                   "sp_centre_only", "sp_frame", "mt_corrections", "mt_cedit",
                   "mt_cframe", "vz_x", "vz_y", "au_outline",
-                  "_au_scale_auto", "vw_frame"):
+                  "_au_scale_auto", "vw_frame", "_afm_outline_frame",
+                  "_afm_outline_video", "_mt_points_frame", "_mt_points_video",
+                  "mt_seed_source", "mt_manual_coordinates", "mt_roi_x", "mt_roi_y",
+                  "mt_found", "mt_find_note"):
         st.session_state.pop(stale, None)
     for index in range(4):
         st.session_state.pop(f"mt_x{index}", None)
@@ -10060,7 +10063,9 @@ def motion_typed_panel(frame_bgr, microns, reason=""):
     """
     height, width = frame_bgr.shape[:2]
     markers = motion_markers()
-    if not reason:
+    if reason == "Manual entry selected.":
+        st.caption("Enter four distinct points in order around the cell on the image below.")
+    elif not reason:
         st.info(
             "Clicking the corners onto the frame needs "
             "**streamlit-drawable-canvas**. Add this line to "
@@ -10087,6 +10092,12 @@ def motion_typed_panel(frame_bgr, microns, reason=""):
         if st.button("↺ Try the canvas again", key="mt_canvas_retry"):
             st.session_state.pop("mt_canvas_error", None)
             rerun_keeping_settings()
+    # Synchronize numeric controls when the actual selection changes, rather
+    # than overwriting newly found points with old widget values.
+    if st.session_state.get("_mt_typed_previous") != markers:
+        for index in range(4):
+            st.session_state.pop(f"mt_x{index}", None)
+            st.session_state.pop(f"mt_y{index}", None)
     typed = []
     rows = st.columns(4)
     for index, column in enumerate(rows):
@@ -10104,6 +10115,7 @@ def motion_typed_panel(frame_bgr, microns, reason=""):
             typed.append((x, y))
     if motion_set_markers(typed):
         markers = motion_markers()
+    st.session_state["_mt_typed_previous"] = markers
     st.image(
         motion_rulers(motion_preview(frame_bgr, markers, microns=microns)),
         caption=(f"The four corners and the quadrilateral they make. The "
@@ -10420,10 +10432,18 @@ def stage_click(clicked, frame, frame_no, mode):
         if how != "Move" or picked is None or picked >= len(points):
             picked = None
         before = len(points)
+        if before and int(s.get("_afm_outline_frame", s.get("au_start", 0))) != int(frame_no):
+            s["_cell_note"] = "Return to the contour's reference frame or clear it before drawing on a different frame."
+            return
         s["au_outline"] = outline_edit(points, clicked, how, picked)
         s["au_outline_src"] = "drawn"
+        s["_afm_outline_frame"] = int(frame_no)
+        s["_afm_outline_video"] = (s.get("video_path"), video_signature())
         if before == 0:
             s["au_start"] = int(frame_no)
+        if len(s["au_outline"]) >= 3:
+            s["mt_seed_source"] = "Selected cell outline"
+            s["mt_start"] = int(frame_no)
     elif mode == STAGE_DETECT:
         stage_detect_cell(s.get("video_path"), int(frame_no), hint=clicked)
     elif mode == STAGE_ZOOM:
@@ -10434,6 +10454,9 @@ def stage_click(clicked, frame, frame_no, mode):
                                 int(round(clicked[1])))
     elif mode == STAGE_CORNERS:
         markers = [tuple(p) for p in motion_markers()]
+        if s.get("_mt_points_frame", frame_no) != frame_no:
+            markers = []
+            s.pop("mt_corrections", None)
         labels = list(ct.POINT_LABELS)
         target = s.get("vs_target") or labels[min(len(markers), 3)]
         index = labels.index(target) if target in labels else len(markers)
@@ -10443,6 +10466,9 @@ def stage_click(clicked, frame, frame_no, mode):
             markers.append(clicked)
         motion_set_markers(markers)
         s["mt_start"] = int(frame_no)
+        s["mt_seed_source"] = "Four existing markers"
+        s["_mt_points_frame"] = int(frame_no)
+        s["_mt_points_video"] = (s.get("video_path"), video_signature())
         s["_vs_target_next"] = (labels[len(markers)] if len(markers) < 4
                                 else target)
     elif mode == STAGE_CORRECT:
@@ -10635,7 +10661,15 @@ def stage_detect_cell(path, frame_no, hint=None):
     simple = ct.cv2.approxPolyDP(contour, eps, True).reshape(-1, 2)
     s["au_outline"] = [(float(x), float(y)) for x, y in simple]
     s["au_outline_src"] = "auto"
-    s["au_start"] = int(frame_no)
+    # In Automatic analysis this function can run after the start slider
+    # has been rendered. Do not assign to an already-rendered widget when
+    # its value already matches the reference frame.
+    if int(s.get("au_start", 0)) != int(frame_no):
+        s["au_start"] = int(frame_no)
+    s["_afm_outline_frame"] = int(frame_no)
+    s["_afm_outline_video"] = (path, video_signature())
+    s["mt_seed_source"] = "Selected cell outline"
+    s["mt_start"] = int(frame_no)
     s["_cell_note"] = (
         f"Cell found: {len(simple)} vertices, area {cell['area_px']:.0f} px², "
         f"length {cell['length_px']:.0f} px. Check it on the image; correct "
@@ -10741,7 +10775,9 @@ def stage_outline_controls(frame_no):
                  **STRETCH):
         s["au_outline"] = []
         rerun_keeping_settings()
-    start = int(s.get("au_start", 0))
+    start = int(s.get("_afm_outline_frame", s.get("au_start", 0))) if points else int(frame_no)
+    if s.get("_cell_note"):
+        st.caption(s["_cell_note"])
     st.caption("Trace the cell boundary, including the region occluded by "
                "the probe. The polygon closes automatically and is refined "
                "to the detected membrane edge where it is visible. Trace it "
@@ -11003,17 +11039,15 @@ def video_stage(path, details):
         view, scale = view_render(frame, box)
         painted = stage_paint(frame, box, view, scale, int(frame_no), mode)
         clicked = None
-        if mode != STAGE_LOOK and HAS_CANVAS and not s.get("mt_canvas_error"):
+        if mode != STAGE_LOOK:
             try:
-                clicked = click_on(painted, "vs_canvas", box, scale)
-            except Exception as exc:  # pragma: no cover - depends on deploy
-                s["mt_canvas_error"] = f"{type(exc).__name__}: {exc}"
+                clicked = video_panel.stage_image_click(painted, box, int(frame_no),
+                                                        mode, video_signature())
+            except Exception as exc:
+                st.warning(f"Image selection unavailable: {exc}. Use the rectangular search area in Automatic tracking.")
                 st.image(painted, **STRETCH)
         else:
             st.image(painted, **STRETCH)
-            if mode != STAGE_LOOK:
-                st.caption("Clicking needs streamlit-drawable-canvas; the "
-                           "fiducials can be typed on 🎯 Automatic tracking.")
         st.caption(f"Frame {int(frame_no)} of {last} · "
                    f"t = {ct.format_time(int(frame_no) / fps)}"
                    + ("" if box[2] - box[0] == frame.shape[1]
@@ -14632,6 +14666,14 @@ def motion_frame_table(result, held, microns):
         ct.displacement(middle) * scale, 4)
     area = ct.quad_area(held)
     table[f"marker_quad_area_{unit}2"] = np.round(area * scale * scale, 4)
+    axis = video_panel.long_axis_metrics(result, held, microns) if video_panel else None
+    if axis is not None:
+        table[f"long_axis_length_{unit}"] = np.round(axis["length"], 4)
+        table["shortening_pct"] = np.round(axis["shortening"], 4)
+        table[f"shortening_speed_{unit}_per_s"] = np.round(axis["speed"], 4)
+        table["shortening_rate_pct_per_s"] = np.round(axis["rate"], 4)
+        a, b = axis["pair"]
+        table["long_axis_markers_measured"] = np.asarray(result["status"])[:, [a, b]].sum(axis=1)
     table["markers_tracked"] = result["status"].sum(axis=1).astype(int)
     lock = result.get("lock")
     if lock is not None and np.ndim(lock) == 2 and len(lock) == len(frames):
@@ -14730,6 +14772,11 @@ def mt_traces(result, held, microns):
     K = held.shape[1]
     labels = [ct.POINT_LABELS[i % len(ct.POINT_LABELS)] for i in range(K)]
     out = {}
+    axis = video_panel.long_axis_metrics(result, held, microns) if video_panel else None
+    if axis is not None:
+        out["Long-axis shortening (%)"] = (t, axis["shortening"], "%")
+        out[f"Long-axis shortening speed ({unit}/s)"] = (t, axis["speed"], f"{unit}/s")
+        out["Long-axis shortening rate (%/s)"] = (t, axis["rate"], "%/s")
     for a in range(K):
         for b in range(a + 1, K):
             d = np.hypot(held[:, a, 0] - held[:, b, 0],
@@ -14963,6 +15010,25 @@ def motion_results_panel(result, held, microns):
     st.caption("🎞️ The tracked fiducials are overlaid on the image above "
                "at the frame displayed (trajectories and ROI rings under "
                "👁️ Overlays).")
+
+    axis = video_panel.long_axis_metrics(result, held, microns) if video_panel else None
+    if axis is not None:
+        a, b = axis["pair"]
+        st.markdown("#### Long-axis shortening")
+        st.caption(
+            f"Fixed fiducial pair {ct.POINT_LABELS[a]}–{ct.POINT_LABELS[b]}; "
+            f"reference separation {axis['baseline']:.3f} {unit} on the first tracked frame. "
+            "Choose a relaxed reference frame. Positive shortening and speed indicate contraction; negative values indicate lengthening. "
+            "The fiducial separation approximates the cell's long axis; check the points and estimated frames before reporting results.")
+        if result.get("axis_source") == "Four existing markers":
+            st.caption("For manual markers the longest initial pair is used. Place markers along the actual long axis to avoid measuring a diagonal.")
+        video_chart(motion_speed_figure(times, [axis["shortening"]],
+                    ["Shortening"], ["#00796B"], "Shortening (%)"), **STRETCH)
+        video_chart(motion_speed_figure(times, [axis["speed"]],
+                    ["Shortening speed"], ["#1f77b4"], f"Shortening speed ({unit}/s)"), **STRETCH)
+        if not microns:
+            st.caption("Enter µm per pixel or calibrate with the probe sphere to report speed in µm/s.")
+        st.caption("Speed is the signed numerical derivative of the endpoint separation; it is not centroid speed. The CSV also includes %/s and the number of directly measured endpoints.")
 
     labels = [ct.POINT_LABELS[i % len(ct.POINT_LABELS)]
               for i in range(held.shape[1])]
@@ -16543,7 +16609,13 @@ def auto_panel(path, details, run_slot=None):
         status, done, total, elapsed, eta, error = job.snapshot()
         st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
                    "You can browse other pages while it runs.")
-        if status == "Completed":
+        if status in ("Failed", "Cancelled"):
+            if error:
+                st.error(f"Automatic analysis failed: {error}")
+            if st.button("Clear job and retry", key="au_retry"):
+                st.session_state.pop("_background_auto_job", None)
+                st.rerun()
+        elif status == "Completed":
             if job.signature != signature:
                 st.warning("Return to the original video, range and settings to collect this result.")
             elif st.button("Collect completed analysis", key="au_collect", type="primary"):
@@ -16672,6 +16744,11 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
         st.error(f"Tracking failed: {exc}", icon="🚫")
         return False
     bar.empty()
+    # Preserve the initial endpoint identity; never choose a different pair per frame.
+    pair = max(((a, b) for a in range(len(markers)) for b in range(a + 1, len(markers))),
+               key=lambda ij: np.linalg.norm(np.asarray(markers[ij[0]]) - np.asarray(markers[ij[1]])))
+    found["long_axis_pair"] = pair
+    found["axis_source"] = st.session_state.get("mt_seed_source", "Four existing markers")
     st.session_state["mt_result"] = found
     st.session_state["mt_signature"] = signature
     st.session_state.pop("mt_cedit", None)
@@ -31268,10 +31345,9 @@ with tab_motion:
             with motion_track_tab:
                 st.subheader("Automatic tracking · four points on the cell")
                 st.caption(
-                    "Press 🔍 Find the cell to put the four points on it "
-                    "from its own outline, or mark them yourself with "
-                    "Cell definition → Four points in the viewer above. "
-                    "Check the range and the settings, then track.")
+                    "Select a cell outline above or a rectangular search area here. "
+                    "Start Automatic Tracking finds the points and measures "
+                    "long-axis shortening (%) and shortening speed.")
                 if video_panel is None:
                     st.error(
                         "video_panel.py did not load, so automatic "
@@ -31287,6 +31363,8 @@ with tab_motion:
                         video_signature=video_signature,
                         motion_markers=motion_markers,
                         motion_pick_panel=motion_pick_panel,
+                        motion_typed_panel=motion_typed_panel,
+                        motion_preview=motion_preview,
                         motion_microns=motion_microns,
                         sphere_scale=sphere_scale,
                         motion_corrections=motion_corrections,
@@ -49429,8 +49507,9 @@ CELL_AFM_FIELDS = {
 CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
                "Young's Modulus Ec (kPa)": "Ec_kPa",
                "Young's Modulus En (kPa)": "En_kPa"}
-CELL_LIBRARY_ORDER = ["Cell", "Name", "Preview", "Date", "Relaxed", "Contracted",
-                      "Width", "Area", "Cantilever", "Cell type", "Type of Loading",
+CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Cantilever", "k (N/m)",
+                      "Experiment", "Preview", "Cell type", "Type of Loading",
+                      "Relaxed", "Contracted", "Width", "Area",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
 

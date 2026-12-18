@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body{margin:0;font:13px system-ui;color:inherit}
+img{display:block;max-width:100%;height:auto;cursor:crosshair;user-select:none;touch-action:manipulation}
+</style>
+<img id="frame" draggable="false" alt="Video reference frame. Click to place a point.">
+<script>
+const send=(type,extra={})=>parent.postMessage({isStreamlitMessage:true,type,...extra},'*');
+const img=document.getElementById('frame');
+let context=null;
+function resize(){send('streamlit:setFrameHeight',{height:Math.ceil(img.getBoundingClientRect().height)+2})}
+img.onload=resize;
+window.addEventListener('resize',resize);
+img.addEventListener('click',e=>{
+  const r=img.getBoundingClientRect();
+  if(!context||!r.width||!r.height)return;
+  send('streamlit:setComponentValue',{dataType:'json',value:{x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height)),context,token:Date.now()+':'+Math.random()}});
+});
+window.addEventListener('message',e=>{
+  if(e.source!==parent||e.data.type!=='streamlit:render')return;
+  const a=e.data.args;
+  context=a.context;
+  if(img.getAttribute('src')!==a.image)img.src=a.image;
+  resize();
+});
+send('streamlit:componentReady',{apiVersion:1});
+</script>

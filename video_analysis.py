@@ -600,8 +600,24 @@ def cell_anchor_points(frame_rgb, roi=None, inset=0.10, **detect):
     found = detect_cell(frame_rgb, roi=roi, **detect)
     if not found.get("found"):
         return {"found": False, "reason": found.get("reason", "no cell found")}
-    contour = np.asarray(found["contour"], dtype=np.float32)
-    if contour.size < 8:
+    anchors = anchors_from_contour(found["contour"], inset=inset)
+    if anchors.get("found"):
+        anchors["area_px"] = float(found.get("area_px") or 0.0)
+        anchors["detection"] = found
+    return anchors
+
+
+def anchors_from_contour(contour, inset=0.10):
+    """Use the explicitly selected polygon, in full-resolution video pixels.
+
+    Same long/short-axis geometry as automatic detection; no re-segmentation
+    or probe detection can replace a polygon the researcher already selected.
+    """
+    _require_cv2()
+    contour = np.asarray(contour, dtype=np.float32).reshape(-1, 2)
+    if not np.isfinite(contour).all():
+        return {"found": False, "reason": "outline has invalid coordinates"}
+    if contour.size < 6:
         return {"found": False, "reason": "outline too small"}
 
     (cx, cy), (w, h), angle = cv2.minAreaRect(contour.reshape(-1, 1, 2))
@@ -635,9 +651,8 @@ def cell_anchor_points(frame_rgb, roi=None, inset=0.10, **detect):
         "width_px": float(min(w, h)),
         "angle": float(angle),
         "center": (float(cx), float(cy)),
-        "area_px": float(found.get("area_px") or 0.0),
+        "area_px": float(cv2.contourArea(contour.reshape(-1, 1, 2))),
         "inset": inset,
-        "detection": found,
     }
 
 
