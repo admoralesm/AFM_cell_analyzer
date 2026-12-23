@@ -50453,8 +50453,37 @@ def cells_card_box(store, cell, open_it=None):
                 "cover": card.get("cover") or "",
                 "video": card.get("video") or ""}
     defaults.update({field: card.get(field) or "" for field in CELL_AFM_FIELDS.values()})
-    for name, value in defaults.items():
-        s.setdefault(key(name), str(value))
+    # Fill the boxes from the card again when the card itself has
+    # changed since they were filled.
+    #
+    # setdefault alone was doing this: the boxes were filled the first
+    # time the cell was opened in a session and never again. Rename it
+    # in ✏️ the list, merge it, put a change back, and then come to the
+    # cell: the boxes still showed what the card said before, so it
+    # looked as though nothing had been saved. Worse, 💾 Save the card
+    # then wrote those old values back over the new ones.
+    #
+    # What a person has typed and not saved is kept: that only moves
+    # the box, not the card, so the card still matches what was seeded
+    # and nothing is refilled.
+    stored = {name: str(value) for name, value in defaults.items()}
+    seen = f"cellcard_seen_{cell}"
+    if s.get(seen) != stored:
+        changed = [name for name, value in stored.items()
+                   if s.get(key(name)) is not None
+                   and str(s.get(key(name))) != str((s.get(seen) or {})
+                                                    .get(name, value))]
+        for name, value in stored.items():
+            s[key(name)] = value
+        s[seen] = dict(stored)
+        if changed and s.get(seen + "_said") != stored:
+            s[seen + "_said"] = dict(stored)
+            s["_cells_note"] = (
+                f"ℹ️ {cell}'s card has changed since this page was last "
+                "open, so the boxes below show what it says now.")
+    else:
+        for name, value in stored.items():
+            s.setdefault(key(name), value)
     filled = any(str(card.get(f) or "").strip() for f in defaults
                  if f != "date")
     with st.expander("📝 The cell's card: name, date, cantilever, type…",
@@ -51596,6 +51625,64 @@ def cells_history_box():
                 app_rerun_here()
 
 
+def cells_rename_one(old):
+    """
+    ✏️ One cell's ID and its name, changed together.
+
+    The two boxes are read here rather than passed in: a button's args
+    are fixed when the button is drawn, which is before the typing, so
+    passing them would have renamed it to whatever was in the boxes on
+    the run before.
+
+    The ID is the folder everything hangs on, so changing it is the same
+    move merge uses: into a free ID, which renames rather than merges.
+    An ID another cell holds is refused, because that would be a merge
+    and nobody types one of those by accident.
+    """
+    s = st.session_state
+    old = str(old).strip()
+    new_id = str(s.get(f"cellsr_id_{old}", old) or "").strip()
+    new_name = str(s.get(f"cellsr_name_{old}", "") or "").strip()
+    try:
+        store = cell_store()
+        if store is None:
+            raise RuntimeError("OneDrive is not connected")
+        moving = new_id and cells_id_key(new_id) != cells_id_key(old)
+        if moving:
+            taken = {cells_id_key(c): str(c) for c in db_cells()
+                     if str(c).strip() != old}
+            clash = taken.get(cells_id_key(new_id))
+            if clash:
+                s["_cells_note"] = (
+                    f"⚠️ {clash} already uses that ID, so {old} was left "
+                    "as it was. Tick both and merge them if that is what "
+                    "you meant.")
+                return
+            if not hasattr(store, "merge_cells"):
+                raise RuntimeError(
+                    "this copy of onedrive_store.py cannot move folders "
+                    "in OneDrive. Upload the latest one beside app.py")
+        cells_remember(store, "rename", [old, new_id] if moving else [old],
+                       note=f"{old} → {new_id}" if moving else old)
+        now = old
+        if moving:
+            store.merge_cells(old, new_id)
+            now = new_id
+        card = dict(db_card(now) or db_card(old) or {})
+        card["cell"] = now
+        card["name"] = str(new_name).strip()
+        store.save_cell_info(card)
+        s["_cells_note"] = (
+            (f"✅ {old} is {now} now" if moving else f"✅ {now} saved")
+            + (f", named “{card['name']}”" if card["name"] else "")
+            + ". ↩️ Recent changes puts it back."
+            + (" Its old folder is in OneDrive's recycle bin."
+               if moving else ""))
+        cells_read_again()
+    except Exception as exc:
+        s["_cells_note"] = f"⚠️ Could not rename it: {exc}"
+
+
 def cells_merge_two(catalog):
     """🔗 Two cells chosen in 🗂 All cells and made one: which two, which
     ID to keep, what each holds, then yes."""
@@ -51608,7 +51695,7 @@ def cells_merge_two(catalog):
         groups.setdefault(cells_same_cell(name), []).append(name)
     doubled = [sorted(g) for g in groups.values() if len(g) > 1]
     look = {c for g in doubled for c in g}
-    with st.expander("🔗 Merge two cells into one"
+    with st.expander("✏️ Rename a cell, or 🔗 merge two into one"
                      + (f" · {len(doubled)} pair"
                         f"{'s' if len(doubled) != 1 else ''} look"
                         f"{'s' if len(doubled) == 1 else ''} like one cell"
@@ -51629,7 +51716,7 @@ def cells_merge_two(catalog):
         # needed. The rows carry the name, how much is saved and the
         # date, so the right two can be told apart on sight, and 👀
         # marks the pairs that already look like one cell.
-        st.caption("Tick the two cells, then say which ID to keep.")
+        st.caption("Tick one cell to rename it, or two to merge them.")
         picks = catalog[["Cell", "Name", "Analyses", "Saved", "Date"]].copy()
         picks.insert(1, "", ["👀" if str(c) in look else ""
                              for c in picks["Cell"]])
@@ -51653,9 +51740,27 @@ def cells_merge_two(catalog):
                 st.caption(f"Suggested: **{suggested[0]}** and "
                            f"**{suggested[1]}**. Tick two rows to choose "
                            "others.")
-        if len(ticked) < 2:
-            st.caption(f"{2 - len(ticked)} more to tick."
-                       if ticked else "None ticked yet.")
+        if len(ticked) == 1:
+            one = ticked[0]
+            row = catalog[catalog["Cell"].astype(str) == one]
+            was = str(row.iloc[0]["Name"]) if not row.empty else ""
+            st.caption(f"One ticked: **{one}**. Change its ID or its name "
+                       "here, or tick a second cell to merge the two.")
+            r1, r2, r3 = st.columns([2, 2, 1.2],
+                                    vertical_alignment="bottom")
+            r1.text_input("Its ID", value=one, key=f"cellsr_id_{one}",
+                          help="The folder everything hangs on. A new one "
+                               "renames the cell and everything in it "
+                               "follows. An ID another cell uses is "
+                               "refused.")
+            r2.text_input("Its name", value=was, key=f"cellsr_name_{one}",
+                          help="What it is called in the list. Nothing "
+                               "depends on it, so it can say anything.")
+            r3.button("✏️ Rename it", key="cellsr_go", type="primary",
+                      **STRETCH, on_click=cells_rename_one, args=(one,))
+        elif len(ticked) < 2:
+            st.caption("None ticked yet. Tick one to rename it, two to "
+                       "merge them.")
         elif len(ticked) > 2:
             st.caption(f"{len(ticked)} ticked. Two at a time: untick "
                        f"{len(ticked) - 2}.")
