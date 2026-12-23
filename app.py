@@ -50274,7 +50274,6 @@ def cells_gallery(catalog):
     if is_admin():
         cells_merge_two(catalog)
         cells_merge_report_box()
-        cells_merge_verify_box([str(c) for c in catalog["Cell"]])
         cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
@@ -51560,81 +51559,103 @@ def cells_twins(cell, every):
             if str(c) != str(cell) and cells_same_cell(c) == mine]
 
 
-def cells_merge(cell, other):
-    """🔗 Another cell emptied into this one: everything it holds moved
-    over, its card's fields filled in and its folder recycled."""
+def cells_merge_run(other, keep):
+    """
+    The merge itself, in the page, saying where it has got to.
+
+    It used to happen inside the button's click handler, which cannot
+    draw: the page simply sat there for as long as it took and then
+    came back changed, or not, with no way to tell which part had run.
+    Here each step is written out as it finishes and the box turns
+    green when there is nothing left over.
+    """
     s = st.session_state
+    s.pop("_cells_merge_go", None)
+    s.pop("_cells_merge_open", None)
+    s.pop("_cells_merge_report", None)
+    store = cell_store()
     try:
-        store = cell_store()
-        if not hasattr(store, "merge_cells"):
-            raise RuntimeError(
-                "this copy of onedrive_store.py cannot move folders in "
-                "OneDrive. Upload the latest one in GitHub beside app.py "
-                "and reboot the app (⋮ → Reboot)")
-        cells_remember(store, "merge", [other, cell],
-                       note=f"{other} into {cell}")
-        got = store.merge_cells(other, cell)
-        # remember the folder it emptied, so the repair that looks for
-        # folders the lists do not know does not take it for one
-        folder = str(got.get("folder")
-                     or onedrive_store.safe_name(other))
-        s["_db_merged_away"] = sorted(
-            set(s.get("_db_merged_away") or ()) | {folder})
-        holder = od_holder()
-        if holder is not None:
-            holder["merged_away"] = sorted(
-                set(holder.get("merged_away") or ()) | {folder})
-        moved = int(got.get("moved", 0) or 0)
-        note = (f"✅ {other} is part of {cell} now: {moved} "
-                f"folder{'s' if moved != 1 else ''} and "
-                f"file{'s' if moved != 1 else ''} moved over")
-        if got.get("renamed"):
-            note += (", " + ", ".join(got["renamed"][:3])
-                     + (" and more" if len(got["renamed"]) > 3 else "")
-                     + " renamed where a name was taken")
-        s["_cells_note"] = note + ". Its folder is in OneDrive's recycle bin."
-        # Look at OneDrive itself and say whether it really took. A
-        # merge touches five things — the folder, the list of cells,
-        # the list of analyses, the fitted moduli and the card — and
-        # when one of them does not happen there was no way to tell
-        # which from the screen.
-        if afm_merge_check is not None:
+        with st.status(f"Merging {other} into {keep}…", expanded=True) as box:
+            def say(text):
+                box.update(label=f"{other} → {keep}: {text}")
+                st.write(f"• {text}")
+
+            if store is None:
+                raise RuntimeError("OneDrive is not connected.")
+            if not hasattr(store, "merge_cells"):
+                raise RuntimeError(
+                    "this copy of onedrive_store.py cannot move folders "
+                    "in OneDrive. Upload the latest one beside app.py "
+                    "and reboot the app (⋮ → Reboot)")
+
+            say("keeping both cards as they are, so this can be undone")
+            cells_remember(store, "merge", [other, keep],
+                           note=f"{other} into {keep}")
             try:
+                got = store.merge_cells(other, keep, progress=say) or {}
+            except TypeError:
+                # an onedrive_store.py from before progress was added
+                say("merging (this copy cannot report its progress)")
+                got = store.merge_cells(other, keep) or {}
+
+            folder = str(got.get("folder")
+                         or onedrive_store.safe_name(other))
+            s["_db_merged_away"] = sorted(
+                set(s.get("_db_merged_away") or ()) | {folder})
+            holder = od_holder()
+            if holder is not None:
+                holder["merged_away"] = sorted(
+                    set(holder.get("merged_away") or ()) | {folder})
+
+            left = []
+            if afm_merge_check is not None:
+                say("checking it against OneDrive")
+                report = afm_merge_check.inspect(store, other, keep)
+                left = report.get("left") or []
+                for good, line in report.get("lines", []):
+                    if good is not True:
+                        st.write(("⚠️ " if good is False else "• ") + line)
+            say("reading the cells again")
+            cells_read_again()
+
+            moved = int(got.get("moved", 0) or 0)
+            summary = (f"{moved} folder(s) and file(s) moved over"
+                       + (f", {len(got['renamed'])} renamed where the name "
+                          "was taken" if got.get("renamed") else ""))
+            if left:
+                box.update(
+                    label=f"⚠️ {other} → {keep} did not finish",
+                    state="error", expanded=True)
                 s["_cells_merge_report"] = dict(
-                    afm_merge_check.inspect(store, other, cell),
-                    pair=(other, cell))
-            except Exception as exc:
-                s["_cells_merge_report"] = {
-                    "done": None, "pair": (other, cell), "left": [],
-                    "lines": [(None, f"Could not check it: {exc}")]}
-        cells_read_again()
-        s.pop("_cells_merge", None)
-        s.pop("_cells_merge_open", None)
+                    afm_merge_check.inspect(store, other, keep),
+                    pair=(other, keep))
+            else:
+                box.update(
+                    label=f"✅ {other} is part of {keep} now · {summary}",
+                    state="complete", expanded=False)
+                s["_cells_note"] = (
+                    f"✅ {other} is part of {keep} now: {summary}. Its "
+                    "folder is in OneDrive's recycle bin, and ↩️ Recent "
+                    "changes puts the cards back.")
     except Exception as exc:
         s["_cells_note"] = f"⚠️ Could not merge them: {exc}"
+    app_rerun_here()
 
 
-def cells_merge_confirm(where, only=None):
-    """The question before a merge: yes, or leave them apart. ``only``
-    asks it on one cell's page alone."""
-    s = st.session_state
-    going = s.get("_cells_merge")
-    if not going or (only is not None and going[1] != only):
-        return
-    other, keep = going
-    with st.container(border=True):
-        st.warning(f"Merge {cells_md(other)} into {cells_md(keep)}? "
-                   f"Everything in it moves over and {cells_md(other)} "
-                   "itself goes to OneDrive's recycle bin, where it can be "
-                   "restored. Analyses keep their names and settings.",
-                   icon="🔗")
-        y1, y2 = st.columns(2)
-        y1.button("🔗 Yes, merge them", key=f"cellsmy_{where}",
-                  type="primary", on_click=cells_merge,
-                  args=(keep, other), **STRETCH)
-        y2.button("Leave them apart", key=f"cellsmn_{where}", **STRETCH,
-                  on_click=lambda: [s.pop("_cells_merge", None),
-                                    s.pop("_cells_merge_open", None)])
+def cells_merge_pending(only=None):
+    """
+    Run the merge the button asked for, if there is one.
+
+    There used to be a second button here: press merge, then answer
+    "yes, merge them". One thing the person had decided, asked twice.
+    What that question said is worth knowing, so it is said beside the
+    button instead, before it is pressed, rather than after. The merge
+    itself still happens here and not in the click handler, because a
+    click handler cannot draw and this one has a status box to show.
+    """
+    going = st.session_state.get("_cells_merge_go")
+    if going and (only is None or going[1] == only):
+        cells_merge_run(*going)
 
 
 def cells_merge_report_box():
@@ -51674,36 +51695,6 @@ def cells_merge_report_box():
             app_rerun_here()
         if b2.button("Hide this", key="cellsb_mergehide", **STRETCH):
             s.pop("_cells_merge_report", None)
-            app_rerun_here()
-
-
-def cells_merge_verify_box(every):
-    """🔍 Check any two cells, whether they were merged just now or
-    long ago: what OneDrive says, step by step."""
-    if afm_merge_check is None or len(every) < 2:
-        return
-    s = st.session_state
-    with st.expander("🔍 Check a merge"):
-        st.caption(
-            "Reads OneDrive and says, for one cell merged into another, "
-            "which of the five parts are done: the folder, the list of "
-            "cells, the list of analyses, the fitted moduli and the "
-            "card. Nothing is written unless you press Finish it.")
-        v1, v2, v3 = st.columns([2, 2, 1.2], vertical_alignment="bottom")
-        v1.selectbox("The cell merged away", every, key="cellsv_from")
-        v2.selectbox("into this one", every, key="cellsv_into", index=min(
-            1, len(every) - 1))
-        if v3.button("🔍 Check", key="cellsb_mergecheck", **STRETCH):
-            store = cell_store()
-            a, b = str(s.get("cellsv_from")), str(s.get("cellsv_into"))
-            if a == b:
-                s["_cells_note"] = "⚠️ Choose two different cells."
-            else:
-                try:
-                    s["_cells_merge_report"] = dict(
-                        afm_merge_check.inspect(store, a, b), pair=(a, b))
-                except Exception as exc:
-                    s["_cells_note"] = f"⚠️ Could not check it: {exc}"
             app_rerun_here()
 
 
@@ -51833,7 +51824,7 @@ def cells_merge_two(catalog):
                         f"{'s' if len(doubled) == 1 else ''} like one cell"
                         if doubled else ""),
                      expanded=bool(s.get("_cells_merge_open"))
-                     or bool(s.get("_cells_merge"))):
+                     or bool(s.get("_cells_merge_go"))):
         st.caption("For a cell saved twice (its ID typed two ways, say): "
                    "everything in the one moves into the other — analyses, "
                    "plots, figures, raw files and pictures — and whatever "
@@ -51908,9 +51899,16 @@ def cells_merge_two(catalog):
                           "one has not got, and both notes are kept.")
             keep = str(s["cellsm_keep"])
             other = b if keep == a else a
+            st.caption(
+                f"**{other}** goes into **{keep}**: everything it holds "
+                f"moves over, and {other}'s own folder goes to OneDrive's "
+                "recycle bin, where it can be restored. Analyses keep "
+                "their names and settings, and ↩️ Recent changes puts "
+                "the cards back.")
             k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
                       type="primary", **STRETCH,
-                      on_click=lambda: s.update(_cells_merge=(other, keep)))
+                      on_click=lambda: s.update(
+                          _cells_merge_go=(other, keep)))
             for cell in (a, b):
                 row = catalog[catalog["Cell"].astype(str) == cell]
                 if row.empty:
@@ -51922,7 +51920,7 @@ def cells_merge_two(catalog):
                            + (f" · {row['Saved']}" if row["Saved"] else "")
                            + (f" · {row['Date']}" if row["Date"] else ""))
     # the question itself stands under the box, in plain sight
-    cells_merge_confirm("all")
+    cells_merge_pending()
 
 
 def cells_merge_box(cell, every):
@@ -51959,8 +51957,13 @@ def cells_merge_box(cell, every):
                      if c in twins else c)
         other = str(s.get(key) or "")
         m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
-                  on_click=lambda: s.update(_cells_merge=(other, cell)),
-                  disabled=not other)
+                  type="primary",
+                  on_click=lambda: s.update(_cells_merge_go=(other, cell)),
+                  disabled=not other,
+                  help=f"Everything in it moves into {cell} and its own "
+                       "folder goes to OneDrive's recycle bin, where it "
+                       "can be restored. ↩️ Recent changes puts the cards "
+                       "back.")
         catalog = cells_catalog()
         his = catalog[catalog["Cell"] == other]
         if not his.empty:
@@ -51968,7 +51971,7 @@ def cells_merge_box(cell, every):
             st.caption(f"{other}: {row['Analyses']} saved · "
                        f"{row['Saved'] or 'nothing yet'}"
                        + (f" · {row['Date']}" if row["Date"] else ""))
-        cells_merge_confirm(cell, only=cell)
+        cells_merge_pending(only=cell)
 
 
 def cells_delete_box(cell):
