@@ -1,853 +1,1980 @@
-"""OneDrive store against a fake Microsoft Graph."""
+"""
+OneDrive / SharePoint storage for AFM cell records, over Microsoft Graph.
+
+Same job as ``box_store``, same public interface, different service: one
+folder per cell holding ``record.json``, ``curve.csv``, the morphology frame
+and optionally the video, plus an ``index.csv`` at the root so the gallery
+can be listed without walking every folder.
+
+Why this exists alongside Box
+-----------------------------
+Box on an enterprise tenant needs an administrator to authorise the app
+before it will do anything, and that queue can be long. A personal or
+university OneDrive is storage the user already has, and the device-code
+flow below lets them authorise it themselves in a browser without anyone's
+permission.
+
+Authentication
+--------------
+Two ways in, in order of how much help you need from anyone else:
+
+1. **Device code** (``client_id`` + ``tenant``, then a one-time sign-in).
+   You run :func:`begin_device_login`, open the URL it prints, type the code,
+   and get a refresh token back to paste into secrets. No admin involved for
+   a personal OneDrive; for a university tenant an admin may still have to
+   allow the app, but many allow user consent by default.
+2. **Client credentials** (``client_id`` + ``client_secret`` + ``tenant``).
+   App-only, unattended, and needs admin consent plus a ``drive_id``, since
+   an app with no user has no "my" drive to write to.
+
+Put whichever you have in ``.streamlit/secrets.toml``::
+
+    [onedrive]
+    account = "personal"              # or "work", or "either"
+    client_id = "..."
+    refresh_token = "..."             # from the device-code flow
+    root_folder = "AFM cells"         # created if missing
+    # tenant = "..."                  # work accounts only, never personal
+
+    # or, app-only:
+    # client_secret = "..."
+    # drive_id = "b!..."
+
+Refresh tokens
+--------------
+Microsoft returns a new refresh token on every exchange and the old one
+keeps working for a while, so unlike Box this does not have to be written
+back after each call. It does expire if unused for about 90 days, which for
+a tool used weekly is not a problem, and the error says plainly what to do.
+"""
+
+from __future__ import annotations
+
 import io
-import json, sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import onedrive_store as od
+import json
+import mimetypes
+import re
+import time
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from afm_request_manager import MANAGER, CoolingDown, browsing, browsing_enabled, retry_after
 
-# the real Graph call, kept before any of the fakes below replace it
-REAL_REQUEST = od._request
+_ITEMS_WRITE_LOCK = threading.RLock()
 
-FAILURES = []
-def check(name, cond, detail=""):
-    print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else f" {detail}"))
-    if not cond: FAILURES.append(name)
+GRAPH = "https://graph.microsoft.com/v1.0"
+LOGIN = "https://login.microsoftonline.com"
 
-class FakeGraph:
-    """Records calls; stores files by path."""
-    def __init__(self):
-        self.files, self.folders, self.calls = {}, set(), []
-    def __call__(self, method, url, token=None, data=None, headers=None,
-                 timeout=60, raw=False):
-        self.calls.append((method, url))
-        if "oauth2/v2.0/token" in url:
-            return {"access_token": "tok", "expires_in": 3600,
-                    "refresh_token": "newer-refresh"}
-        if url.endswith("/me/drive"):
-            return {"id": "drive1", "driveType": "business",
-                    "owner": {"user": {"displayName": "David"}},
-                    "quota": {"remaining": 900e9}}
-        # by-path addressing
-        if ":/content" in url:
-            path = url.split("root:/")[1].split(":/content")[0]
-            from urllib.parse import unquote
-            path = unquote(path)
-            if method == "PUT":
-                self.files[path] = data
-                return {"id": path, "name": path.split("/")[-1]}
-            if method == "GET":
-                if path not in self.files:
-                    raise od.OneDriveError("OneDrive said 404: not found")
-                body = self.files[path]
-                return body if raw else json.loads(body)
-        if ":/createLink" in url:
-            return {"link": {"webUrl": "https://onedrive/x"}}
-        if method in ("PATCH", "DELETE") and "root:/" in url:
-            from urllib.parse import unquote
-            path = unquote(url.split("root:/")[1])
-            if path not in self.files and path not in self.folders:
-                raise od.OneDriveError("OneDrive said 404: not found")
-            inside = [f for f in list(self.files)
-                      if f == path or f.startswith(path + "/")]
-            holds = [d for d in list(self.folders)
-                     if d == path or d.startswith(path + "/")]
-            if method == "DELETE":
-                for f in inside:
-                    del self.files[f]
-                for d in holds:
-                    self.folders.discard(d)
-                return {}
-            body = json.loads(data.decode() if isinstance(data, bytes)
-                              else data)
-            into = str(body.get("parentReference", {}).get("id")
-                       or "").strip("/")
-            name = body.get("name") or path.rsplit("/", 1)[-1]
-            dest = f"{into}/{name}".strip("/")
-            for f in inside:
-                self.files[dest + f[len(path):]] = self.files.pop(f)
-            for d in holds:
-                self.folders.discard(d)
-                self.folders.add(dest + d[len(path):])
-            for n in range(1, len(dest.split("/"))):
-                self.folders.add("/".join(dest.split("/")[:n]))
-            return {"id": dest, "name": name}
-        if url.endswith("/children") and method == "POST":
-            name = json.loads(data)["name"]
-            base = ""
-            if "root:/" in url:
-                from urllib.parse import unquote
-                base = unquote(url.split("root:/")[1].split("/children")[0].rstrip(":"))
-            self.folders.add(f"{base}/{name}".strip("/"))
-            return {"id": name}
-        if method == "GET" and url.endswith(":/children"):
-            from urllib.parse import unquote
-            base = unquote(url.split("root:/")[1][:-len(":/children")])
-            names = {f.split("/")[-1] for f in self.folders
-                     if f.rsplit("/", 1)[0] == base and "/" in f}
-            files = {f.split("/")[-1]: data for f, data in self.files.items()
-                     if f.rsplit("/", 1)[0] == base}
-            return {"value": [{"name": n, "folder": {}} for n in sorted(names)]
-                    + [{"name": n, "file": {}, "size": len(d),
-                        "webUrl": f"https://onedrive/{base}/{n}"}
-                       for n, d in sorted(files.items())]}
-        if method == "GET" and "root:/" in url:
-            from urllib.parse import unquote
-            path = unquote(url.split("root:/")[1])
-            if path in self.folders:
-                return {"id": path, "webUrl": f"https://onedrive/{path}"}
-            raise od.OneDriveError("OneDrive said 404: not found")
-        if method == "GET" and url.endswith("/root"):
-            return {"id": "root"}
-        raise AssertionError(f"unexpected call {method} {url}")
+# Personal and work accounts do not take the same scopes or the same tenant,
+# and getting either wrong fails in a way whose error message names neither.
+#
+# tenant: a personal account does not exist in any directory, so signing it in
+# against a directory (tenant) id is refused. "consumers" is the personal
+# endpoint, "organizations" the work one, "common" accepts both.
+#
+# scopes: Files.ReadWrite.All is a work-account scope. A personal account has
+# no shared drives or SharePoint libraries for the .All to reach, and asking
+# for it is rejected or silently unconsented. Files.ReadWrite is the personal
+# equivalent and covers the whole of that OneDrive.
+ACCOUNTS = {
+    "personal": {
+        "tenant": "consumers",
+        "scopes": "offline_access Files.ReadWrite User.Read",
+        "label": "Personal Microsoft account (outlook.com, hotmail, live)",
+    },
+    "work": {
+        "tenant": "organizations",
+        "scopes": "offline_access Files.ReadWrite.All User.Read",
+        "label": "Work or school account (university, company)",
+    },
+    "either": {
+        "tenant": "common",
+        "scopes": "offline_access Files.ReadWrite User.Read",
+        "label": "Either, let Microsoft decide",
+    },
+}
+DEFAULT_ACCOUNT = "personal"
 
-fake = FakeGraph()
-od._request = fake
-
-store = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
-
-print("credentials and drive")
-status = store.check()
-check("check reports the drive", status["ok"], str(status))
-check("it names the owner", "David" in status["detail"], status["detail"])
-check("it reports free space", "GB free" in status["detail"], status["detail"])
-check("auth method is named", "signed in" in store.auth_method(),
-      store.auth_method())
-
-print("saving a cell")
-record = {"cell_id": "Cell 04/trial 2", "Em_MPa": 0.6, "Ec_kPa": 1.2,
-          "En_kPa": 0.0, "r_squared": 0.9997, "chi_squared_reduced": 1.1}
-saved = store.save_cell(record, curve_csv="a,b\n1,2\n",
-                        thumbnail_png=b"\x89PNG", video_bytes=None)
-check("the slash in the name was replaced",
-      "Cell 04_trial 2" in saved["onedrive_path"], saved["onedrive_path"])
-paths = sorted(fake.files)
-check("curve.csv written", any(p.endswith("curve.csv") for p in paths), str(paths))
-check("record.json written", any(p.endswith("record.json") for p in paths))
-check("thumbnail written", any(p.endswith("thumbnail.png") for p in paths))
-check("index written", any(p.endswith("index.csv") for p in paths))
-
-print("reading it back")
-back = store.load_cell("Cell 04/trial 2")
-check("the record came back", back is not None)
-if back:
-    check("moduli survived the round trip",
-          abs(back["Em_MPa"] - 0.6) < 1e-9, str(back.get("Em_MPa")))
-    check("the curve came back as text", back["curve_csv"].startswith("a,b"),
-          repr(back.get("curve_csv")))
-check("a missing cell returns None", store.load_cell("nope") is None)
-
-print("the index")
-frame = store.load_index()
-check("one row in the index", len(frame) == 1, str(len(frame)))
-check("chi squared is in the index",
-      "chi_squared_reduced" in frame.columns, str(list(frame.columns)))
-store.save_cell(dict(record, Em_MPa=0.9), curve_csv="a,b\n3,4\n")
-frame = store.load_index()
-check("re-saving replaces the row, not appends", len(frame) == 1, str(len(frame)))
-check("and keeps the newer value",
-      abs(float(frame.iloc[0]["Em_MPa"]) - 0.9) < 1e-9, str(frame.iloc[0]["Em_MPa"]))
-
-print("large files")
-big = b"x" * (od.SIMPLE_UPLOAD_LIMIT + 10)
-sessions = []
-def fake2(method, url, token=None, data=None, headers=None, timeout=60, raw=False):
-    if ":/createUploadSession" in url:
-        sessions.append(url); return {"uploadUrl": "https://upload/session"}
-    if url == "https://upload/session":
-        sessions.append(headers.get("Content-Range")); return {"id": "big"}
-    return fake(method, url, token, data, headers, timeout, raw)
-od._request = fake2
-store._upload_large("cells/x/video.mp4", big)
-check("a large file used an upload session", len(sessions) >= 2, str(sessions[:1]))
-check("chunks carry a byte range",
-      any(str(r).startswith("bytes ") for r in sessions[1:]), str(sessions[1:]))
-od._request = fake
-
-print("refresh token rotation")
-check("the newest refresh token is kept",
-      store.refresh_token == "newer-refresh", store.refresh_token)
-
-print("no credentials")
-bare = od.OneDriveStore(client_id="cid")
-try:
-    bare.token(); check("bare store refuses to authenticate", False)
-except od.OneDriveError as exc:
-    check("bare store explains what is missing", "secrets" in str(exc), str(exc))
-
-print("saving a stacked analysis")
-fake.calls.clear()
-record = {"stack_id": "2026-11-09 1622 Cell 3: compressions",
-          "name": "Cell 3: compressions", "saved_at": "2026-11-09T16:22:00",
-          "notes": "two files", "state": {"sc_n": 2},
-          "files": [{"slot": 0, "name": "a.csv", "path": "files/1_a.csv"},
-                    {"slot": 1, "name": "b.csv", "path": "files/2_b.csv"}]}
-saved = store.save_stack(record, {
-    "files/1_a.csv": "t,F\n0,1\n", "files/2_b.csv": b"t,F\n0,2\n",
-    "plot.html": "<html></html>", "aligned.csv": "x\n1\n"})
-folder = saved["onedrive_path"]
-check("its folder is under stacks, the colon replaced",
-      folder.endswith("stacks/2026-11-09 1622 Cell 3_ compressions"), folder)
-check("the files went into files/",
-      f"{folder}/files/1_a.csv" in fake.files
-      and f"{folder}/files/2_b.csv" in fake.files, str(sorted(fake.files)))
-check("the plot and table beside them",
-      f"{folder}/plot.html" in fake.files and f"{folder}/aligned.csv" in fake.files)
-puts = [u for m, u in fake.calls if m == "PUT"]
-check("analysis.json after the files, the index last",
-      "analysis.json" in puts[-2] and "stacks_index.csv" in puts[-1],
-      str(puts[-3:]))
-check("the folder's address is kept (no sharing link made)",
-      saved["folder_url"].startswith("https://onedrive/")
-      and not any("createLink" in u for _, u in fake.calls),
-      saved.get("folder_url"))
-
-print("reading it back")
-back = store.load_stack("2026-11-09 1622 Cell 3: compressions")
-check("the record comes back", back is not None and back["state"] == {"sc_n": 2},
-      str(back))
-check("a file comes back by its path",
-      store.stack_file(back["stack_id"], "files/1_a.csv") == b"t,F\n0,1\n",
-      repr(store.stack_file(back["stack_id"], "files/1_a.csv")))
-check("a missing analysis is None", store.load_stack("nope") is None)
-index = store.load_stack_index()
-check("one row in the list, with its files named",
-      len(index) == 1 and index.iloc[0]["files"] == "a.csv; b.csv"
-      and str(index.iloc[0]["n_files"]) == "2", index.to_dict("records"))
-store.save_stack(dict(record, notes="again"), {"plot.html": "<html/>"})
-index = store.load_stack_index()
-check("saving it again replaces its row",
-      len(index) == 1 and index.iloc[0]["notes"] == "again",
-      index.to_dict("records"))
-store.save_stack(dict(record, stack_id="second", saved_at="2026-11-10T09:00"),
-                 {"plot.html": "<html/>"})
-index = store.load_stack_index()
-check("the newest first", list(index["stack_id"]) ==
-      ["second", "2026-11-09 1622 Cell 3_ compressions"], list(index["stack_id"]))
-fake.files.pop(store.stack_index_path())
-check("the list is rebuilt from the folders",
-      len(store.rebuild_stack_index()) == 2)
-try:
-    store.save_stack({"stack_id": " "}, {}); check("a nameless save is refused", False)
-except od.OneDriveError:
-    check("a nameless save is refused", True)
-
-print("saving a beat analysis")
-fake.calls.clear()
-beat = {"beat_id": "2026-11-17 2230 Cell 3 beats", "name": "Cell 3 beats",
-        "saved_at": "2026-11-17T22:30:00", "notes": "control",
-        "source": "AFM output analysis", "file": "X202509220920.ibw",
-        "results": {"Full beats": 15, "Positive peaks": 16,
-                    "Energy, all peaks (total) (aJ)": 8650.5,
-                    "Positive peak height, mean (µN)": 0.052},
-        "settings": {"hi": 0.005}}
-saved = store.save_beats(beat, {"data.csv": "t,F\n0,1\n",
-                                "results.csv": "Parameter,Value,Unit\n"})
-folder = saved["onedrive_path"]
-check("its folder is under beats",
-      folder.endswith("beats/2026-11-17 2230 Cell 3 beats"), folder)
-check("its files beside analysis.json",
-      f"{folder}/data.csv" in fake.files
-      and f"{folder}/analysis.json" in fake.files, str(sorted(fake.files)))
-puts = [u for m, u in fake.calls if m == "PUT"]
-check("analysis.json after the files, the index last",
-      "analysis.json" in puts[-2] and "beats_index.csv" in puts[-1],
-      str(puts[-3:]))
-back = store.load_beats(beat["beat_id"])
-check("the record and a file come back",
-      back is not None and back["settings"] == {"hi": 0.005}
-      and store.beat_file(back["beat_id"], "data.csv") == b"t,F\n0,1\n")
-index = store.load_beat_index()
-check("one line in the index, with every result as a column",
-      len(index) == 1 and index.iloc[0]["Full beats"] == 15
-      and abs(index.iloc[0]["Energy, all peaks (total) (aJ)"] - 8650.5) < 1e-9
-      and list(index.columns)[:3] == ["beat_id", "name", "saved_at"]
-      and list(index.columns)[-1] == "folder_url", list(index.columns))
-store.save_beats(dict(beat, beat_id="second", saved_at="2026-11-18T09:00",
-                      results=dict(beat["results"], **{"Beats per minute (/min)": 15.0})),
-                 {"data.csv": "t,F\n"})
-index = store.load_beat_index()
-check("a second line, newest first, a new result a new column",
-      list(index["beat_id"]) == ["second", "2026-11-17 2230 Cell 3 beats"]
-      and "Beats per minute (/min)" in index.columns, index.to_dict("records"))
-store.save_beats(dict(beat, notes="again"), {"data.csv": "t,F\n"})
-check("saving it again replaces its line",
-      len(store.load_beat_index()) == 2)
-fake.files.pop(store.beat_index_path())
-check("the index is rebuilt from the folders",
-      len(store.rebuild_beat_index()) == 2)
-
-print("a cell's own analyses, in its folder")
-fake.calls.clear()
-item = {"item_id": "2026-11-18 164000 Plot 1", "cell": "Cell 7", "kind": "beats",
-        "name": "Plot 1", "saved_at": "2026-11-18T16:40:00", "notes": "day 3",
-        "source": "AFM output analysis", "file": "X1.ibw",
-        "results": {"Full beats": 12, "Energy, all peaks (total) (J)": 6.5e-15},
-        "settings": {"hi": 0.005}}
-saved = store.save_item(item, {"data.csv": "t,F\n0,1\n", "report.txt": "ok"})
-folder = saved["onedrive_path"]
-check("it goes in the cell's folder, under its tab",
-      folder.endswith("cells/Cell 7/Beat analysis/2026-11-18 164000 Plot 1"),
-      folder)
-check("its files beside item.json",
-      f"{folder}/data.csv" in fake.files and f"{folder}/item.json" in fake.files)
-puts = [u for m, u in fake.calls if m == "PUT"]
-check("item.json after the files, the index last",
-      "item.json" in puts[-2] and "cell_items_index.csv" in puts[-1], puts[-3:])
-back = store.load_item("Cell 7", "beats", saved["item_id"])
-check("it comes back, with a file",
-      back is not None and back["settings"] == {"hi": 0.005}
-      and store.item_file("Cell 7", "beats", saved["item_id"], "data.csv")
-      == b"t,F\n0,1\n")
-store.save_item(dict(item, item_id="2026-11-18 170000 Stack", kind="stack",
-                     name="Stack", results={}, saved_at="2026-11-18T17:00"),
-                {"plot.html": "<html/>"})
-store.save_item(dict(item, cell="Cell 8", item_id="x", kind="fourier",
-                     saved_at="2026-11-18T18:00"), {"spectrum.csv": "f,A\n"})
-index = store.load_items_index()
-check("one line each, newest first, results as columns",
-      list(index["cell"]) == ["Cell 8", "Cell 7", "Cell 7"]
-      and list(index["kind"]) == ["fourier", "stack", "beats"]
-      and "Full beats" in index.columns, index[["cell", "kind"]].to_dict("records"))
-store.save_item(dict(item, notes="again"), {"data.csv": "t,F\n"})
-check("saving it again replaces its line", len(store.load_items_index()) == 3)
-check("the cells, from the analyses and the fitted cells",
-      "Cell 7" in store.cell_names() and "Cell 8" in store.cell_names()
-      and "Cell 04/trial 2" in store.cell_names(), store.cell_names())
-fake.files.pop(store.items_index_path())
-check("the index is rebuilt from the folders",
-      len(store.rebuild_items_index()) == 3)
-store.add_cell_files("Cell 7", {"X1.ibw": b"raw", "video.mp4": b"mp4"})
-check("raw files in the cell's Files folder",
-      sorted(f["name"] for f in store.cell_files("Cell 7")) == ["X1.ibw", "video.mp4"]
-      and store.cell_file("Cell 7", "X1.ibw") == b"raw",
-      store.cell_files("Cell 7"))
-print("backups")
-data, left = store.cell_archive("Cell 7")
-import zipfile as _zf
-names = sorted(_zf.ZipFile(io.BytesIO(data)).namelist())
-check("a cell's ZIP holds its analyses and raw files, laid out as in OneDrive",
-      "Files/X1.ibw" in names and "Beat analysis/2026-11-18 164000 Plot 1/data.csv"
-      in names and "Beat analysis/2026-11-18 164000 Plot 1/item.json" in names
-      and not left, names)
-data, left = store.cell_archive("Cell 7", max_file=2)
-names = _zf.ZipFile(io.BytesIO(data)).namelist()
-check("files too big stay out and are named",
-      "Files/video.mp4" not in names and "LEFT_OUT.txt" in names
-      and any("video.mp4" in x for x in left), left)
-data, _ = store.everything_archive()
-names = _zf.ZipFile(io.BytesIO(data)).namelist()
-check("everything: every cell, the older saves and the indexes",
-      "cell_items_index.csv" in names and "beats_index.csv" in names
-      and any(n.startswith("cells/Cell 8/") for n in names)
-      and any(n.startswith("stacks/") for n in names), sorted(names)[:8])
-saved = store.save_item(dict(item, item_id="who", analysed_by="A. Morales"),
-                        {"a.csv": "x"})
-check("who analysed it is kept, and is a column of the index",
-      store.load_items_index().set_index("item_id").loc["who", "analysed_by"]
-      == "A. Morales")
-try:
-    store.save_item(dict(item, cell=" "), {}); check("a cell is needed", False)
-except od.OneDriveError:
-    check("a cell is needed", True)
-
-print("client id")
-check("a real Application (client) ID, spaces round it or not",
-      od.looks_like_client_id(" 1a2b3c4d-1111-2222-3333-444455556666 "))
-check("the example text, or an id cut short, is not one",
-      not od.looks_like_client_id("the ID from step 2")
-      and not od.looks_like_client_id("1a2b3c4d-1111-2222-3333-44445555666")
-      and not od.looks_like_client_id(None))
-said = ("AADSTS700016: Application with identifier 'the ID from step 2' was "
-        "not found in the directory '9188040d-6c67-4c5b-b112-36a304b66dad'.")
-check("Microsoft sent the example text back: say to replace it",
-      "not an ID" in od.explain(said)
-      and "the ID from step 2" in od.explain(said), od.explain(said))
-only_work = ("AADSTS9002332: Application '68c34ad4-269c-4972-9376-8b08855b7061'"
-             "(AFM_cell_analyzer) is configured for use by Azure Active "
-             "Directory users only. Please do not use the /consumers endpoint")
-check("a work-only registration: the manifest change, or account = work",
-      "AzureADandPersonalMicrosoftAccount" in od.explain(only_work)
-      and 'account = "work"' in od.explain(only_work), od.explain(only_work))
-check("a real id it does not know: check it, then the account types",
-      "personal Microsoft accounts" in od.explain(said.replace(
-          "the ID from step 2", "1a2b3c4d-1111-2222-3333-444455556666")))
-
-expired = ("OneDrive said 400: AADSTS700082: The refresh token has expired "
-           "due to inactivity. The token was issued on 2026-07-01 and was "
-           "inactive for 90.00:00:00.")
-check("a sign-in that ran out: sign in again and replace it in Secrets",
-      "Sign in again" in od.explain(expired)
-      and "Secrets" in od.explain(expired), od.explain(expired))
-revoked = ("OneDrive said 400: AADSTS50173: The provided grant has expired "
-           "due to it being revoked, a fresh auth token is needed.")
-check("a sign-in ended by a password change: the same fix",
-      "Sign in again" in od.explain(revoked), od.explain(revoked))
-torn = ("OneDrive said 400: AADSTS9002313: Invalid request. Request is "
-        "malformed or invalid.")
-check("a token pasted in pieces: paste the new block in one piece",
-      "in one piece" in od.explain(torn), od.explain(torn))
-check("no network: nothing to change, try again",
-      "Nothing needs changing" in od.explain(
-          "Could not reach OneDrive: [Errno -3] Temporary failure"))
+# Kept for callers that still import it.
+SCOPES = ACCOUNTS["work"]["scopes"]
 
 
-# the sign-in code not used yet: Microsoft's description alone (its
-# error field, authorization_pending, does not reach the message)
-_request_was = od._request
+def settings_for(account="personal", tenant=None):
+    """The tenant and scopes to use, with an explicit tenant winning."""
+    profile = ACCOUNTS.get(account or DEFAULT_ACCOUNT, ACCOUNTS[DEFAULT_ACCOUNT])
+    return {
+        "tenant": tenant or profile["tenant"],
+        "scopes": profile["scopes"],
+    }
 
 
-def _pending(*args, **kwargs):
-    raise od.OneDriveError(
-        "OneDrive said 400: AADSTS70016: The provided request has not yet "
-        "been authorized by the user. The user must input their code. "
-        "Trace ID: x Correlation ID: y Timestamp: 2026-11-28 06:20:09Z")
+def _looks_like_a_directory_id(tenant):
+    """True for a GUID, which is a work tenant and never a personal one."""
+    text = str(tenant or "")
+    return len(text) == 36 and text.count("-") == 4
 
 
-def _ran_out(*args, **kwargs):
-    raise od.OneDriveError("OneDrive said 400: AADSTS70019: The "
-                           "verification code expired.")
+_CLIENT_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
-try:
-    od._request = _pending
-    check("a code not typed yet is still waiting (None), not a failure",
-          od.poll_device_login("cid", "code") is None)
-    od._request = _ran_out
+def looks_like_client_id(text):
+    """True for an Application (client) ID as Azure shows it, 36 characters
+    such as 1a2b3c4d-1111-2222-3333-444455556666; False for an example
+    left in place ('the ID from step 2') or a half-pasted one."""
+    return bool(_CLIENT_ID.fullmatch(str(text or "").strip()))
+
+
+def explain(error_text, account="personal", tenant=None):
+    """
+    Turn a Microsoft sign-in error into the thing to actually change.
+
+    The AADSTS codes are precise but they describe Microsoft's model, not
+    yours. These are the four that a personal account runs into, and what
+    each one really means.
+    """
+    text = str(error_text)
+    # the sign-in kept in Secrets has run out or been ended: the commonest
+    # reason a set-up that worked stops connecting
+    if any(code in text for code in (
+            "AADSTS700082", "AADSTS70008", "AADSTS700084", "AADSTS50173",
+            "AADSTS50133", "AADSTS70043", "AADSTS50089")) or (
+            "invalid_grant" in text and "expire" in text.lower()):
+        return (
+            "The sign-in kept in Secrets has run out. Microsoft ends a "
+            "sign-in after about 90 days without use, and at once when the "
+            "account's password changes or its sessions are signed out. "
+            "Nothing else needs changing: in **🗂 Cells** press **🔑 Sign in "
+            "again**, sign in, then in Streamlit (**⋮ → Settings → "
+            "Secrets**) put the new block in place of the old [onedrive] "
+            "part, save, and reboot the app."
+        )
+    if "AADSTS9002313" in text or "AADSTS900144" in text \
+            or "malformed" in text.lower():
+        return (
+            "The refresh_token in Secrets is not being read whole: it was "
+            "pasted with a line break or a space inside it, or a quote is "
+            "missing at one end. Sign in again (**🔑 Sign in again** in 🗂 "
+            "Cells) and paste the new block as it is, in one piece."
+        )
+    if "Could not reach OneDrive" in text or "timed out" in text.lower():
+        return (
+            "The app could not reach Microsoft (the network, or Microsoft "
+            "busy for a moment). Nothing needs changing: press 🔌 Connect "
+            "again in a minute."
+        )
+    if "invalid_grant" in text:
+        return (
+            "Microsoft no longer accepts the sign-in kept in Secrets. Sign "
+            "in again (**🔑 Sign in again** in 🗂 Cells) and put the new "
+            "block in Secrets in place of the old [onedrive] part."
+        )
+    if "AADSTS50020" in text or "does not exist in tenant" in text:
+        return (
+            "That is a personal Microsoft account, but the app is set to sign "
+            "in against a work directory. Set the account type to Personal, "
+            "which uses the `consumers` endpoint, and remove any tenant id "
+            "from your secrets: a personal account does not live in a "
+            "directory and cannot be found in one."
+        )
+    if "AADSTS9002332" in text or "Azure Active Directory users only" in text:
+        return (
+            "Microsoft found the app, but its registration accepts work or "
+            "school accounts only, and the secrets say account = "
+            "\"personal\". For a personal OneDrive (outlook, hotmail, live, "
+            "or a Microsoft account made with another email): in Azure, "
+            "open the app → **Manifest**, set `requestedAccessTokenVersion` "
+            "(older manifests: `accessTokenAcceptedVersion`) to **2** and "
+            "save; then set `signInAudience` to "
+            "**\"AzureADandPersonalMicrosoftAccount\"** and save. Wait a "
+            "minute and sign in again. For a university or company OneDrive "
+            "instead: change the secrets to account = \"work\" and reboot."
+        )
+    sent = re.search(r"Application with identifier '([^']*)'", text)
+    if sent and not looks_like_client_id(sent.group(1)):
+        return (
+            f"The client_id in Secrets is **\"{sent.group(1)}\"**, which is "
+            "not an ID: it is the example text. In Azure, open your app "
+            "registration's **Overview**, copy the **Application (client) "
+            "ID** (36 characters, like 1a2b3c4d-1111-2222-3333-"
+            "444455556666), put it in Secrets as client_id in place of the "
+            "example, save and reboot."
+        )
+    if "AADSTS700016" in text or "AADSTS50194" in text or "was not found in the directory" in text:
+        return (
+            "Microsoft does not know this client_id. First check it is the "
+            "**Application (client) ID** from the app's Overview page in "
+            "Azure, copied whole. If it is, the app registration does not "
+            "accept this kind of account. In "
+            "Azure, open the app, go to Authentication, and under Supported "
+            "account types choose the option that includes **personal "
+            "Microsoft accounts**. Registering as single-tenant shuts "
+            "personal accounts out entirely."
+        )
+    if "AADSTS7000218" in text or "client_assertion" in text:
+        return (
+            "The app is not marked as a public client. In Azure, open the "
+            "app, go to Authentication, scroll to Advanced settings, and set "
+            "**Allow public client flows** to Yes."
+        )
+    if "AADSTS65001" in text or "consent" in text.lower():
+        return (
+            "The permissions have not been consented to. Sign in again and "
+            "accept the prompt, or ask an administrator to grant consent for "
+            "a work account."
+        )
+    if "invalid_scope" in text or "AADSTS70011" in text:
+        return (
+            "Those permissions are not valid for this account type. A "
+            "personal account uses Files.ReadWrite, not Files.ReadWrite.All. "
+            "Set the account type to Personal and try again."
+        )
+    if _looks_like_a_directory_id(tenant) and account == "personal":
+        return (
+            "A tenant id is set, but personal accounts do not belong to a "
+            "tenant. Clear `tenant` from the [onedrive] secrets."
+        )
+    return ""
+
+# Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
+# and a compression video is comfortably larger.
+# what app.py checks to know this file is the one it was written for
+STORE_VERSION = 8
+
+SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
+# what one plain PUT can carry (Graph's limit), tried when a chunked
+# upload is refused
+SIMPLE_UPLOAD_MAX = 250 * 1000 * 1000
+CHUNK = 5 * 1024 * 1024          # must be a multiple of 320 KiB
+
+
+class OneDriveError(RuntimeError):
+    """Raised with a message meant to be shown to the user as-is."""
+
+
+class _NoTokenElsewhere(urllib.request.HTTPRedirectHandler):
+    """
+    A redirect followed without the sign-in token when it leaves for
+    another host. Graph sends a file's content from a download address of
+    its own (a redirect); that address carries its own permission and can
+    refuse a request that also brings a token, so the file read as missing
+    and a list of what was saved came back empty.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc \
+                != urllib.parse.urlsplit(req.full_url).netloc:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_NoTokenElsewhere)
+
+
+def _missing(exc):
+    """Whether an error means the file is not there (not that it could not
+    be read)."""
+    text = str(exc).lower()
+    return "404" in text or "not found" in text or "itemnotfound" in text
+
+
+# Graph answers 429 while it is throttling, and 500, 502, 503 or 504
+# when something at its own end went wrong or timed out. None of them
+# says the call was wrong, and they come and go on their own, so a call
+# that meets one waits and goes again instead of being handed to the
+# person as a failure. Folder creation asks for "replace" and every
+# upload writes to a known path, so going again cannot leave two of
+# anything behind.
+RETRY_ON = (429, 500, 502, 503, 504)
+RETRY_TIMES = 4
+RETRY_GAP = 1.5
+RETRY_GAP_MOST = 30.0
+# a network that cannot be reached at all is tried fewer times: each go
+# has a whole timeout to sit through first
+RETRY_UNREACHABLE = 2
+
+
+def _retry_gap(attempt, exc=None):
+    """How long to wait before going again: what Graph asks for if it
+    asked, and otherwise a gap that doubles each time."""
+    return max(retry_after(getattr(exc, "headers", None)), min(RETRY_GAP_MOST, RETRY_GAP * (2 ** attempt)))
+
+
+AFM_ACCESS_CONTROL = False
+
+def _request(method, url, token=None, data=None, headers=None, timeout=60,
+             raw=False, tries=None):
+    """
+    One Graph call, with errors turned into something readable, and a
+    passing fault at Microsoft's end waited out rather than raised.
+
+    ``raw`` returns the bytes untouched. Downloads must use it: a stored
+    record.json is valid JSON, so parsing by content would hand back a dict
+    where the caller asked for the file, and the file would look empty.
+    """
+    graph = url.startswith(GRAPH + "/")
+    read_batch = False
+    if graph and method.upper() == "POST" and url == GRAPH + "/$batch":
+        try:
+            requests = json.loads(data or b"{}")["requests"]
+            read_batch = bool(requests) and all(r.get("method") == "GET" for r in requests)
+        except (ValueError, KeyError, TypeError):
+            pass
+    readonly = method.upper() in ("GET", "HEAD") or read_batch
+    if AFM_ACCESS_CONTROL and not readonly:
+        from afm_permissions import write_allowed
+        if not (url.startswith(LOGIN + "/") and "/oauth2/" in url):
+            if not write_allowed():
+                raise OneDriveError("Administrator access required for database modifications.")
+    cacheable = graph and token and readonly and browsing_enabled()
+    def fetch():
+        return _request_network(method, url, token, data, headers, timeout, True, tries, graph, read_batch)
+    if cacheable:
+        body = MANAGER.read(MANAGER.key(method.upper() + " " + url, token, data), fetch, ttl=120 if read_batch else 180)
+    else:
+        mutation = not readonly and not url.startswith(LOGIN + "/")
+        try:
+            body = fetch()
+        finally:
+            if mutation:
+                MANAGER.invalidate()
+    if raw:
+        return body
+    if not body:
+        return {}
     try:
-        od.poll_device_login("cid", "code")
-        ran_out = ""
-    except od.OneDriveError as exc:
-        ran_out = str(exc)
-    check("a code that ran out says to start again",
-          "expired" in ran_out and "Start again" in ran_out, ran_out)
-finally:
-    od._request = _request_was
+        return json.loads(body.decode("utf-8"))
+    except ValueError:
+        return {"_raw": body}
 
 
-# ---- a cell's card, its ID and its pictures ----
-import pandas as pd  # noqa: E402
+def _request_network(method, url, token, data, headers, timeout, raw, tries, graph, read_batch):
+    headers = dict(headers or {})
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    most = RETRY_TIMES if tries is None else max(0, int(tries))
+    for attempt in range(most + 1):
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method=method)
+        try:
+            def open_request():
+                with _OPENER.open(request, timeout=timeout) as response:
+                    return response.read()
+            body = MANAGER.network(open_request) if graph else open_request()
+            if read_batch:
+                replies = json.loads(body).get("responses", [])
+                throttled = [r for r in replies if r.get("status") in (429, 503)]
+                if throttled:
+                    delay = max(retry_after(r.get("headers"), 15) for r in throttled)
+                    MANAGER.cooldown(delay)
+                    raise OneDriveError(f"OneDrive batch throttled; retry in {delay:.0f} s.")
+                errors = [r for r in replies if r.get("status") not in (200, 404)]
+                if errors:
+                    raise OneDriveError(f"OneDrive batch failed: {errors[0].get('status')}")
+            return body
+        except CoolingDown as exc:
+            raise OneDriveError(str(exc)) from exc
+        except urllib.error.HTTPError as exc:
+            if graph and exc.code in (429, 503):
+                raise OneDriveError(f"OneDrive said {exc.code}; retry in {MANAGER.remaining():.0f} s.") from exc
+            if exc.code in RETRY_ON and attempt < most:
+                time.sleep(_retry_gap(attempt, exc))
+                continue
+            detail = exc.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(detail)
+                message = parsed.get("error", {})
+                if isinstance(message, dict):
+                    detail = message.get("message", detail)
+                else:
+                    detail = parsed.get("error_description", detail)
+            except ValueError:
+                pass
+            if exc.code in RETRY_ON:
+                detail = (f"{detail} — OneDrive was busy or out of sorts, "
+                          f"and {most + 1} goes over "
+                          f"{int(sum(_retry_gap(n) for n in range(most)))}s "
+                          "all met the same answer. Nothing is wrong with "
+                          "what you saved: try it again in a minute.")
+            raise OneDriveError(f"OneDrive said {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < min(most, RETRY_UNREACHABLE):
+                time.sleep(_retry_gap(attempt))
+                continue
+            raise OneDriveError(
+                f"Could not reach OneDrive: {exc.reason}") from exc
 
-check("pictures and videos told by their extension",
-      [od.picture_kind(n) for n in ("a.JPG", "b.tif", "v.MP4", "c.mov",
-                                    "x.ibw", "")]
-      == ["image", "image", "video", "video", None, None])
-check("the date an ID holds, however it is written",
-      [od.date_in_id(n) for n in ("2026-11-27_03", "20261127_3",
-                                  "cell 2026.11.27 #3", "dish 2 cell 3",
-                                  "2026-13-40_1")]
-      == ["2026-11-27", "2026-11-27", "2026-11-27", "", ""])
-check("the next ID: the date and the next free number",
-      od.next_cell_id(["2026-11-27_01", "2026-11-27_02", "20261127-05",
-                       "2026-11-26_09", "other"], "2026-11-27")
-      == "2026-11-27_06"
-      and od.next_cell_id([], "2026-11-28") == "2026-11-28_01"
-      and od.next_cell_id(["2026-11-28 cell 2"], "2026-11-28")
-      == "2026-11-28_03", od.next_cell_id([], "2026-11-28"))
+
+# --------------------------------------------------------- device sign-in ---
 
 
-class _Memory(od.OneDriveStore):
-    """The store with OneDrive in a dict: uploads kept, downloads read."""
+def begin_device_login(client_id, tenant=None, account=DEFAULT_ACCOUNT):
+    """
+    Start the device-code flow.
 
-    def __init__(self):
-        super().__init__(client_id="c", refresh_token="r", root_folder="AFM")
-        self.files, self.asked = {}, []
+    Returns the dict Microsoft sends back, which carries ``user_code``,
+    ``verification_uri`` and ``device_code``, plus the scopes used, so the
+    refresh later asks for exactly the same ones. Asking for different scopes
+    on refresh than on sign-in is its own quiet failure.
+    """
+    config = settings_for(account, tenant)
+    data = urllib.parse.urlencode(
+        {"client_id": client_id, "scope": config["scopes"]}
+    ).encode()
+    try:
+        payload = _request(
+            "POST", f"{LOGIN}/{config['tenant']}/oauth2/v2.0/devicecode",
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+    except OneDriveError as exc:
+        hint = explain(exc, account, tenant)
+        raise OneDriveError(f"{exc}\n\n{hint}" if hint else str(exc)) from exc
+    payload["_scopes"] = config["scopes"]
+    payload["_tenant"] = config["tenant"]
+    return payload
+
+
+def poll_device_login(client_id, device_code, tenant=None,
+                      account=DEFAULT_ACCOUNT):
+    """
+    Ask once whether the person has finished signing in.
+
+    Returns the token payload when they have, None while they have not, and
+    raises when the attempt has failed for good.
+    """
+    data = urllib.parse.urlencode(
+        {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "client_id": client_id,
+            "device_code": device_code,
+        }
+    ).encode()
+    config = settings_for(account, tenant)
+    try:
+        return _request(
+            "POST", f"{LOGIN}/{config['tenant']}/oauth2/v2.0/token", data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+    except OneDriveError as exc:
+        text = str(exc)
+        # Still waiting is the normal state, not a failure. Microsoft's
+        # reply says so in its error field (authorization_pending), but
+        # only its description reaches here: AADSTS70016, "not yet
+        # authorized by the user".
+        if ("authorization_pending" in text or "slow_down" in text
+                or "AADSTS70016" in text):
+            return None
+        if "expired_token" in text or "AADSTS70019" in text:
+            raise OneDriveError(
+                "The code expired before sign-in finished. Start again."
+            ) from exc
+        hint = explain(text, account, tenant)
+        raise OneDriveError(f"{text}\n\n{hint}" if hint else text) from exc
+
+
+class OneDriveStore:
+    """One folder per cell in a OneDrive or SharePoint document library."""
+
+    def __init__(self, client_id=None, client_secret=None, tenant=None,
+                 refresh_token=None, drive_id=None, root_folder="AFM cells",
+                 account=DEFAULT_ACCOUNT):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.account = account or DEFAULT_ACCOUNT
+        config = settings_for(self.account, tenant)
+        self.tenant = config["tenant"]
+        self.scopes = config["scopes"]
+        self.refresh_token = refresh_token
+        self.drive_id = drive_id
+        # one folder, never the drive's top
+        self.root_folder = (str(root_folder or "").strip().strip("/")
+                            or "AFM cells")
+        self._token = None
+        self._expires_at = 0.0
+        self._root_id = None
+
+    # ------------------------------------------------------------ auth
+
+    def auth_method(self):
+        who = ACCOUNTS.get(self.account, {}).get("label", self.account)
+        if self.refresh_token:
+            return f"signed in as you · {who}"
+        if self.client_secret:
+            return f"app only · {who}"
+        return "none configured"
 
     def token(self):
-        return "t"
+        """A valid access token, refreshed when it is close to expiring."""
+        if self._token and time.time() < self._expires_at - 60:
+            return self._token
+
+        if self.refresh_token:
+            fields = {
+                "client_id": self.client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": self.refresh_token,
+                # The same scopes the sign-in asked for. A refresh that asks
+                # for more than was granted is refused.
+                "scope": self.scopes,
+            }
+            if self.client_secret:
+                fields["client_secret"] = self.client_secret
+        elif self.client_secret:
+            fields = {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "client_credentials",
+                "scope": "https://graph.microsoft.com/.default",
+            }
+        else:
+            raise OneDriveError(
+                "No OneDrive credentials. Add a [onedrive] section to "
+                "`.streamlit/secrets.toml` with client_id and either a "
+                "refresh_token from the sign-in below or a client_secret."
+            )
+
+        try:
+            payload = _request(
+                "POST", f"{LOGIN}/{self.tenant}/oauth2/v2.0/token",
+                data=urllib.parse.urlencode(fields).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        except OneDriveError as exc:
+            hint = explain(exc, self.account, self.tenant)
+            raise OneDriveError(f"{exc}\n\n{hint}" if hint else str(exc)) from exc
+        self._token = payload.get("access_token")
+        self._expires_at = time.time() + float(payload.get("expires_in", 3600))
+        # Microsoft hands back a fresh refresh token each time. Keeping the
+        # newest one in memory means a long session does not run into the
+        # 90-day idle expiry on the one that came from secrets.
+        if payload.get("refresh_token"):
+            self.refresh_token = payload["refresh_token"]
+        if not self._token:
+            raise OneDriveError("OneDrive returned no access token.")
+        return self._token
+
+    def _drive(self):
+        """The drive to write into, as a Graph path prefix."""
+        if self.drive_id:
+            return f"/drives/{self.drive_id}"
+        if self.client_secret and not self.refresh_token:
+            raise OneDriveError(
+                "App-only access has no personal drive. Add drive_id to the "
+                "[onedrive] secrets, or sign in with the device code instead."
+            )
+        return "/me/drive"
+
+    def check(self):
+        """Confirm the credentials work and say whose drive this is."""
+        try:
+            info = _request("GET", f"{GRAPH}{self._drive()}", token=self.token())
+        except OneDriveError as exc:
+            return {"ok": False, "detail": str(exc)}
+        owner = (info.get("owner") or {}).get("user", {}).get("displayName", "")
+        quota = info.get("quota") or {}
+        free = quota.get("remaining")
+        detail = f"{info.get('driveType', 'drive')}"
+        if owner:
+            detail += f" belonging to {owner}"
+        if free:
+            detail += f", {free / 1e9:.1f} GB free"
+        return {"ok": True, "detail": detail, "drive_id": info.get("id", "")}
+
+    # ---------------------------------------------------------- folders
+
+    def _by_path(self, path):
+        """Graph addressing for a path relative to the drive root."""
+        if not path:
+            return f"{GRAPH}{self._drive()}/root"
+        quoted = urllib.parse.quote(path.strip("/"))
+        return f"{GRAPH}{self._drive()}/root:/{quoted}"
 
     def ensure_folder(self, name, parent_path=""):
-        return f"{parent_path.strip('/')}/{name}".strip("/")
+        """Create a folder if it is not already there; return its path."""
+        path = f"{parent_path.strip('/')}/{name}".strip("/")
+        # a folder seen once is not asked about again (each lookup was a
+        # request: reading one saved file took three)
+        known = self.__dict__.setdefault("_folders_seen", set())
+        if path in known:
+            return path
+        try:
+            _request("GET", self._by_path(path), token=self.token())
+            known.add(path)
+            return path
+        except OneDriveError as exc:
+            if "404" not in str(exc) and "not found" not in str(exc).lower():
+                raise OneDriveError(f"{exc} (looking for the folder {path})"
+                                    ) from exc
+        parent = self._by_path(parent_path)
+        try:
+            # a folder's children by its path: root:/a/b:/children (without
+            # the second colon Graph reads "children" as part of the path
+            # and answers 400, Invalid request)
+            self._make_folder(f"{parent}:/children" if parent_path
+                              else f"{parent}/children", name)
+        except OneDriveError as exc:
+            raise OneDriveError(f"{exc} (making the folder {path})") from exc
+        known.add(path)
+        return path
+
+    def _make_folder(self, children, name):
+        _request(
+            "POST", children,
+            token=self.token(),
+            data=json.dumps(
+                {
+                    "name": name,
+                    "folder": {},
+                    "@microsoft.graph.conflictBehavior": "replace",
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def cells_folder(self):
+        return self.ensure_folder("cells", self.ensure_folder(self.root_folder))
+
+    # ---------------------------------------------------------- uploads
 
     def upload(self, folder_path, name, content):
-        data = content.encode() if isinstance(content, str) else content
-        self.files[f"{folder_path}/{name}"] = data
+        """Write one file, choosing a simple or chunked upload by size."""
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        path = f"{folder_path.strip('/')}/{name}".strip("/")
+
+        size = f"{len(content) / 1e6:.1f} MB"
+
+        def plain():
+            return _request(
+                "PUT", f"{self._by_path(path)}:/content", token=self.token(),
+                data=content, headers={"Content-Type": content_type},
+                timeout=300,
+            )
+        try:
+            if len(content) <= SIMPLE_UPLOAD_LIMIT:
+                return plain()
+            try:
+                return self._upload_large(path, content)
+            except OneDriveError as exc:
+                # a chunked upload refused: in one piece, as Graph takes
+                # files up to 250 MB that way too
+                if "said 4" not in str(exc) or len(content) > SIMPLE_UPLOAD_MAX:
+                    raise
+                return plain()
+        except OneDriveError as exc:
+            # which file, so a refusal can be traced
+            raise OneDriveError(f"{exc} (writing {path}, {size})") from exc
+
+    def _upload_large(self, path, content):
+        """
+        Chunked upload, which anything over about 4 MB has to use.
+
+        Graph gives back a session URL that takes the chunks without an
+        Authorization header, and each chunk names the byte range it covers.
+        """
+        session = _request(
+            "POST", f"{self._by_path(path)}:/createUploadSession",
+            token=self.token(),
+            data=json.dumps(
+                {"item": {"@microsoft.graph.conflictBehavior": "replace"}}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        url = session.get("uploadUrl")
+        if not url:
+            raise OneDriveError("OneDrive would not start an upload session.")
+
+        total = len(content)
+        sent = 0
+        result = {}
+        while sent < total:
+            chunk = content[sent:sent + CHUNK]
+            end = sent + len(chunk) - 1
+            result = _request(
+                "PUT", url, data=chunk,
+                headers={
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {sent}-{end}/{total}",
+                    # not urllib's own form type for data
+                    "Content-Type": "application/octet-stream",
+                },
+                timeout=300,
+            )
+            sent += len(chunk)
+        return result
 
     def _download(self, path):
-        if path not in self.files:
-            raise od.OneDriveError("404")
-        return self.files[path]
+        return _request(
+            "GET", f"{self._by_path(path)}:/content", token=self.token(), raw=True
+        )
 
+    def shared_link(self, path, scope="organization"):
+        """A link to a stored file. Falls back to a private webUrl."""
+        try:
+            payload = _request(
+                "POST", f"{self._by_path(path)}:/createLink", token=self.token(),
+                data=json.dumps({"type": "view", "scope": scope}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            return (payload.get("link") or {}).get("webUrl", ""), scope
+        except OneDriveError:
+            item = _request("GET", self._by_path(path), token=self.token())
+            return item.get("webUrl", ""), "private"
 
-mem = _Memory()
-mem.save_cell_info({"cell": "2026-11-27_01", "date": "2026-11-27",
-                    "cantilever": "MLCT-C", "k": 0.01})
-mem.save_cell_info({"cell": "2026-11-27_02", "cantilever": "PFQNM"})
-mem.save_cell_info({"cell": "2026-11-27_01", "date": "2026-11-27",
-                    "cantilever": "MLCT-D", "k": "0.03", "notes": "after"})
-cards = mem.load_cells_index()
-first = mem.load_cell_info("2026-11-27_01")
-check("cards: written, read back, and saved again in place of the old",
-      list(cards["cell"]) == ["2026-11-27_02", "2026-11-27_01"]
-      and cards.set_index("cell").loc["2026-11-27_01", "cantilever"]
-      == "MLCT-D" and first["k"] == "0.03" and first["notes"] == "after"
-      and "updated_at" in first, cards.to_dict("records"))
-mem.load_items_index = lambda: pd.DataFrame()
-mem.load_index = lambda: pd.DataFrame()
-check("a cell with a card and nothing saved yet is listed",
-      mem.cell_names() == ["2026-11-27_01", "2026-11-27_02"],
-      mem.cell_names())
+    # ------------------------------------------------------------ cells
 
+    def save_cell(self, record, curve_csv=None, thumbnail_png=None,
+                  video_bytes=None, video_name="video.mp4"):
+        """
+        Write one cell's folder, then add it to the index.
 
-_BATCH_CALLS = []
+        The record goes up first: if anything later fails, the cell still
+        exists and is complete enough to be recovered by rebuilding the index.
+        """
+        cell_id = str(record["cell_id"]).strip()
+        if not cell_id:
+            raise OneDriveError("The cell needs a name before it can be saved.")
+        # Characters OneDrive refuses in a name, replaced rather than rejected.
+        safe = "".join("_" if ch in '\\/:*?"<>|' else ch for ch in cell_id)
 
+        folder = self.ensure_folder(safe, self.cells_folder())
+        record = dict(record)
+        record["onedrive_path"] = folder
 
-def _batch(method, url, token=None, data=None, headers=None, **kwargs):
-    _BATCH_CALLS.append((method, url))
-    asked = json.loads(data.decode())["requests"]
-    replies = []
-    for ask in asked:
-        if ask["url"].split(":/children")[0].endswith("/Files"):
-            value = [
-                {"name": "dish.jpg", "file": {}, "size": 2000,
-                 "webUrl": "https://onedrive/dish.jpg",
-                 "thumbnails": [{"medium": {"url": "https://t/m.jpg"},
-                                 "large": {"url": "https://t/l.jpg"}}]},
-                {"name": "cell.mp4", "file": {}, "size": 9e6,
-                 "webUrl": "https://onedrive/cell.mp4", "thumbnails": []},
-                {"name": "curve.ibw", "file": {}, "size": 10},
-                {"name": "sub", "folder": {}}]
-            replies.append({"id": ask["id"], "status": 200,
-                            "body": {"value": value}})
-        else:
-            replies.append({"id": ask["id"], "status": 404, "body": {}})
-    return {"responses": replies}
+        if curve_csv is not None:
+            self.upload(folder, "curve.csv", curve_csv)
+        if thumbnail_png is not None:
+            self.upload(folder, "thumbnail.png", thumbnail_png)
+            record["thumbnail_path"] = f"{folder}/thumbnail.png"
+        if video_bytes is not None:
+            self.upload(folder, video_name, video_bytes)
+            record["video_path"] = f"{folder}/{video_name}"
+            try:
+                url, _ = self.shared_link(f"{folder}/{video_name}")
+                record["video_url"] = url
+            except OneDriveError:
+                record["video_url"] = ""
 
+        self.upload(
+            folder, "record.json", json.dumps(record, indent=2, default=str)
+        )
+        self.append_to_index(record)
+        return record
 
-_request_was = od._request
-try:
-    od._request = _batch
-    pics = _Memory().cell_pictures([f"c{n}" for n in range(9)])
-finally:
-    od._request = _request_was
-check("pictures of 9 cells in 2 requests of 20: images and videos only, "
-      "with their thumbnails",
-      _BATCH_CALLS == [("POST", f"{od.GRAPH}/$batch")] * 2
-      and len(pics) == 9 and all(len(v) == 2 for v in pics.values())
-      and pics["c0"][0]["thumb"] == "https://t/m.jpg"
-      and pics["c0"][0]["large"] == "https://t/l.jpg"
-      and pics["c0"][1]["kind"] == "video" and pics["c0"][1]["thumb"] == ""
-      and pics["c0"][0]["folder"] == "Files", pics["c0"])
+    def load_cell(self, cell_id):
+        """Return a cell's record and its curve, or None if it is not there."""
+        safe = "".join("_" if ch in '\\/:*?"<>|' else ch for ch in str(cell_id))
+        folder = f"{self.cells_folder()}/{safe}"
+        try:
+            record = json.loads(
+                self._download(f"{folder}/record.json").decode("utf-8")
+            )
+        except OneDriveError:
+            return None
+        try:
+            record["curve_csv"] = self._download(f"{folder}/curve.csv").decode("utf-8")
+        except OneDriveError:
+            record["curve_csv"] = None
+        return record
 
-print()
-if FAILURES:
-    print(f"{len(FAILURES)} failing: {FAILURES}"); sys.exit(1)
-print("all passing")
+    def thumbnail_bytes(self, path):
+        try:
+            return self._download(path)
+        except Exception:
+            return None
 
+    # ------------------------------------------------------------- index
 
-# ---- a folder inside a folder is made at root:/a/b:/children (Graph
-# answers 400, Invalid request, to root:/a/b/children)
-_MADE = []
+    INDEX_NAME = "index.csv"
 
+    def index_columns(self):
+        return [
+            "cell_id", "date", "cell_type", "Em_MPa", "Ec_kPa", "En_kPa",
+            "r_squared", "chi_squared_reduced", "onedrive_path", "video_url", "cell_height_um",
+            "saved_at",
+        ]
 
-def _folders(method, url, token=None, data=None, headers=None, **kwargs):
-    if "oauth2/v2.0/token" in url:
-        return {"access_token": "t", "expires_in": 3600}
-    if method == "GET" and "root:/" in url:
-        raise od.OneDriveError("OneDrive said 404: not found")
-    if method == "POST":
-        _MADE.append(url)
-        if "root:/" in url and ":/children" not in url:
-            raise od.OneDriveError("OneDrive said 400: Invalid request")
-        return {}
-    if method == "PUT":
-        raise od.OneDriveError("OneDrive said 507: Insufficient storage")
-    return {"access_token": "t", "expires_in": 3600}
+    def _index_path(self):
+        return f"{self.root_folder.strip(chr(47))}/{self.INDEX_NAME}"
 
+    def load_index(self):
+        """The index as a DataFrame, empty if there is not one yet."""
+        import pandas as pd
 
-_saved_request = od._request
-od._request = _folders
-try:
-    _st = od.OneDriveStore(client_id="c", refresh_token="r", root_folder="AFM")
-    made = _st.ensure_folder("Beat analysis", "AFM/cells/20250922_6")
-    check("a folder inside folders is made at its parent's :/children",
-          made == "AFM/cells/20250922_6/Beat analysis"
-          and _MADE[-1].endswith("/root:/AFM/cells/20250922_6:/children"))
-    _st.ensure_folder("AFM")
-    check("a folder at the top at root/children",
-          _MADE[-1].endswith("/root/children"))
-    try:
-        _st.upload("AFM/x", "beats (before).csv", b"1,2")
-        named = ""
-    except od.OneDriveError as exc:
-        named = str(exc)
-    check("a refused upload says which file", "AFM/x/beats (before).csv" in named
-          and "507" in named)
-finally:
-    od._request = _saved_request
+        try:
+            text = self._download(self._index_path()).decode("utf-8")
+            return pd.read_csv(io.StringIO(text))
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+            return pd.DataFrame(columns=self.index_columns())
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame(columns=self.index_columns())
 
-print("\na passing fault at Microsoft's end")
-import io as _io
-import urllib.error as _ue
+    def append_to_index(self, record):
+        """Add or replace one row, keeping the newest save of each cell."""
+        import pandas as pd
 
+        frame = self.load_index()
+        row = {key: record.get(key, "") for key in self.index_columns()}
+        if not frame.empty and "cell_id" in frame.columns:
+            frame = frame[frame["cell_id"].astype(str) != str(row["cell_id"])]
+        frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
+        self.upload(
+            self.ensure_folder(self.root_folder), self.INDEX_NAME,
+            frame.to_csv(index=False),
+        )
+        return frame
 
-class _Answer:
-    """What a Graph call gives back when it works."""
+    def rebuild_index(self):
+        """Walk the cells folder and rebuild the index from the records."""
+        import pandas as pd
 
-    def __enter__(self):
-        return self
+        rows = []
+        listing = _request(
+            "GET", f"{self._by_path(self.cells_folder())}:/children",
+            token=self.token(),
+        )
+        for item in listing.get("value", []):
+            if "folder" not in item:
+                continue
+            try:
+                record = json.loads(
+                    self._download(
+                        f"{self.cells_folder()}/{item['name']}/record.json"
+                    ).decode("utf-8")
+                )
+            except Exception:
+                continue
+            rows.append({key: record.get(key, "") for key in self.index_columns()})
+        frame = pd.DataFrame(rows, columns=self.index_columns())
+        self.upload(
+            self.ensure_folder(self.root_folder), self.INDEX_NAME,
+            frame.to_csv(index=False),
+        )
+        return frame
 
-    def __exit__(self, *rest):
-        return False
+    # --------------------------------------------------- stacked plots
 
-    def read(self):
-        return b'{"ok": true}'
+    def stacks_folder(self):
+        return self.ensure_folder("stacks", self.ensure_folder(self.root_folder))
 
+    def stack_index_columns(self):
+        return ["stack_id", "name", "saved_at", "n_files", "files", "notes",
+                "onedrive_path", "folder_url", "what"]
 
-def _busy(code, retry_after=None):
-    return _ue.HTTPError("https://graph/x", code, "busy",
-                         {"Retry-After": retry_after} if retry_after else {},
-                         _io.BytesIO(b'{"error":{"message":"busy"}}'))
+    def web_url(self, path):
+        """The address of a stored item, as its owner opens it (no sharing
+        link is made)."""
+        try:
+            return _request("GET", self._by_path(path),
+                            token=self.token()).get("webUrl", "")
+        except OneDriveError:
+            return ""
 
+    def save_stack(self, record, files):
+        """
+        Write one stacked analysis: ``files`` maps a path inside its folder
+        (e.g. ``files/1_cell.csv``) to its content. The files go up first,
+        analysis.json after them, the index last.
+        """
+        if not str(record.get("stack_id", "")).strip():
+            raise OneDriveError("The analysis needs a name before it is saved.")
+        stack_id = safe_name(record["stack_id"])
+        folder = self.ensure_folder(stack_id, self.stacks_folder())
+        self._write_files(folder, files)
+        record = dict(record, stack_id=stack_id, onedrive_path=folder)
+        record["folder_url"] = self.web_url(folder)
+        self.upload(folder, "analysis.json",
+                    json.dumps(record, indent=2, default=str))
+        self.append_to_stack_index(record)
+        return record
 
-_real_open, _real_sleep = od._OPENER.open, od.time.sleep
-_waited, _went = [], []
-od.time.sleep = lambda n: _waited.append(round(float(n), 2))
-try:
-    def _flaky(request, timeout=None):
-        _went.append(1)
-        if len(_went) <= 2:
-            raise _busy(504)
-        return _Answer()
+    def _write_files(self, folder, files):
+        """``files`` (a path inside ``folder`` → its content) into it, its
+        sub-folders made as needed."""
+        from concurrent.futures import ThreadPoolExecutor
 
-    od._OPENER.open = _flaky
-    got = REAL_REQUEST("GET", "https://graph/x")
-    check("a 504 is waited out and the call goes again",
-          got == {"ok": True} and len(_went) == 3, f"{_went} {got}")
-    check("each wait is longer than the one before",
-          _waited == [1.5, 3.0], str(_waited))
-
-    _went.clear()
-    _waited.clear()
-
-    def _always(request, timeout=None):
-        _went.append(1)
-        raise _busy(503)
-
-    od._OPENER.open = _always
-    try:
-        REAL_REQUEST("GET", "https://graph/x")
-        check("a fault that will not pass is raised in the end", False)
-    except od.OneDriveError as exc:
-        check("a fault that will not pass is raised in the end",
-              "503" in str(exc) and "try it again" in str(exc),
-              str(exc)[:90])
-    check("it gave up after five goes", len(_went) == 5, str(len(_went)))
-
-    _went.clear()
-    _waited.clear()
-
-    def _throttled(request, timeout=None):
-        _went.append(1)
-        raise _busy(429, "7")
-
-    od._OPENER.open = _throttled
-    try:
-        REAL_REQUEST("GET", "https://graph/x", tries=1)
-    except od.OneDriveError:
-        pass
-    check("when Graph asks for a wait, that wait is kept",
-          _waited == [7.0], str(_waited))
-
-    _went.clear()
-    _waited.clear()
-
-    def _refused(request, timeout=None):
-        _went.append(1)
-        raise _ue.URLError("no route to host")
-
-    od._OPENER.open = _refused
-    try:
-        REAL_REQUEST("GET", "https://graph/x")
-        check("a network that cannot be reached is raised", False)
-    except od.OneDriveError as exc:
-        check("a network that cannot be reached is raised",
-              "Could not reach" in str(exc), str(exc)[:60])
-    check("and it is tried fewer times than a busy server",
-          len(_went) == 3, str(len(_went)))
-
-    _went.clear()
-
-    def _works(request, timeout=None):
-        _went.append(1)
-        return _Answer()
-
-    od._OPENER.open = _works
-    REAL_REQUEST("GET", "https://graph/x")
-    check("a call that works is made once and no more", len(_went) == 1)
-
-    _went.clear()
-
-    def _wrong(request, timeout=None):
-        _went.append(1)
-        raise _busy(404)
-
-    od._OPENER.open = _wrong
-    try:
-        REAL_REQUEST("GET", "https://graph/x")
-    except od.OneDriveError as exc:
-        check("a call that was simply wrong is not tried again",
-              len(_went) == 1 and "404" in str(exc), str(len(_went)))
-finally:
-    od._OPENER.open, od.time.sleep = _real_open, _real_sleep
-
-print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
-
-
-# ---- an analysis named with brackets is saved in a plain folder
-_saved_request = od._request
-_g = FakeGraph()
-od._request = _g
-try:
-    _st = od.OneDriveStore(client_id="c", refresh_token="r", root_folder="AFM")
-    rec = _st.save_item({"cell": "20290922_7", "kind": "beats",
-                         "item_id": "2026-11-28 174800 X2025 (before)",
-                         "name": "X2025 (before)", "results": {}},
-                        {"beats.csv": "a,b"})
-    check("brackets kept out of the analysis's folder, its name kept",
-          rec["item_id"] == "2026-11-28 174800 X2025 _before"
-          and rec["name"] == "X2025 (before)"
-          and "(" not in rec["onedrive_path"])
-    check("and it opens again", _st.load_item("20290922_7", "beats",
-                                              rec["item_id"]) is not None)
-finally:
-    od._request = _saved_request
-print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
-
-
-# ---- a file's content is fetched from Graph's download address without
-# the sign-in token (a redirect to another host)
-import http.server
-import threading
-
-_SEEN = {}
-
-
-class _Content(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        if self.path == "/graph":
-            self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{_B.server_port}/file")
-            self.end_headers()
+        made = {"": folder}
+        jobs = []
+        for rel in sorted(files):
+            parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
+            where = ""
+            for part in parts[:-1]:
+                sub = f"{where}/{part}".strip("/")
+                if sub not in made:
+                    made[sub] = self.ensure_folder(part, made[where])
+                where = sub
+            jobs.append((made[where], parts[-1], files[rel]))
+        # Only independent small files overlap. Large uploads remain serial
+        # and the metadata/index is written only after all uploads succeed.
+        targets = [(folder.casefold(), name.casefold()) for folder, name, _ in jobs]
+        if (AFM_ACCESS_CONTROL or len(jobs) < 2 or len(set(targets)) != len(targets)
+                or any(not isinstance(data, (str, bytes)) or
+                       len(data.encode("utf-8") if isinstance(data, str) else data)
+                       > SIMPLE_UPLOAD_LIMIT for _, _, data in jobs)):
+            for job in jobs:
+                self.upload(*job)
             return
-        _SEEN["auth"] = self.headers.get("Authorization")
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"cell,kind\n")
+        from concurrent.futures import ThreadPoolExecutor
+        self.token()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # Submit in pairs so a failed upload does not queue the rest.
+            for start in range(0, len(jobs), 2):
+                pending = [pool.submit(self.upload, *job)
+                           for job in jobs[start:start + 2]]
+                for future in pending:
+                    future.result()
+
+    def load_stack(self, stack_id):
+        """An analysis's record (analysis.json), or None if it is not there."""
+        folder = f"{self.stacks_folder()}/{safe_name(stack_id)}"
+        try:
+            return json.loads(
+                self._download(f"{folder}/analysis.json").decode("utf-8"))
+        except OneDriveError:
+            return None
+
+    def stack_file(self, stack_id, rel):
+        """One file of a saved analysis, by its path inside the folder."""
+        parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
+        return self._download(
+            f"{self.stacks_folder()}/{safe_name(stack_id)}/" + "/".join(parts))
+
+    def stack_index_path(self):
+        return f"{self.ensure_folder(self.root_folder)}/stacks_index.csv"
+
+    def stack_row(self, record):
+        names = [str(f.get("name", "")) for f in record.get("files") or []]
+        row = {key: record.get(key, "") for key in self.stack_index_columns()}
+        row["n_files"] = len(names)
+        row["files"] = "; ".join(names)
+        return row
+
+    def load_stack_index(self):
+        """The list of saved analyses, newest first; empty if there is none."""
+        import pandas as pd
+
+        try:
+            text = self._download(self.stack_index_path()).decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text), dtype=str).fillna("")
+        except Exception:
+            return pd.DataFrame(columns=self.stack_index_columns())
+        if "saved_at" in frame.columns:
+            frame = frame.sort_values("saved_at", ascending=False)
+        return frame.reset_index(drop=True)
+
+    def append_to_stack_index(self, record):
+        """Add or replace one analysis's row."""
+        import pandas as pd
+
+        frame = self.load_stack_index()
+        row = self.stack_row(record)
+        if not frame.empty and "stack_id" in frame.columns:
+            frame = frame[frame["stack_id"].astype(str) != str(row["stack_id"])]
+        frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
+        self.upload(self.ensure_folder(self.root_folder), "stacks_index.csv",
+                    frame.to_csv(index=False))
+        return frame
+
+    def rebuild_stack_index(self):
+        """Walk the stacks folder and write the list again from each
+        analysis.json."""
+        import pandas as pd
+
+        listing = _request("GET", f"{self._by_path(self.stacks_folder())}:/children",
+                           token=self.token())
+        rows = []
+        for item in listing.get("value", []):
+            if "folder" not in item:
+                continue
+            record = self.load_stack(item["name"])
+            if record:
+                rows.append(self.stack_row(record))
+        frame = pd.DataFrame(rows, columns=self.stack_index_columns())
+        self.upload(self.ensure_folder(self.root_folder), "stacks_index.csv",
+                    frame.to_csv(index=False))
+        return frame
 
 
-_A = http.server.HTTPServer(("localhost", 0), _Content)
-_B = http.server.HTTPServer(("127.0.0.1", 0), _Content)
-for _srv in (_A, _B):
-    threading.Thread(target=_srv.serve_forever, daemon=True).start()
-import importlib.util as _ilu
-_spec = _ilu.spec_from_file_location("_od_fresh", od.__file__)
-_fresh = _ilu.module_from_spec(_spec)
-_spec.loader.exec_module(_fresh)
-_body = _fresh._request("GET", f"http://localhost:{_A.server_port}/graph",
-                    token="secret", raw=True)
-check("redirected to the download address: the file, without the token",
-      _body == b"cell,kind\n" and _SEEN.get("auth") is None)
-for _srv in (_A, _B):
-    _srv.shutdown()
-# ------------------------------------------------ two cells merged into one
-fake3 = FakeGraph()
-od._request = fake3
-m = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
-m.save_cell_info({"cell": "2026-11-27_03", "name": "", "cantilever": "C",
-                  "notes": "the good one"})
-m.save_cell_info({"cell": "2026-11-27_3", "name": "twin",
-                  "date": "2026-11-27", "cell_type": "hiPSC-CM",
-                  "notes": "typed the ID wrong"})
-m.save_item({"cell": "2026-11-27_03", "kind": "beats", "item_id": "a1",
-             "name": "first"}, {"data.csv": "x\n1\n"})
-m.save_item({"cell": "2026-11-27_3", "kind": "beats", "item_id": "b1",
-             "name": "second"}, {"data.csv": "x\n2\n"})
-m.save_item({"cell": "2026-11-27_3", "kind": "figure", "item_id": "b2",
-             "name": "a figure"}, {"figure.json": "{}"})
-m.add_cell_files("2026-11-27_03", {"rec.csv": b"x\n1\n"})
-m.add_cell_files("2026-11-27_3", {"rec.csv": b"x\n9\n", "other.ibw": b"\0"})
-m.append_to_index({"cell_id": "2026-11-27_3", "Em_MPa": 0.5})
-moved = m.merge_cells("2026-11-27_3", "2026-11-27_03")
-rows = m.load_items_index()
-kept = rows[rows["cell"].astype(str) == "2026-11-27_03"]
-check("every analysis is in the one cell now",
-      len(rows) == 3 and len(kept) == 3, list(rows.get("cell", [])))
-check("each analysis's own record says so", moved["items"] == 2, moved)
-files = sorted(f["name"] for f in m.cell_files("2026-11-27_03"))
-check("both cells' raw files, the clash renamed",
-      files == ["other.ibw", "rec (from 2026-11-27_3).csv", "rec.csv"], files)
-card = m.load_cell_info("2026-11-27_03")
-check("the card takes what it had not got",
-      (card.get("cantilever"), card.get("cell_type"), card.get("name"),
-       card.get("date")) == ("C", "hiPSC-CM", "twin", "2026-11-27"), card)
-check("both notes are kept",
-      "the good one" in card.get("notes", "")
-      and "typed the ID wrong" in card.get("notes", ""), card.get("notes"))
-check("the emptied cell is gone from the list of cells",
-      list(m.load_cells_index()["cell"]) == ["2026-11-27_03"],
-      list(m.load_cells_index()["cell"]))
-check("its folder went to the recycle bin",
-      not [f for f in fake3.files if "/2026-11-27_3/" in f],
-      [f for f in fake3.files if "/2026-11-27_3/" in f][:3])
-check("the fitted moduli follow the cell",
-      list(m.load_index()["cell_id"]) == ["2026-11-27_03"],
-      list(m.load_index()["cell_id"]))
-check("nothing was downloaded to move it: whole folders moved where they "
-      "were free",
-      [c[0] for c in fake3.calls].count("PATCH") == 4,
-      [c[0] for c in fake3.calls].count("PATCH"))
-try:
-    m.merge_cells("2026-11-27_03", "2026-11-27_03")
-    check("a cell cannot be merged into itself", False)
-except od.OneDriveError as exc:
-    check("a cell cannot be merged into itself", "same cell" in str(exc))
-try:
-    m.merge_cells("no such cell", "2026-11-27_03")
-    check("a cell that is not there is said so", False)
-except od.OneDriveError as exc:
-    check("a cell that is not there is said so", "no folder" in str(exc))
-# ------------------------- a save keeps the fields it was not given
-# A card is written field by field from CELL_FIELDS, so a field left out
-# of the call used to be written back as "": the call replaced the card
-# instead of changing part of it. Saving from a screen with no Tags box
-# emptied the tags.
-fake4 = FakeGraph()
-od._request = fake4
-w = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
-w.save_cell_info({"cell": "K1", "name": "alpha", "tags": "treated, redo",
-                  "notes": "keep me", "cover": "p.png",
-                  "afm_height_um": "12"})
-w.save_cell_info({"cell": "K1", "name": "beta"})        # one field only
-card = w.load_cell_info("K1")
-check("the field that was given is changed", card["name"] == "beta", card)
-check("tags the caller never mentioned are kept",
-      card["tags"] == "treated, redo", card)
-check("so are notes, cover and the afm reading",
-      (card["notes"], card["cover"], card["afm_height_um"])
-      == ("keep me", "p.png", "12"), card)
-w.save_cell_info({"cell": "K1", "notes": ""})           # cleared on purpose
-card = w.load_cell_info("K1")
-check("a field given as empty is still cleared", card["notes"] == "", card)
-check("and its neighbours are not", card["tags"] == "treated, redo", card)
-_row = w.load_cells_index()
-_row = _row[_row["cell"].astype(str) == "K1"].iloc[-1]
-check("the index row says the same as the card",
-      str(_row["tags"]) == "treated, redo", dict(_row))
+    # ------------------------------------------- a cell's own analyses
+    #
+    # Everything done with one cell, in that cell's folder: each analysis
+    # (an AFM image, a stacked plot, a beat analysis…) in a sub-folder for
+    # its tab, with item.json (every setting) beside its files, and one
+    # line in cell_items_index.csv, so a cell's whole story is one folder
+    # and one filter of one table:
+    #
+    #   <root>/cells/<cell>/Beat analysis/2026-11-18 164000 Plot 1/…
+    #   <root>/cells/<cell>/Files/…            (raw files added by hand)
+    #   <root>/cell_items_index.csv
 
-# the same for the bulk write, which carried nothing over at all
-w.save_cell_info({"cell": "K2", "name": "gamma", "tags": "other"})
-w.save_many_cells([{"cell": "K1", "condition": "treated"},
-                   {"cell": "K2", "condition": "ctrl"}])
-k1, k2 = w.load_cell_info("K1"), w.load_cell_info("K2")
-check("save_many_cells keeps what it was not given",
-      (k1["tags"], k2["tags"]) == ("treated, redo", "other"), (k1, k2))
-check("and writes what it was",
-      (k1["condition"], k2["condition"]) == ("treated", "ctrl"),
-      (k1["condition"], k2["condition"]))
-check("neither cell borrowed the other's fields",
-      (k1["name"], k2["name"]) == ("beta", "gamma"), (k1["name"], k2["name"]))
+    ITEM_FOLDERS = {"afm": "AFM output", "stack": "Stack",
+                    "series": "Series", "beats": "Beat analysis",
+                    "fourier": "Fourier", "force": "Force curve",
+                    "across": "Across cells", "figure": "Figures"}
+    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "tag",
+                   "analysed_by", "saved_at", "notes", "window", "source",
+                   "file"]
+    ITEMS_LAST = ["onedrive_path", "folder_url"]
 
-print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
+    def cell_folder(self, cell):
+        if not str(cell or "").strip():
+            raise OneDriveError("Name the cell first.")
+        return self.ensure_folder(safe_name(cell), self.cells_folder())
+
+    def items_index_path(self, make=True):
+        # Reading does not need the folder made: a download from a path
+        # that is not there answers 404, which every reader already
+        # treats as "nothing saved yet". Skipping the check saves a
+        # round trip on every cold start, which is one of four.
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/cell_items_index.csv"
+
+    def item_row(self, record):
+        """Its line in the index: which cell, what and when, then its
+        results (a column each), then where it is."""
+        row = {key: record.get(key, "") for key in self.ITEMS_FIRST}
+        for key, value in (record.get("results") or {}).items():
+            row[str(key)] = value
+        row.update({key: record.get(key, "") for key in self.ITEMS_LAST})
+        return row
+
+    def _item_folder(self, cell, kind, item_id, make=False):
+        where = self.ITEM_FOLDERS.get(kind, safe_name(kind))
+        if make:
+            return self.ensure_folder(safe_name(item_id), self.ensure_folder(
+                where, self.cell_folder(cell)))
+        return (f"{self.cells_folder()}/{safe_name(cell)}/{where}/"
+                f"{safe_name(item_id)}")
+
+    def save_item(self, record, files):
+        if not AFM_ACCESS_CONTROL:
+            return self._save_item_impl(record, files)
+        from afm_permissions import is_admin, analysis_write
+        if is_admin():
+            return self._save_item_impl(record, files)
+        import uuid
+        cell = str(record.get("cell", "")).strip()
+        kind = str(record.get("kind", ""))
+        if not cell or kind not in self.ITEM_FOLDERS:
+            raise OneDriveError("Choose an existing cell and supported analysis type.")
+        if safe_name(cell) not in self.cell_folders():
+            raise OneDriveError("Only an administrator can create cells.")
+        # Every researcher save is a new immutable analysis, even if the UI
+        # supplied an old item ID. Never reuse a previous result folder.
+        record = dict(record, item_id=f"{plain_name(record.get('item_id') or 'analysis')[:100]} {uuid.uuid4().hex}")
+        for rel in files:
+            if any(part in (".", "..") for part in str(rel).replace("\\", "/").split("/")):
+                raise OneDriveError("Invalid analysis file path.")
+        with analysis_write():
+            return self._save_item_impl(record, files)
+
+    def _save_item_impl(self, record, files):
+        """
+        Write one analysis into its cell's folder: ``record`` names the
+        ``cell``, the ``kind`` (a key of ITEM_FOLDERS) and the ``item_id``;
+        ``files`` maps a path inside its folder to its content. The files
+        go up first, item.json after them, the index line last.
+        """
+        for need in ("cell", "kind", "item_id"):
+            if not str(record.get(need, "")).strip():
+                raise OneDriveError(f"The analysis needs a {need}.")
+        # its folder's name in letters, digits, spaces, - and _ only:
+        # OneDrive can refuse a path with brackets and the like (400,
+        # Invalid request); its name is kept as typed
+        record = dict(record, item_id=plain_name(record["item_id"]))
+        folder = self._item_folder(record["cell"], record["kind"],
+                                   record["item_id"], make=True)
+        self._write_files(folder, files)
+        record = dict(record, cell=str(record["cell"]).strip(),
+                      item_id=safe_name(record["item_id"]),
+                      onedrive_path=folder)
+        record["folder_url"] = self.web_url(folder)
+        self.upload(folder, "item.json",
+                    json.dumps(record, indent=2, default=str))
+        self.append_to_items_index(record)
+        return record
+
+    def delete_item(self, cell, kind, item_id):
+        """An analysis taken out of its cell: its folder to OneDrive's
+        recycle bin (from where it can be restored), its line out of the
+        list of analyses."""
+        folder = self._item_folder(cell, kind, item_id)
+        self.__dict__.setdefault("_folders_seen", set()).discard(folder)
+        try:
+            _request("DELETE", self._by_path(folder), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        frame = self.load_items_index()
+        if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+            gone = ((frame["item_id"].astype(str) == str(item_id))
+                    & (frame["cell"].astype(str) == str(cell))
+                    & (frame["kind"].astype(str) == str(kind)))
+            self._put_items_index(frame[~gone])
+
+    def item_files(self, cell, kind, item_id):
+        """The files of a saved analysis (one folder down too: each
+        signal's of a group), as paths inside its folder."""
+        folder = self._item_folder(cell, kind, item_id)
+        out = []
+        for entry in self._children(folder):
+            if "folder" in entry:
+                out += [f"{entry['name']}/{e['name']}"
+                        for e in self._children(f"{folder}/{entry['name']}")
+                        if "file" in e]
+            elif "file" in entry:
+                out.append(entry["name"])
+        return sorted(out)
+
+    def delete_cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files to OneDrive's recycle bin."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        _request("DELETE", self._by_path(path), token=self.token())
+
+    # ------------------------------------------------ two cells in one
+
+    def move_item(self, path, into, name=None):
+        """
+        One file or folder moved into the folder ``into`` (both paths from
+        the drive's root), under ``name`` when it needs another one:
+        OneDrive moves it where it stands, so nothing is read and written
+        again, however large it is.
+        """
+        target = _request("GET", self._by_path(into), token=self.token())
+        body = {"parentReference": {"id": target.get("id")}}
+        if name:
+            body["name"] = name
+        answer = _request("PATCH", self._by_path(path), token=self.token(),
+                          data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        seen = self.__dict__.setdefault("_folders_seen", set())
+        for known in [f for f in seen
+                      if f == path or f.startswith(f"{path}/")]:
+            seen.discard(known)
+        return answer
+
+    def _merge_into(self, source, target, cell, counts, items=False):
+        """
+        Everything inside the folder ``source`` moved into ``target``: a
+        name free there is moved as it stands (one request, a whole
+        analysis's folder included), a folder in both is merged folder by
+        folder, and anything whose name is taken lands as
+        "name (from <cell>)". ``items`` marks a folder of analyses, whose
+        folders are each one analysis and so are never merged into each
+        other.
+        """
+        kinds = set(self.ITEM_FOLDERS.values())
+        taken = {e["name"] for e in self._children(target)}
+        for entry in self._children(source):
+            name = entry["name"]
+            if name == "cell.json":
+                continue                     # the cards are merged below
+            if name not in taken:
+                self.move_item(f"{source}/{name}", target)
+                taken.add(name)
+                counts["moved"] += 1
+            elif "folder" in entry and not items:
+                self._merge_into(f"{source}/{name}",
+                                 self.ensure_folder(name, target), cell,
+                                 counts, items=name in kinds)
+            else:
+                stem, dot, ext = name.rpartition(".")
+                new = (f"{stem} (from {plain_name(cell)}){dot}{ext}" if dot
+                       else f"{name} (from {plain_name(cell)})")
+                self.move_item(f"{source}/{name}", target, name=new)
+                taken.add(new)
+                counts["moved"] += 1
+                counts["renamed"].append(new)
+
+    def merge_cells(self, cell, into):
+        """
+        One cell emptied into another: every analysis, plot and figure,
+        every raw file and picture moved over (OneDrive moves them where
+        they stand), the other's card filled in from this one wherever it
+        was blank and their notes joined, this cell's folder sent to
+        OneDrive's recycle bin, and the lists of analyses, cells and
+        fitted moduli written again. -> what moved and the card kept.
+        """
+        cell, into = str(cell or "").strip(), str(into or "").strip()
+        if not cell or not into:
+            raise OneDriveError("Name both cells.")
+        if safe_name(cell) == safe_name(into):
+            raise OneDriveError("That is the same cell.")
+        source = f"{self.cells_folder()}/{safe_name(cell)}"
+        try:
+            _request("GET", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if _missing(exc):
+                raise OneDriveError(f"{cell} has no folder in OneDrive "
+                                    "to merge.") from exc
+            raise
+        target = self.cell_folder(into)
+        counts = {"moved": 0, "renamed": [], "items": 0}
+        self._merge_into(source, target, cell, counts)
+        # every analysis moved over belongs to the other cell now
+        for where in sorted(set(self.ITEM_FOLDERS.values())):
+            base = f"{target}/{where}"
+            for item in self._children(base):
+                if "folder" not in item:
+                    continue
+                folder = f"{base}/{item['name']}"
+                try:
+                    record = json.loads(
+                        self._download(f"{folder}/item.json").decode("utf-8"))
+                except Exception:
+                    continue
+                if str(record.get("cell") or "") == into:
+                    continue
+                record["cell"] = into
+                self.upload(folder, "item.json", json.dumps(record, indent=2))
+                counts["items"] += 1
+        # the cards: whatever the other cell has not got, and both notes
+        old = self.load_cell_info(cell) or {}
+        card = dict(self.load_cell_info(into) or {}, cell=into)
+        for field in self.CELL_FIELDS:
+            if field in ("cell", "updated_at", "notes"):
+                continue
+            if not str(card.get(field) or "").strip():
+                card[field] = old.get(field, "")
+        notes = [str(c.get("notes") or "").strip() for c in (card, old)]
+        if notes[1] and notes[1] not in notes[0]:
+            card["notes"] = "\n".join(n for n in notes if n)
+        self.save_cell_info(card)
+        # the emptied folder to the recycle bin, from where it can come back
+        try:
+            _request("DELETE", self._by_path(source), token=self.token())
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+        self.__dict__.setdefault("_folders_seen", set()).discard(source)
+        # the fitted moduli follow the cell
+        try:
+            frame = self.load_index()
+            if not frame.empty and "cell_id" in frame.columns:
+                hit = frame["cell_id"].astype(str) == cell
+                if hit.any():
+                    frame.loc[hit, "cell_id"] = into
+                    self.upload(self.ensure_folder(self.root_folder),
+                                self.INDEX_NAME, frame.to_csv(index=False))
+        except OneDriveError:
+            pass
+        self.rebuild_items_index()
+        counts["card"] = card
+        return counts
+
+    def load_item(self, cell, kind, item_id):
+        """An analysis's record (item.json), or None."""
+        try:
+            return json.loads(self._download(
+                f"{self._item_folder(cell, kind, item_id)}/item.json")
+                .decode("utf-8"))
+        except OneDriveError:
+            return None
+
+    def item_file(self, cell, kind, item_id, rel):
+        parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
+        return self._download(f"{self._item_folder(cell, kind, item_id)}/"
+                              + "/".join(parts))
+
+    def load_items_index(self):
+        """Every analysis saved in a cell, one line each, newest first;
+        empty if there is none."""
+        import pandas as pd
+
+        try:
+            text = self._download(
+                self.items_index_path(make=False)).decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text))
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of saved "
+                                    "analyses)") from exc
+            return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame(columns=self.ITEMS_FIRST + self.ITEMS_LAST)
+        if "saved_at" in frame.columns:
+            frame = frame.sort_values("saved_at", ascending=False)
+        return frame.reset_index(drop=True)
+
+    def _put_items_index(self, frame):
+        import pandas as pd
+
+        first = [c for c in self.ITEMS_FIRST if c in frame.columns]
+        last = [c for c in self.ITEMS_LAST if c in frame.columns]
+        middle = [c for c in frame.columns if c not in first + last]
+        frame = pd.DataFrame(frame)[first + middle + last]
+        self.upload(self.ensure_folder(self.root_folder),
+                    "cell_items_index.csv", frame.to_csv(index=False))
+        return frame
+
+    def append_to_items_index(self, record):
+        """Add or replace one analysis's line."""
+        import pandas as pd
+
+        with _ITEMS_WRITE_LOCK:
+            frame = self.load_items_index()
+            row = self.item_row(record)
+            if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
+                same = ((frame["item_id"].astype(str) == str(row["item_id"]))
+                        & (frame["cell"].astype(str) == str(row["cell"]))
+                        & (frame["kind"].astype(str) == str(row["kind"])))
+                frame = frame[~same]
+            frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
+            return self._put_items_index(frame)
+
+    def _children(self, path):
+        url = f"{self._by_path(path)}:/children"
+        out = []
+        while url:
+            try:
+                listing = _request("GET", url, token=self.token())
+            except OneDriveError as exc:
+                if _missing(exc) and not out:
+                    return []
+                raise
+            out.extend(listing.get("value", []))
+            url = listing.get("@odata.nextLink")
+        return out
+
+    def rebuild_items_index(self):
+        """Walk every cell's folders and write the index again from each
+        item.json."""
+        import pandas as pd
+
+        rows, cards = [], []
+        cells = self.cells_folder()
+        for cell in self._children(cells):
+            if "folder" not in cell:
+                continue
+            here = f"{cells}/{cell['name']}"
+            inside = {c["name"] for c in self._children(here)}
+            if "cell.json" in inside:
+                try:
+                    cards.append(json.loads(self._download(
+                        f"{here}/cell.json").decode("utf-8")))
+                except Exception as exc:
+                    raise OneDriveError(f"Repair stopped: could not read card in {here}: {exc}") from exc
+            for kind, where in self.ITEM_FOLDERS.items():
+                if where not in inside:
+                    continue
+                base = f"{here}/{where}"
+                for item in self._children(base):
+                    if "folder" not in item:
+                        continue
+                    try:
+                        record = json.loads(self._download(
+                            f"{base}/{item['name']}/item.json").decode("utf-8"))
+                    except OneDriveError as exc:
+                        if _missing(exc):
+                            continue
+                        raise
+                    rows.append(self.item_row(record))
+        if cards:
+            # the cards' list too, from each cell.json
+            frame = pd.DataFrame(cards)
+            for column in self.CELL_FIELDS:
+                if column not in frame:
+                    frame[column] = ""
+            self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                        frame[self.CELL_FIELDS].to_csv(index=False))
+        return self._put_items_index(pd.DataFrame(rows))
+
+    def cell_folders(self):
+        """Every cell's folder in OneDrive (its name), the lists apart."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        names, url = [], f"{self._by_path(root)}:/children?$top=200"
+        while url:
+            try:
+                page = _request("GET", url, token=self.token())
+            except OneDriveError as exc:
+                if _missing(exc):
+                    break
+                raise
+            names += [c["name"] for c in page.get("value", []) if "folder" in c]
+            url = page.get("@odata.nextLink")
+        return names
+
+    # ------------------------------------------------- a cell's card
+    #
+    # What a cell is, apart from what was done with it: its ID (its
+    # video's name, a date and a number), the date, the cantilever and its
+    # spring constant, the cell type, the sample, a condition, notes, the
+    # picture shown for it and its video. cell.json in its folder, and a
+    # line in cells_index.csv so every cell is listed in one read.
+
+    CELLS_INDEX = "cells_index.csv"
+    CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
+                   "sample", "condition", "loading_type", "tags", "notes", "cover", "video",
+                   "updated_at", "afm_pre_median_nn", "afm_loading_1_nn",
+                   "afm_post_median_nn", "afm_loading_2_nn", "afm_height_um"]
+
+    def cells_index_path(self, make=True):
+        root = (self.ensure_folder(self.root_folder) if make
+                else str(self.root_folder or "").strip("/"))
+        return f"{root}/{self.CELLS_INDEX}"
+
+    def browse(self, method, *args, refresh=False):
+        """Read-only navigation API; no cache is used for mutation code."""
+        if method not in {"load_items_index", "load_cells_index", "load_index",
+                          "cell_folders", "cell_pictures", "cell_files",
+                          "cell_url", "load_experiments", "item_file"}:
+            raise ValueError("Not a navigation read")
+        if refresh:
+            MANAGER.invalidate()
+        with browsing():
+            return getattr(self, method)(*args)
+
+    def load_indexes(self):
+        """
+        Both indexes at once: the cells and what is saved in them.
+        -> (cells, items).
+
+        They are two separate downloads with nothing to do with each
+        other, so waiting for the first before asking for the second
+        wastes one round trip's worth of waiting on every cold start.
+        The access token is fetched first, deliberately: two threads
+        arriving at an expired token would otherwise both go and
+        refresh it.
+        """
+        import concurrent.futures as futures
+
+        self.token()
+        with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            cells = pool.submit(self.load_cells_index)
+            items = pool.submit(self.load_items_index)
+            return cells.result(), items.result()
+
+    def load_cells_index(self):
+        """Every cell's card, one line each (text); empty if none yet."""
+        import pandas as pd
+
+        try:
+            text = self._download(
+                self.cells_index_path(make=False)).decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text), dtype=str,
+                                keep_default_na=False)
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise OneDriveError(f"{exc} (reading the list of cells)"
+                                    ) from exc
+            return pd.DataFrame(columns=self.CELL_FIELDS)
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame(columns=self.CELL_FIELDS)
+        for column in self.CELL_FIELDS:
+            if column not in frame.columns:
+                frame[column] = ""
+        return frame
+
+    def load_experiments(self):
+        path = f"{self.root_folder.strip('/')}/experiments.json"
+        try:
+            records = json.loads(self._download(path).decode("utf-8"))
+        except OneDriveError as exc:
+            if _missing(exc):
+                return {}
+            raise
+        if not isinstance(records, dict):
+            raise OneDriveError("Invalid experiment notebook index")
+        return records
+
+    def save_experiment(self, record):
+        records = self.load_experiments()
+        records[record["id"]] = dict(record)
+        self.upload(self.ensure_folder(self.root_folder), "experiments.json",
+                    json.dumps(records, indent=2, ensure_ascii=False))
+
+    def load_cell_info(self, cell):
+        """A cell's card (cell.json), or None."""
+        try:
+            return json.loads(self._download(
+                f"{self.cells_folder()}/{safe_name(cell)}/cell.json")
+                .decode("utf-8"))
+        except OneDriveError as exc:
+            if _missing(exc):
+                return None
+            raise
+
+    def _kept_card(self, info, frame=None):
+        """
+        A card to write, with every field the caller did not mention
+        kept as it already was. -> the card.
+
+        A card is written field by field from CELL_FIELDS, so a field
+        missing from ``info`` used to be written back as "": the call
+        replaced the card rather than changing part of it. Only the
+        afm_ ones were carried over, and save_many_cells carried over
+        nothing at all. Anything the caller did not know about was
+        erased — saving a cell's card from a screen with no Tags box
+        emptied its tags, and a field added here later would be wiped
+        by every older caller.
+
+        A field is changed only when the caller names it. Naming it
+        with "" still clears it, which is what a box left empty on a
+        screen that shows it means.
+        """
+        import pandas as pd
+
+        cell = str(info.get("cell") or "").strip()
+        if frame is None:
+            frame = self.load_cells_index()
+        was = {}
+        if frame is not None and not frame.empty and "cell" in frame:
+            old = frame[frame["cell"].astype(str) == cell]
+            if not old.empty:
+                row = old.iloc[-1]
+                for field in self.CELL_FIELDS:
+                    value = row.get(field)
+                    if value is not None and pd.notna(value):
+                        was[field] = str(value)
+        card = {}
+        for key in self.CELL_FIELDS:
+            if key in info:
+                card[key] = "" if info.get(key) is None else str(info[key])
+            else:
+                card[key] = was.get(key, "")
+        card["cell"] = cell
+        return card
+
+    def save_many_cells(self, cards):
+        """
+        Write several cells' cards at once, rewriting the index once
+        rather than once each. -> how many were written.
+
+        ``save_cell_info`` uploads cell.json and then rewrites the whole
+        index; doing that for twenty edited cells is twenty index
+        rewrites of the same file, each one slower than the last as the
+        list grows. This writes every card, then the index once.
+        """
+        import pandas as pd
+
+        cards = [dict(c) for c in cards
+                 if str(c.get("cell") or "").strip()]
+        if not cards:
+            return 0
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        # read once for the lot: every card is merged against the index
+        # as it stands before any of them is written
+        frame = self.load_cells_index()
+        done = []
+        for info in cards:
+            card = self._kept_card(info, frame)
+            card["updated_at"] = stamp
+            self.upload(self.cell_folder(card["cell"]), "cell.json",
+                        json.dumps(card, indent=2))
+            done.append(card)
+        names = {c["cell"] for c in done}
+        if not frame.empty:
+            frame = frame[~frame["cell"].astype(str).isin(names)]
+        frame = pd.concat([frame, pd.DataFrame(done)], ignore_index=True)
+        for column in self.CELL_FIELDS:
+            if column not in frame:
+                frame[column] = ""
+        # keep any column the index already had, as save_cell_info does
+        frame = frame[self.CELL_FIELDS + [c for c in frame.columns
+                                          if c not in self.CELL_FIELDS]]
+        self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                    frame.to_csv(index=False))
+        return len(done)
+
+    def save_cell_info(self, info):
+        """
+        Write a cell's card: cell.json in its folder (made if new), then its
+        line in cells_index.csv (replacing the old one). -> the card.
+        """
+        import pandas as pd
+
+        cell = str(info.get("cell") or "").strip()
+        if not cell:
+            raise OneDriveError("The cell needs an ID.")
+        frame = self.load_cells_index()
+        card = self._kept_card(info, frame)
+        card["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.upload(self.cell_folder(cell), "cell.json",
+                    json.dumps(card, indent=2))
+        if not frame.empty:
+            frame = frame[frame["cell"].astype(str) != cell]
+        frame = pd.concat([frame, pd.DataFrame([card])], ignore_index=True)
+        frame = frame[self.CELL_FIELDS + [c for c in frame.columns
+                                          if c not in self.CELL_FIELDS]]
+        self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                    frame.to_csv(index=False))
+        return card
+
+    def cell_pictures(self, cells):
+        """
+        Each cell's pictures and videos ({cell: [{name, kind, thumb, large,
+        url, size, folder}]}): the image and video files in its folder, its
+        Files and its Pictures folders, with the thumbnails OneDrive makes
+        for them (a video's is a frame of it), which a browser shows
+        straight from OneDrive for a while. Read twenty folders at a time
+        (Microsoft Graph's $batch), so a hundred cells take a few requests.
+        """
+        asks = []
+        # the cells' folder by its path alone: no request to make sure it
+        # is there (a cell without a folder just has no pictures)
+        root = "/".join(part for part in (
+            str(self.root_folder or "").strip("/"), "cells") if part)
+        for cell in cells:
+            base = f"{root}/{safe_name(cell)}"
+            for folder in ("", "Files", "Pictures"):
+                path = urllib.parse.quote(f"{base}/{folder}".strip("/"))
+                asks.append((cell, folder,
+                             f"{self._drive()}/root:/{path}:/children"
+                             "?$expand=thumbnails&$top=200"))
+        out = {cell: [] for cell in cells}
+        for start in range(0, len(asks), 20):
+            chunk = asks[start:start + 20]
+            body = {"requests": [{"id": str(n), "method": "GET", "url": url}
+                                 for n, (_, _, url) in enumerate(chunk)]}
+            answer = _request(
+                "POST", f"{GRAPH}/$batch", token=self.token(),
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            for reply in answer.get("responses", []):
+                try:
+                    cell, folder, _ = chunk[int(reply.get("id"))]
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if int(reply.get("status") or 0) != 200:
+                    continue
+                for item in (reply.get("body") or {}).get("value", []):
+                    kind = picture_kind(item.get("name"))
+                    if "file" not in item or kind is None:
+                        continue
+                    thumbs = (item.get("thumbnails") or [{}])[0] or {}
+                    out[cell].append({
+                        "name": item.get("name", ""), "kind": kind,
+                        "thumb": (thumbs.get("medium") or thumbs.get("small")
+                                  or {}).get("url", ""),
+                        "large": (thumbs.get("large") or thumbs.get("medium")
+                                  or {}).get("url", ""),
+                        "url": item.get("webUrl", ""),
+                        "size": item.get("size", 0), "folder": folder})
+        return out
+
+    def add_cell_pictures(self, cell, files):
+        """Pictures the app makes (an AFM image, say: name → PNG) into the
+        cell's Pictures folder."""
+        folder = self.ensure_folder("Pictures", self.cell_folder(cell))
+        for name, content in files.items():
+            self.upload(folder, safe_name(name), content)
+        return folder
+
+    def cell_names(self, items=None, cards=None):
+        """Every cell with anything saved or a card: from the analyses'
+        index, the cards' and the fitted cells' one, sorted."""
+        names = set()
+        try:
+            cards = self.load_cells_index() if cards is None else cards
+            names |= {str(c) for c in cards.get("cell", []) if str(c).strip()}
+        except Exception:
+            pass
+        frame = self.load_items_index() if items is None else items
+        if "cell" in frame.columns:
+            names |= {str(c) for c in frame["cell"].dropna() if str(c).strip()}
+        # every cell's folder too: a cell is there even when a list missed it
+        names |= {str(c) for c in self.cell_folders() if str(c).strip()}
+        try:
+            fitted = self.load_index()
+            if "cell_id" in fitted.columns:
+                names |= {str(c) for c in fitted["cell_id"].dropna()
+                          if str(c).strip()}
+        except Exception:
+            pass
+        return sorted(names, key=str.lower)
+
+    def add_cell_files(self, cell, files):
+        """Raw files (name → content) into the cell's Files folder."""
+        folder = self.ensure_folder("Files", self.cell_folder(cell))
+        for name, content in files.items():
+            self.upload(folder, safe_name(name), content)
+        return folder
+
+    def cell_file(self, cell, name, folder="Files"):
+        """One of a cell's files, its bytes: in its Files folder (or
+        Pictures, or the cell's own folder with folder="")."""
+        root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
+        path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
+        return self._download(path)
+
+    def cell_files(self, cell):
+        """The raw files in a cell's Files folder: [{name, size, url}]."""
+        out = []
+        for item in self._children(f"{self.root_folder.strip(chr(47))}/cells/{safe_name(cell)}"
+                                   "/Files"):
+            if "file" in item:
+                out.append({"name": item.get("name", ""),
+                            "size": item.get("size", 0),
+                            "url": item.get("webUrl", "")})
+        return out
+
+    def cell_url(self, cell):
+        return self.web_url(f"{self.root_folder.strip(chr(47))}/cells/{safe_name(cell)}")
+
+    # ------------------------------------------------------------ backups
+
+    def walk(self, path, rel=""):
+        """Every file under a folder, depth first: (its path inside the
+        folder, its size, its full path)."""
+        for item in self._children(path):
+            name = item.get("name", "")
+            full, inner = f"{path}/{name}", f"{rel}/{name}".strip("/")
+            if "folder" in item:
+                yield from self.walk(full, inner)
+            else:
+                yield inner, int(item.get("size") or 0), full
+
+    def archive(self, path, max_file=200e6, max_total=800e6, progress=None):
+        """
+        (ZIP bytes, files left out): everything under a folder, as it is
+        laid out there. A file bigger than ``max_file``, or one that would
+        take the ZIP past ``max_total``, stays out (it is still in
+        OneDrive) and is named in LEFT_OUT.txt inside the ZIP.
+        """
+        import zipfile
+
+        buffer, left, total = io.BytesIO(), [], 0
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for rel, size, full in self.walk(path):
+                if size > max_file or total + size > max_total:
+                    left.append(f"{rel} ({size / 1e6:.1f} MB)")
+                    continue
+                archive.writestr(rel, self._download(full))
+                total += size
+                if progress is not None:
+                    progress(rel)
+            if left:
+                archive.writestr(
+                    "LEFT_OUT.txt",
+                    "Too big for this backup ZIP; still in OneDrive:\n"
+                    + "\n".join(left) + "\n")
+        return buffer.getvalue(), left
+
+    def cell_archive(self, cell, **limits):
+        """One cell's folder (every analysis, its files) as a ZIP."""
+        return self.archive(f"{self.cells_folder()}/{safe_name(cell)}",
+                            **limits)
+
+    def everything_archive(self, **limits):
+        """The whole database (every cell, the older saves, the indexes) as
+        a ZIP."""
+        return self.archive(self.ensure_folder(self.root_folder), **limits)
+
+    # --------------------------------------------------- beat analyses
+
+    BEAT_INDEX_FIRST = ["beat_id", "name", "saved_at", "notes", "source",
+                        "file"]
+    BEAT_INDEX_LAST = ["onedrive_path", "folder_url"]
+
+    def beats_folder(self):
+        return self.ensure_folder("beats", self.ensure_folder(self.root_folder))
+
+    def beat_index_path(self):
+        return f"{self.ensure_folder(self.root_folder)}/beats_index.csv"
+
+    def beat_row(self, record):
+        """Its line in the index: who it is, then every result (a column
+        each, its unit in its name), then where it is."""
+        row = {key: record.get(key, "") for key in self.BEAT_INDEX_FIRST}
+        for key, value in (record.get("results") or {}).items():
+            row[str(key)] = value
+        row.update({key: record.get(key, "") for key in self.BEAT_INDEX_LAST})
+        return row
+
+    def save_beats(self, record, files):
+        """
+        Write one beat analysis: ``files`` maps a path inside its folder to
+        its content (the signal, its results, beats, peaks, report, plot).
+        The files go up first, analysis.json after them, the index last.
+        """
+        if not str(record.get("beat_id", "")).strip():
+            raise OneDriveError("The analysis needs a name before it is saved.")
+        beat_id = safe_name(record["beat_id"])
+        folder = self.ensure_folder(beat_id, self.beats_folder())
+        self._write_files(folder, files)
+        record = dict(record, beat_id=beat_id, onedrive_path=folder)
+        record["folder_url"] = self.web_url(folder)
+        self.upload(folder, "analysis.json",
+                    json.dumps(record, indent=2, default=str))
+        self.append_to_beat_index(record)
+        return record
+
+    def load_beats(self, beat_id):
+        """A beat analysis's record (analysis.json), or None."""
+        folder = f"{self.beats_folder()}/{safe_name(beat_id)}"
+        try:
+            return json.loads(
+                self._download(f"{folder}/analysis.json").decode("utf-8"))
+        except OneDriveError:
+            return None
+
+    def beat_file(self, beat_id, rel):
+        parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
+        return self._download(
+            f"{self.beats_folder()}/{safe_name(beat_id)}/" + "/".join(parts))
+
+    def load_beat_index(self):
+        """Every saved beat analysis, one line each with its results, newest
+        first; empty if there is none."""
+        import pandas as pd
+
+        try:
+            text = self._download(self.beat_index_path()).decode("utf-8")
+            frame = pd.read_csv(io.StringIO(text))
+        except Exception:
+            return pd.DataFrame(columns=self.BEAT_INDEX_FIRST
+                                + self.BEAT_INDEX_LAST)
+        if "saved_at" in frame.columns:
+            frame = frame.sort_values("saved_at", ascending=False)
+        return frame.reset_index(drop=True)
+
+    def _put_beat_index(self, frame):
+        import pandas as pd
+
+        first = [c for c in self.BEAT_INDEX_FIRST if c in frame.columns]
+        last = [c for c in self.BEAT_INDEX_LAST if c in frame.columns]
+        middle = [c for c in frame.columns if c not in first + last]
+        frame = pd.DataFrame(frame)[first + middle + last]
+        self.upload(self.ensure_folder(self.root_folder), "beats_index.csv",
+                    frame.to_csv(index=False))
+        return frame
+
+    def append_to_beat_index(self, record):
+        """Add or replace one analysis's line."""
+        import pandas as pd
+
+        frame = self.load_beat_index()
+        row = self.beat_row(record)
+        if not frame.empty and "beat_id" in frame.columns:
+            frame = frame[frame["beat_id"].astype(str) != str(row["beat_id"])]
+        frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
+        return self._put_beat_index(frame)
+
+    def rebuild_beat_index(self):
+        """Walk the beats folder and write the index again from each
+        analysis.json."""
+        import pandas as pd
+
+        listing = _request("GET", f"{self._by_path(self.beats_folder())}:/children",
+                           token=self.token())
+        rows = []
+        for item in listing.get("value", []):
+            if "folder" not in item:
+                continue
+            record = self.load_beats(item["name"])
+            if record:
+                rows.append(self.beat_row(record))
+        return self._put_beat_index(pd.DataFrame(rows))
+
+
+# ---------------------------------------------------------- stacked plots
+#
+# A plot saved from the Stack & compare (or Series) tab, one folder each,
+# beside the cells:
+#
+#     <root>/
+#         stacks_index.csv              rebuildable list of every analysis
+#         stacks/
+#             <stack_id>/
+#                 analysis.json         what is needed to open it again
+#                 plot.html             the plot, interactive
+#                 aligned.csv           the data as plotted
+#                 summary.csv           each file's numbers
+#                 files/                the files the plot was made from
+#
+# Beat analyses the same way, in beats/ with beats_index.csv: one line per
+# analysis with every result (counts, forces, energies, areas), so the
+# index is the data sheet of everything analysed.
+#
+# As with the cells, analysis.json is the source of truth and the index is
+# only a cache: it goes up last, so a save that fails half way leaves no
+# entry pointing at a folder with files missing.
+
+def plain_name(name):
+    """A folder name of letters, digits, spaces, '-', '.' and '_' only."""
+    text = re.sub(r"[^\w\- .]", "_", str(name), flags=re.UNICODE)
+    return re.sub(r"_+", "_", text).strip(" ._") or "untitled"
+
+
+def safe_name(name):
+    """A name OneDrive accepts: the characters it refuses replaced."""
+    text = "".join("_" if ch in '\\/:*?"<>|' else ch for ch in str(name))
+    return text.strip().strip(".") or "untitled"
+
+
+# a cell's pictures: photos, and the frames OneDrive shows for videos
+PICTURE_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff",
+                 ".webp", ".heic")
+VIDEO_TYPES = (".mp4", ".mov", ".avi", ".mkv", ".wmv", ".m4v", ".webm",
+               ".mpg", ".mpeg")
+
+
+def picture_kind(name):
+    """'image', 'video' or None, by a file's extension."""
+    low = str(name or "").lower()
+    if low.endswith(PICTURE_TYPES):
+        return "image"
+    if low.endswith(VIDEO_TYPES):
+        return "video"
+    return None
+
+
+_ID_DATE = re.compile(r"(20\d\d)[-_. ]?(0[1-9]|1[0-2])[-_. ]?"
+                      r"(0[1-9]|[12]\d|3[01])")
+
+
+def date_in_id(cell_id):
+    """The date a cell's ID (its video's name) starts with or holds, as
+    YYYY-MM-DD (2026-11-27_03, 20261127_3, cell 2026.11.27 #3), else ''."""
+    found = _ID_DATE.search(str(cell_id or ""))
+    return "-".join(found.groups()) if found else ""
+
+
+def next_cell_id(existing, day):
+    """
+    The next ID for a cell recorded on ``day`` (YYYY-MM-DD): that date and
+    the next number free among the cells of the same date, two digits:
+    2026-11-27_01, then 2026-11-27_02… A number after the date is read
+    whatever its spelling (2026-11-27_3, 20261127-04, 2026-11-27 cell 5).
+    """
+    day = str(day)[:10]
+    used = []
+    for cell in existing or ():
+        text = str(cell)
+        if date_in_id(text) != day:
+            continue
+        rest = _ID_DATE.split(text, maxsplit=1)[-1]
+        number = re.search(r"\d+", rest)
+        if number:
+            used.append(int(number.group()))
+    return f"{day}_{(max(used) + 1) if used else 1:02d}"
+
+
+def store_from_secrets(st, root_folder=None):
+    """Build a store from ``st.secrets['onedrive']``, or None when unset."""
+    try:
+        config = dict(st.secrets.get("onedrive", {}))
+    except Exception:
+        config = {}
+    if not config:
+        return None
+    return OneDriveStore(
+        client_id=config.get("client_id"),
+        client_secret=config.get("client_secret"),
+        account=config.get("account", DEFAULT_ACCOUNT),
+        tenant=config.get("tenant"),
+        refresh_token=config.get("refresh_token"),
+        drive_id=config.get("drive_id"),
+        root_folder=root_folder or config.get("root_folder", "AFM cells"),
+    )
