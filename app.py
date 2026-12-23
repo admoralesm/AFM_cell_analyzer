@@ -52777,21 +52777,43 @@ def cells_experiment_notebook(store):
         st.warning("Refresh the cell library successfully before editing the notebook.")
         return
     try:
-        if "_nb_experiments" not in s:
+        if s.pop("_nb_reread", False):
+            s["_nb_experiments"] = db_browse(store, "load_experiments",
+                                             refresh=True)
+        elif "_nb_experiments" not in s:
             s["_nb_experiments"] = db_browse(store, "load_experiments")
         experiments = s["_nb_experiments"]
     except Exception as exc:
         st.error(f"Could not read experiments: {exc}")
         return
     if st.button("Refresh experiments", key="nb9_refresh"):
-        s.pop("_nb_experiments", None)
+        # Ask for a real reread. db_browse goes through the request
+        # manager's cache, and without refresh=True dropping the copy
+        # here only fetched the very same list again, so the button did
+        # nothing whatever was saved in another window.
+        s["_nb_reread"] = True
         st.rerun()
     ids = sorted(experiments, key=lambda x: (experiments[x].get("date", ""), x), reverse=True)
     options = [""] + ids
-    if s.get("nb9_selected") not in options:
+    # Hold on to the chosen experiment. It used to be set back to
+    # "+ New experiment" the moment it was not in the list, with nothing
+    # said, and Save experiment then wrote a new record under a new id
+    # rather than the one on the screen. That is how pressing refresh
+    # lost the edit and put another entry in the menu.
+    want = s.pop("_nb9_next", None)
+    if want is not None and want in options:
+        s["nb9_selected"] = want
+    gone = str(s.get("nb9_selected") or "")
+    if gone and gone not in options:
         s["nb9_selected"] = ""
-    if s.get("_nb9_next") in options:
-        s["nb9_selected"] = s.pop("_nb9_next")
+    else:
+        gone = ""
+    if gone:
+        st.warning(
+            f"The notebook no longer lists {gone}, so nothing is "
+            "selected now. Saving would make a new experiment, not "
+            "change that one. Press Refresh experiments if it was saved "
+            "in another window.", icon="⚠️")
     selected = st.selectbox("Experiment", options, key="nb9_selected", format_func=lambda x: f"{experiments[x]['date']} · {experiments[x].get('title') or x}" if x else "+ New experiment")
     record = experiments.get(selected, {})
     key = "nb9_parent_" + (selected or "new")
@@ -52807,7 +52829,11 @@ def cells_experiment_notebook(store):
         k = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
         probe = b.text_input("Cantilever / probe", value=record.get("probe", ""))
         notes = st.text_area("Experiment description / general notes", value=record.get("notes", ""), height=220)
-        save = st.form_submit_button("Save experiment", type="primary")
+        # Named for what it will do, so a selection quietly lost cannot
+        # look like saving while it is making another record.
+        save = st.form_submit_button(
+            "Save this experiment" if selected else "Create a new experiment",
+            type="primary")
     if save:
         try:
             if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
@@ -52816,7 +52842,12 @@ def cells_experiment_notebook(store):
             eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
             updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes)
             store.save_experiment(updated)
-            s["_nb_experiments"] = store.load_experiments()
+            # Clear the shared cache, not just this copy: it still held
+            # the list from before, so the next refresh brought back a
+            # list without this experiment, the selection fell out of
+            # the menu, and the save after that made a duplicate.
+            s["_nb_experiments"] = db_browse(store, "load_experiments",
+                                             refresh=True)
             s["_nb9_next"] = eid
             st.rerun()
         except Exception as exc:
