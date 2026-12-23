@@ -820,6 +820,13 @@ st.set_page_config(
 
 from afm_permissions import (is_admin, require_admin, admin_panel,
                              analysis_write)
+# A way back from a change to the cells: the cards as they were, kept
+# before anything rewrites them. Optional, like the rest: without the
+# file the app works and simply cannot undo.
+try:
+    import afm_history
+except Exception:
+    afm_history = None
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 # admin_panel() puts "Administrator access" in the sidebar, and the CSS
@@ -49718,6 +49725,18 @@ def cells_rename_problems(changed, every):
     return out
 
 
+def cells_remember(store, what, cells, note=""):
+    """Keep the cards of ``cells`` as they are, before changing them.
+    Quiet when afm_history.py is not there: the change still happens,
+    there is just nothing to go back to."""
+    if afm_history is None or store is None:
+        return ""
+    got = afm_history.snapshot(store, what, cells, note=note)
+    if got:
+        st.session_state["_cells_undo"] = got
+    return got
+
+
 def cells_edit_save(store, changed):
     """
     Write the changed rows: each cell's card kept whole, with only the
@@ -49730,6 +49749,14 @@ def cells_edit_save(store, changed):
     """
     s = st.session_state
     try:
+        # what they all said before, first of all: a rename cannot be
+        # typed back from memory once the old ID is gone
+        cells_remember(
+            store, "rename" if any(c.get("rename") for c in changed)
+            else "edit",
+            [c["cell"] for c in changed] + [c["rename"] for c in changed
+                                            if c.get("rename")],
+            note=", ".join(sorted(c["cell"] for c in changed)[:6]))
         # the renames first: a renamed row's card is written by the move
         # itself, and its later field edits have to land on the new ID.
         cards_now = db_cards()
@@ -50214,10 +50241,11 @@ def cells_gallery(catalog):
             w2.button(f"🔗 Merge {doubled[0][0]} and {doubled[0][1]}",
                       key="cellsb_twins", **STRETCH,
                       on_click=lambda: s.update(
-                          cellsm_a=doubled[0][0], cellsm_b=doubled[0][1],
+                          _cells_merge_pair=(doubled[0][0], doubled[0][1]),
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     if is_admin():
         cells_merge_two(catalog)
+        cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
@@ -50496,6 +50524,7 @@ def cells_save_card(cell, names):
             "you typed is still on the page.")
         return
     store = cell_store()
+    cells_remember(store, "card", [cell], note=cell)
     # Start from the card as it stands, not from nothing. save_cell_info
     # writes every one of CELL_FIELDS from what it is handed, so a field
     # left out is written back as empty: it replaces the card, it does
@@ -51483,6 +51512,8 @@ def cells_merge(cell, other):
                 "this copy of onedrive_store.py cannot move folders in "
                 "OneDrive. Upload the latest one in GitHub beside app.py "
                 "and reboot the app (⋮ → Reboot)")
+        cells_remember(store, "merge", [other, cell],
+                       note=f"{other} into {cell}")
         got = store.merge_cells(other, cell)
         moved = int(got.get("moved", 0) or 0)
         note = (f"✅ {other} is part of {cell} now: {moved} "
@@ -51523,6 +51554,48 @@ def cells_merge_confirm(where, only=None):
                                     s.pop("_cells_merge_open", None)])
 
 
+def cells_history_box():
+    """↩️ What was changed lately, and a way to put one back."""
+    if afm_history is None:
+        return
+    s = st.session_state
+    store = cell_store()
+    if store is None:
+        return
+    with st.expander("↩️ Recent changes, and putting one back"):
+        st.caption(
+            "Renaming a cell, merging two and saving a card each keep "
+            "the cards as they were first. Putting one back writes those "
+            "cards again, and is itself recorded, so it can be undone "
+            "too. It does not move files: after a merge the analyses and "
+            "pictures stay in the cell they went to, and the emptied "
+            "cell's folder is in OneDrive's recycle bin.")
+        if st.button("🔄 Look again", key="cellsb_histread"):
+            s.pop("_cells_history", None)
+        if "_cells_history" not in s:
+            s["_cells_history"] = afm_history.entries(store, limit=15)
+        got = s["_cells_history"]
+        if not got:
+            st.caption("Nothing recorded yet. The next rename, merge or "
+                       "card saved will show here.")
+            return
+        for entry in got:
+            h1, h2 = st.columns([4, 1], vertical_alignment="center")
+            h1.markdown(
+                f"**{entry.get('when', '')}** · {entry.get('said', '')}"
+                + (f" · {entry['note']}" if entry.get("note") else "")
+                + (f"  \n<small>{', '.join(entry.get('cells', [])[:6])}"
+                   "</small>" if entry.get("cells") else ""),
+                unsafe_allow_html=True)
+            if h2.button("↩️ Put back", key="cellsb_undo_" + str(entry["id"]),
+                         **STRETCH):
+                n, said = afm_history.restore(store, str(entry["id"]))
+                s["_cells_note"] = ("✅ " if n else "⚠️ ") + said
+                s.pop("_cells_history", None)
+                cells_read_again()
+                app_rerun_here()
+
+
 def cells_merge_two(catalog):
     """🔗 Two cells chosen in 🗂 All cells and made one: which two, which
     ID to keep, what each holds, then yes."""
@@ -51534,10 +51607,6 @@ def cells_merge_two(catalog):
     for name in every:
         groups.setdefault(cells_same_cell(name), []).append(name)
     doubled = [sorted(g) for g in groups.values() if len(g) > 1]
-    pair = doubled[0][:2] if doubled else every[:2]
-    for key, first in (("cellsm_a", pair[0]), ("cellsm_b", pair[1])):
-        if s.get(key) not in every:
-            s[key] = first
     look = {c for g in doubled for c in g}
     with st.expander("🔗 Merge two cells into one"
                      + (f" · {len(doubled)} pair"
@@ -51554,15 +51623,44 @@ def cells_merge_two(catalog):
                    "is downloaded: OneDrive moves the files where they "
                    "stand.")
         od_old_store_note("merging two cells")
-        shown = (lambda c: f"{c} 👀" if c in look else c)
-        m1, m2 = st.columns(2)
-        m1.selectbox("This cell", every, key="cellsm_a", format_func=shown)
-        m2.selectbox("and this one", every, key="cellsm_b",
-                     format_func=shown)
-        a, b = str(s["cellsm_a"]), str(s["cellsm_b"])
-        if a == b:
-            st.caption("Choose two different cells.")
+        # Tick the two. Two dropdowns over every ID meant scrolling the
+        # same long list twice and telling apart IDs that differ by one
+        # character, which is the very mistake that makes a merge
+        # needed. The rows carry the name, how much is saved and the
+        # date, so the right two can be told apart on sight, and 👀
+        # marks the pairs that already look like one cell.
+        st.caption("Tick the two cells, then say which ID to keep.")
+        picks = catalog[["Cell", "Name", "Analyses", "Saved", "Date"]].copy()
+        picks.insert(1, "", ["👀" if str(c) in look else ""
+                             for c in picks["Cell"]])
+        chosen = st.dataframe(
+            picks, hide_index=True, key="cellsm_pick", height=260,
+            on_select="rerun", selection_mode="multi-row", **STRETCH,
+            column_config={"": st.column_config.TextColumn(
+                width="small", help="Looks like another cell here.")})
+        try:
+            rows = list(chosen.selection["rows"])
+        except Exception:
+            rows = []
+        ticked = [str(picks.iloc[i]["Cell"]) for i in rows
+                  if 0 <= i < len(picks)]
+        if not ticked:
+            # the "these two look like one cell" button suggests a pair
+            suggested = [c for c in (s.get("_cells_merge_pair") or ())
+                         if c in every]
+            if len(suggested) == 2:
+                ticked = suggested
+                st.caption(f"Suggested: **{suggested[0]}** and "
+                           f"**{suggested[1]}**. Tick two rows to choose "
+                           "others.")
+        if len(ticked) < 2:
+            st.caption(f"{2 - len(ticked)} more to tick."
+                       if ticked else "None ticked yet.")
+        elif len(ticked) > 2:
+            st.caption(f"{len(ticked)} ticked. Two at a time: untick "
+                       f"{len(ticked) - 2}.")
         else:
+            a, b = ticked
             if s.get("cellsm_keep") not in (a, b):
                 s["cellsm_keep"] = a
             k1, k2 = st.columns([2, 1.4], vertical_alignment="bottom")
