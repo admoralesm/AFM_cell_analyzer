@@ -240,7 +240,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 8
+STORE_VERSION = 9
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -277,10 +277,22 @@ _OPENER = urllib.request.build_opener(_NoTokenElsewhere)
 
 
 def _missing(exc):
-    """Whether an error means the file is not there (not that it could not
-    be read)."""
+    """
+    Whether an error means the file is not there (not that it could not
+    be read).
+
+    410 Gone counts. Graph answers 404 for something that never
+    existed and 410 for something that existed and has been deleted —
+    a folder just recycled, an item moved out from under a path. Every
+    place here that says "if it is not there, that is fine" was reading
+    only the 404, so the 410 came back out as a failure: merging a pair
+    whose folder had already gone stopped with "OneDrive said 410:
+    Access to the target resource is no longer available" instead of
+    carrying on, and the same for deleting and for reading a card.
+    """
     text = str(exc).lower()
-    return "404" in text or "not found" in text or "itemnotfound" in text
+    return ("404" in text or "410" in text or "not found" in text
+            or "itemnotfound" in text or "no longer available" in text)
 
 
 # Graph answers 429 while it is throttling, and 500, 502, 503 or 504
@@ -608,7 +620,7 @@ class OneDriveStore:
             known.add(path)
             return path
         except OneDriveError as exc:
-            if "404" not in str(exc) and "not found" not in str(exc).lower():
+            if not _missing(exc):
                 raise OneDriveError(f"{exc} (looking for the folder {path})"
                                     ) from exc
         parent = self._by_path(parent_path)
@@ -643,9 +655,9 @@ class OneDriveStore:
     # ---------------------------------------------------------- uploads
 
     def ensure_path(self, path):
-        """Every folder along a path, made if it is not there. ->  the
-        path. ensure_folder makes one folder under a parent it assumes
-        exists; this is for a path whose middle may have gone too."""
+        """Every folder along a path, made if it is not there -> the path.
+        ensure_folder makes one folder under a parent it takes to exist;
+        this is for a path whose middle may have gone as well."""
         here = ""
         for part in [p for p in str(path).strip("/").split("/") if p]:
             here = self.ensure_folder(part, here)
@@ -653,16 +665,49 @@ class OneDriveStore:
 
     def forget_folder(self, path):
         """Drop a folder and everything under it from the set of folders
-        taken as known to exist. A delete only forgot the folder itself,
-        so the subfolders of a recycled cell were still believed to be
-        there, and the next write to one went straight to a path in the
-        recycle bin: 410, Access to the target resource is no longer
-        available."""
+        taken as known. A delete forgot only the folder itself, so the
+        subfolders of a recycled cell were still believed to be there
+        and the next write went to a path in the recycle bin: 410,
+        Access to the target resource is no longer available."""
         path = str(path).strip("/")
         seen = self.__dict__.setdefault("_folders_seen", set())
         for known in [f for f in seen
                       if f == path or f.startswith(f"{path}/")]:
             seen.discard(known)
+
+    def drop_cell_row(self, cell):
+        """One cell out of the list of cells, everything else left as it
+        is. -> whether a row went.
+
+        Compared as OneDrive files them, so a row written under a
+        slightly different spelling of the same ID goes too; that is how
+        one cell came to have two entries."""
+        import pandas as pd
+
+        frame = self.load_cells_index()
+        if frame is None or frame.empty or "cell" not in frame:
+            return False
+        keep = frame[frame["cell"].astype(str).map(safe_name)
+                     != safe_name(cell)]
+        if len(keep) == len(frame):
+            return False
+        self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                    keep.to_csv(index=False))
+        return True
+
+    def move_item_rows(self, cell, into):
+        """Every analysis listed under one cell listed under another
+        instead. -> how many moved."""
+        frame = self.load_items_index()
+        if frame is None or frame.empty or "cell" not in frame:
+            return 0
+        hit = frame["cell"].astype(str) == str(cell)
+        if not hit.any():
+            return 0
+        frame = frame.copy()
+        frame.loc[hit, "cell"] = into
+        self._put_items_index(frame)
+        return int(hit.sum())
 
     def upload(self, folder_path, name, content):
         """Write one file, choosing a simple or chunked upload by size."""
@@ -680,10 +725,9 @@ class OneDriveStore:
                 timeout=300,
             )
         def again():
-            # The folder was believed to be there and is not: it was
-            # deleted or moved, here or in another window, and this
-            # store remembered it. Forget it, make it again, and write
-            # once more rather than handing back a bare 410.
+            # believed to be there and is not: deleted or moved, here or
+            # in another window, and this store remembered it. Forget
+            # it, make it again, write once more.
             self.forget_folder(folder_path)
             self.ensure_path(folder_path)
             return plain()
@@ -692,7 +736,7 @@ class OneDriveStore:
                 try:
                     return plain()
                 except OneDriveError as exc:
-                    if "410" in str(exc) or "404" in str(exc):
+                    if _missing(exc):
                         return again()
                     raise
             try:
@@ -1144,7 +1188,7 @@ class OneDriveStore:
         recycle bin (from where it can be restored), its line out of the
         list of analyses."""
         folder = self._item_folder(cell, kind, item_id)
-        self.forget_folder(folder)
+        self.__dict__.setdefault("_folders_seen", set()).discard(folder)
         try:
             _request("DELETE", self._by_path(folder), token=self.token())
         except OneDriveError as exc:
@@ -1194,7 +1238,10 @@ class OneDriveStore:
         answer = _request("PATCH", self._by_path(path), token=self.token(),
                           data=json.dumps(body).encode(),
                           headers={"Content-Type": "application/json"})
-        self.forget_folder(path)
+        seen = self.__dict__.setdefault("_folders_seen", set())
+        for known in [f for f in seen
+                      if f == path or f.startswith(f"{path}/")]:
+            seen.discard(known)
         return answer
 
     def _merge_into(self, source, target, cell, counts, items=False):
@@ -1230,7 +1277,7 @@ class OneDriveStore:
                 counts["moved"] += 1
                 counts["renamed"].append(new)
 
-    def merge_cells(self, cell, into):
+    def merge_cells(self, cell, into, progress=None):
         """
         One cell emptied into another: every analysis, plot and figure,
         every raw file and picture moved over (OneDrive moves them where
@@ -1239,6 +1286,16 @@ class OneDriveStore:
         OneDrive's recycle bin, and the lists of analyses, cells and
         fitted moduli written again. -> what moved and the card kept.
         """
+        # progress(text) is called as each part is done, so the page can
+        # say where it has got to instead of sitting silent: a merge is
+        # several round trips and the long ones are not the first.
+        def say(text):
+            if progress is not None:
+                try:
+                    progress(text)
+                except Exception:
+                    pass
+
         cell, into = str(cell or "").strip(), str(into or "").strip()
         if not cell or not into:
             raise OneDriveError("Name both cells.")
@@ -1252,10 +1309,13 @@ class OneDriveStore:
                 raise OneDriveError(f"{cell} has no folder in OneDrive "
                                     "to merge.") from exc
             raise
+        say(f"moving everything in {cell} over")
         target = self.cell_folder(into)
         counts = {"moved": 0, "renamed": [], "items": 0}
         self._merge_into(source, target, cell, counts)
+        say(f"{counts['moved']} folder(s) and file(s) moved")
         # every analysis moved over belongs to the other cell now
+        say("saying which cell each analysis belongs to")
         for where in sorted(set(self.ITEM_FOLDERS.values())):
             base = f"{target}/{where}"
             for item in self._children(base):
@@ -1273,6 +1333,7 @@ class OneDriveStore:
                 self.upload(folder, "item.json", json.dumps(record, indent=2))
                 counts["items"] += 1
         # the cards: whatever the other cell has not got, and both notes
+        say(f"filling in {into}'s card from {cell}'s")
         old = self.load_cell_info(cell) or {}
         card = dict(self.load_cell_info(into) or {}, cell=into)
         for field in self.CELL_FIELDS:
@@ -1285,6 +1346,7 @@ class OneDriveStore:
             card["notes"] = "\n".join(n for n in notes if n)
         self.save_cell_info(card)
         # the emptied folder to the recycle bin, from where it can come back
+        say(f"sending {cell}'s empty folder to the recycle bin")
         try:
             _request("DELETE", self._by_path(source), token=self.token())
         except OneDriveError as exc:
@@ -1292,6 +1354,7 @@ class OneDriveStore:
                 raise
         self.forget_folder(source)
         # the fitted moduli follow the cell
+        say("pointing the fitted moduli at the other cell")
         try:
             frame = self.load_index()
             if not frame.empty and "cell_id" in frame.columns:
@@ -1302,7 +1365,19 @@ class OneDriveStore:
                                 self.INDEX_NAME, frame.to_csv(index=False))
         except OneDriveError:
             pass
-        self.rebuild_items_index(skip={safe_name(cell)})
+        # The two lists, changed where they mention these two cells.
+        #
+        # This was a full rebuild_items_index: every cell folder walked
+        # and every cell.json and item.json downloaded, to change two
+        # cells. On a library of any size that is hundreds of requests,
+        # which is why a merge took so long. It was also why a merge
+        # would not stick: a delete in OneDrive is not instant, so the
+        # walk still found the folder just recycled, read its card and
+        # wrote the merged-away cell straight back into the list.
+        say("writing the list of analyses and the list of cells")
+        counts["relisted"] = self.move_item_rows(cell, into)
+        self.drop_cell_row(cell)
+        counts["folder"] = safe_name(cell)
         counts["card"] = card
         return counts
 
@@ -1383,15 +1458,13 @@ class OneDriveStore:
     def rebuild_items_index(self, skip=()):
         """
         Walk every cell's folders and write the index again from each
-        item.json.
+        item.json. This reads everything, so it is for Repair, not for
+        an ordinary change.
 
         ``skip`` names folders to leave out whatever the listing says.
-        A delete in OneDrive is not instant: for a little while after a
-        merge the emptied cell's folder is still listed and its
-        cell.json still downloads, so rebuilding straight afterwards put
-        the merged-away cell back into the list as a second entry for
-        the same cell. Worse, that entry pointed at a folder in the
-        recycle bin, so saving it answered 410.
+        A delete in OneDrive is not instant, so a folder recycled a
+        moment ago can still be listed with its card still readable,
+        and the walk would write that cell back into the list.
         """
         import pandas as pd
 
