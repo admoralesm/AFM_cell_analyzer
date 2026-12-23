@@ -12192,7 +12192,14 @@ def db_lists_mended(store, holder):
             else set()
     except Exception:
         return
-    if not folders - {onedrive_store.safe_name(c) for c in known}:
+    # A folder recycled a moment ago can still be listed, and it is not
+    # in the lists any more, so it looked like a cell the lists had lost
+    # and set off a full rebuild — which read its card and put the
+    # merged-away cell straight back. Anything merged away in this
+    # session is left out of the comparison.
+    gone = set(s.get("_db_merged_away") or ()) | set(
+        (holder or {}).get("merged_away") or ())
+    if not (folders - gone) - {onedrive_store.safe_name(c) for c in known}:
         return
     s["_db_mended"] = True
     if holder is not None:
@@ -51544,6 +51551,16 @@ def cells_merge(cell, other):
         cells_remember(store, "merge", [other, cell],
                        note=f"{other} into {cell}")
         got = store.merge_cells(other, cell)
+        # remember the folder it emptied, so the repair that looks for
+        # folders the lists do not know does not take it for one
+        folder = str(got.get("folder")
+                     or onedrive_store.safe_name(other))
+        s["_db_merged_away"] = sorted(
+            set(s.get("_db_merged_away") or ()) | {folder})
+        holder = od_holder()
+        if holder is not None:
+            holder["merged_away"] = sorted(
+                set(holder.get("merged_away") or ()) | {folder})
         moved = int(got.get("moved", 0) or 0)
         note = (f"✅ {other} is part of {cell} now: {moved} "
                 f"folder{'s' if moved != 1 else ''} and "
@@ -51666,7 +51683,15 @@ def cells_rename_one(old):
                        note=f"{old} → {new_id}" if moving else old)
         now = old
         if moving:
-            store.merge_cells(old, new_id)
+            got = store.merge_cells(old, new_id) or {}
+            folder = str(got.get("folder")
+                         or onedrive_store.safe_name(old))
+            s["_db_merged_away"] = sorted(
+                set(s.get("_db_merged_away") or ()) | {folder})
+            holder = od_holder()
+            if holder is not None:
+                holder["merged_away"] = sorted(
+                    set(holder.get("merged_away") or ()) | {folder})
             now = new_id
         card = dict(db_card(now) or db_card(old) or {})
         card["cell"] = now
