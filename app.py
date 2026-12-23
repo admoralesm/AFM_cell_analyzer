@@ -12068,10 +12068,25 @@ def db_index_names(store, items, cards=None):
     names = set(str(c) for c in cards.get("cell", []) if str(c).strip())
     if "cell" in items:
         names.update(str(c) for c in items["cell"].dropna() if str(c).strip())
-    names.update(db_browse(store, "cell_folders"))
     fitted = db_browse(store, "load_index")
     if "cell_id" in fitted:
         names.update(str(c) for c in fitted["cell_id"].dropna() if str(c).strip())
+    # The folder listing comes last and is filtered, because it is the
+    # one source that lags. A delete in OneDrive is not instant and the
+    # listing is cached besides, so the folder of a cell merged away was
+    # still named here and put that cell back into every list and
+    # picker: the merge looked half done. Only the listing is filtered,
+    # so a cell that is genuinely back — written again under that ID,
+    # and so in one of the lists above — is kept whatever the folders
+    # say, and the filter heals itself.
+    gone = set(st.session_state.get("_db_merged_away") or ())
+    holder = od_holder()
+    if holder is not None:
+        gone |= set(holder.get("merged_away") or ())
+    for folder in db_browse(store, "cell_folders"):
+        if gone and onedrive_store.safe_name(str(folder)) in gone:
+            continue
+        names.add(str(folder))
     return sorted(names, key=str.lower)
 
 
