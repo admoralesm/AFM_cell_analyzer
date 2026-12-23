@@ -277,10 +277,22 @@ _OPENER = urllib.request.build_opener(_NoTokenElsewhere)
 
 
 def _missing(exc):
-    """Whether an error means the file is not there (not that it could not
-    be read)."""
+    """
+    Whether an error means the file is not there (not that it could not
+    be read).
+
+    410 Gone counts. Graph answers 404 for something that never
+    existed and 410 for something that existed and has been deleted —
+    a folder just recycled, an item moved out from under a path. Every
+    place here that says "if it is not there, that is fine" was reading
+    only the 404, so the 410 came back out as a failure: merging a pair
+    whose folder had already gone stopped with "OneDrive said 410:
+    Access to the target resource is no longer available" instead of
+    carrying on, and the same for deleting and for reading a card.
+    """
     text = str(exc).lower()
-    return "404" in text or "not found" in text or "itemnotfound" in text
+    return ("404" in text or "410" in text or "not found" in text
+            or "itemnotfound" in text or "no longer available" in text)
 
 
 # Graph answers 429 while it is throttling, and 500, 502, 503 or 504
@@ -608,7 +620,7 @@ class OneDriveStore:
             known.add(path)
             return path
         except OneDriveError as exc:
-            if "404" not in str(exc) and "not found" not in str(exc).lower():
+            if not _missing(exc):
                 raise OneDriveError(f"{exc} (looking for the folder {path})"
                                     ) from exc
         parent = self._by_path(parent_path)
@@ -724,7 +736,7 @@ class OneDriveStore:
                 try:
                     return plain()
                 except OneDriveError as exc:
-                    if "410" in str(exc) or "404" in str(exc):
+                    if _missing(exc):
                         return again()
                     raise
             try:
