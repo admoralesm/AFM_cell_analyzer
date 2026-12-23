@@ -880,4 +880,43 @@ check("the folder and its own folders are forgotten",
 check("a folder whose name merely starts the same is kept",
       {"a/bc", "a/c"} <= f._folders_seen, f._folders_seen)
 
+# ------------- a merge changes two cells, it does not read everything
+# merge_cells used to finish with a full rebuild: every cell folder
+# walked and every card and item.json downloaded, to change two cells.
+# That is why a merge was slow, and why it would not stick — the walk
+# still found the folder just recycled and wrote that cell back.
+fake6 = FakeGraph()
+od._request = fake6
+g = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
+for _n in range(8):
+    g.save_cell_info({"cell": f"X{_n}", "name": f"cell {_n}"})
+    g.save_item({"cell": f"X{_n}", "kind": "beats", "item_id": f"i{_n}",
+                 "name": "a run"}, {"data.csv": "x\n1\n"})
+g.save_item({"cell": "X1", "kind": "beats", "item_id": "i1b",
+             "name": "another"}, {"data.csv": "x\n2\n"})
+_before = len(fake6.calls)
+_got = g.merge_cells("X1", "X0")
+_cost = len(fake6.calls) - _before
+_cells = sorted(g.load_cells_index()["cell"].astype(str))
+check("the emptied cell is out of the list", "X1" not in _cells, _cells)
+check("and no cell is listed twice", len(_cells) == len(set(_cells)), _cells)
+check("its analyses are under the other cell now",
+      (g.load_items_index()["cell"].astype(str) == "X0").sum() == 3,
+      g.load_items_index()["cell"].tolist())
+check("every other cell is left alone",
+      _cells == ["X0", "X2", "X3", "X4", "X5", "X6", "X7"], _cells)
+check("the merge names the folder it emptied", _got.get("folder") == "X1",
+      _got)
+check("it did not walk the whole library", _cost < 40, _cost)
+_a = len(fake6.calls)
+g.move_item_rows("X2", "X0")
+g.drop_cell_row("X2")
+_relist = len(fake6.calls) - _a
+_b = len(fake6.calls)
+g.rebuild_items_index()
+_walk = len(fake6.calls) - _b
+check("relisting two cells costs a handful of requests, a walk costs "
+      "one per cell and per analysis", _relist < _walk / 4,
+      (_relist, _walk))
+
 print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
