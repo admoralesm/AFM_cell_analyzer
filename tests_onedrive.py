@@ -850,4 +850,34 @@ check("and writes what it was",
 check("neither cell borrowed the other's fields",
       (k1["name"], k2["name"]) == ("beta", "gamma"), (k1["name"], k2["name"]))
 
+# ------------- a folder still listed after a delete is not listed again
+# OneDrive's delete is not instant. While the emptied cell's folder was
+# still in the listing, rebuilding the index put that cell back as a
+# second entry for the same cell, and the entry pointed at a folder in
+# the recycle bin, so saving it answered 410.
+fake5 = FakeGraph()
+od._request = fake5
+r = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
+r.save_cell_info({"cell": "A1", "name": "keep"})
+r.save_cell_info({"cell": "A2", "name": "merged away"})
+r.rebuild_items_index()
+check("both cells are listed to begin with",
+      sorted(r.load_cells_index()["cell"]) == ["A1", "A2"],
+      list(r.load_cells_index()["cell"]))
+r.rebuild_items_index(skip={"A2"})
+check("a cell left out stays out, though its folder is still there",
+      list(r.load_cells_index()["cell"]) == ["A1"],
+      list(r.load_cells_index()["cell"]))
+
+# ------------- a deleted folder is forgotten along with what is inside
+f = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
+f.__dict__["_folders_seen"] = {"a/b", "a/b/Files", "a/b/Pictures",
+                               "a/bc", "a/c"}
+f.forget_folder("a/b")
+check("the folder and its own folders are forgotten",
+      not {"a/b", "a/b/Files", "a/b/Pictures"} & f._folders_seen,
+      f._folders_seen)
+check("a folder whose name merely starts the same is kept",
+      {"a/bc", "a/c"} <= f._folders_seen, f._folders_seen)
+
 print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
