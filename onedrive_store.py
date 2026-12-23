@@ -642,6 +642,61 @@ class OneDriveStore:
 
     # ---------------------------------------------------------- uploads
 
+    def ensure_path(self, path):
+        """Every folder along a path, made if it is not there -> the path.
+        ensure_folder makes one folder under a parent it takes to exist;
+        this is for a path whose middle may have gone as well."""
+        here = ""
+        for part in [p for p in str(path).strip("/").split("/") if p]:
+            here = self.ensure_folder(part, here)
+        return here
+
+    def forget_folder(self, path):
+        """Drop a folder and everything under it from the set of folders
+        taken as known. A delete forgot only the folder itself, so the
+        subfolders of a recycled cell were still believed to be there
+        and the next write went to a path in the recycle bin: 410,
+        Access to the target resource is no longer available."""
+        path = str(path).strip("/")
+        seen = self.__dict__.setdefault("_folders_seen", set())
+        for known in [f for f in seen
+                      if f == path or f.startswith(f"{path}/")]:
+            seen.discard(known)
+
+    def drop_cell_row(self, cell):
+        """One cell out of the list of cells, everything else left as it
+        is. -> whether a row went.
+
+        Compared as OneDrive files them, so a row written under a
+        slightly different spelling of the same ID goes too; that is how
+        one cell came to have two entries."""
+        import pandas as pd
+
+        frame = self.load_cells_index()
+        if frame is None or frame.empty or "cell" not in frame:
+            return False
+        keep = frame[frame["cell"].astype(str).map(safe_name)
+                     != safe_name(cell)]
+        if len(keep) == len(frame):
+            return False
+        self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
+                    keep.to_csv(index=False))
+        return True
+
+    def move_item_rows(self, cell, into):
+        """Every analysis listed under one cell listed under another
+        instead. -> how many moved."""
+        frame = self.load_items_index()
+        if frame is None or frame.empty or "cell" not in frame:
+            return 0
+        hit = frame["cell"].astype(str) == str(cell)
+        if not hit.any():
+            return 0
+        frame = frame.copy()
+        frame.loc[hit, "cell"] = into
+        self._put_items_index(frame)
+        return int(hit.sum())
+
     def upload(self, folder_path, name, content):
         """Write one file, choosing a simple or chunked upload by size."""
         if isinstance(content, str):
@@ -657,9 +712,21 @@ class OneDriveStore:
                 data=content, headers={"Content-Type": content_type},
                 timeout=300,
             )
+        def again():
+            # believed to be there and is not: deleted or moved, here or
+            # in another window, and this store remembered it. Forget
+            # it, make it again, write once more.
+            self.forget_folder(folder_path)
+            self.ensure_path(folder_path)
+            return plain()
         try:
             if len(content) <= SIMPLE_UPLOAD_LIMIT:
-                return plain()
+                try:
+                    return plain()
+                except OneDriveError as exc:
+                    if "410" in str(exc) or "404" in str(exc):
+                        return again()
+                    raise
             try:
                 return self._upload_large(path, content)
             except OneDriveError as exc:
@@ -1141,6 +1208,7 @@ class OneDriveStore:
         root = "/".join(p for p in (self.root_folder.strip("/"), "cells") if p)
         path = "/".join(p for p in (root, safe_name(cell), folder, name) if p)
         _request("DELETE", self._by_path(path), token=self.token())
+        self.forget_folder(path)
 
     # ------------------------------------------------ two cells in one
 
@@ -1257,7 +1325,7 @@ class OneDriveStore:
         except OneDriveError as exc:
             if not _missing(exc):
                 raise
-        self.__dict__.setdefault("_folders_seen", set()).discard(source)
+        self.forget_folder(source)
         # the fitted moduli follow the cell
         try:
             frame = self.load_index()
@@ -1269,7 +1337,18 @@ class OneDriveStore:
                                 self.INDEX_NAME, frame.to_csv(index=False))
         except OneDriveError:
             pass
-        self.rebuild_items_index()
+        # The two lists, changed where they mention these two cells.
+        #
+        # This was a full rebuild_items_index: every cell folder walked
+        # and every cell.json and item.json downloaded, to change two
+        # cells. On a library of any size that is hundreds of requests,
+        # which is why a merge took so long. It was also why a merge
+        # would not stick: a delete in OneDrive is not instant, so the
+        # walk still found the folder just recycled, read its card and
+        # wrote the merged-away cell straight back into the list.
+        counts["relisted"] = self.move_item_rows(cell, into)
+        self.drop_cell_row(cell)
+        counts["folder"] = safe_name(cell)
         counts["card"] = card
         return counts
 
@@ -1347,15 +1426,24 @@ class OneDriveStore:
             url = listing.get("@odata.nextLink")
         return out
 
-    def rebuild_items_index(self):
-        """Walk every cell's folders and write the index again from each
-        item.json."""
+    def rebuild_items_index(self, skip=()):
+        """
+        Walk every cell's folders and write the index again from each
+        item.json. This reads everything, so it is for Repair, not for
+        an ordinary change.
+
+        ``skip`` names folders to leave out whatever the listing says.
+        A delete in OneDrive is not instant, so a folder recycled a
+        moment ago can still be listed with its card still readable,
+        and the walk would write that cell back into the list.
+        """
         import pandas as pd
 
         rows, cards = [], []
+        skip = {str(s).strip("/") for s in skip}
         cells = self.cells_folder()
         for cell in self._children(cells):
-            if "folder" not in cell:
+            if "folder" not in cell or str(cell.get("name")) in skip:
                 continue
             here = f"{cells}/{cell['name']}"
             inside = {c["name"] for c in self._children(here)}
