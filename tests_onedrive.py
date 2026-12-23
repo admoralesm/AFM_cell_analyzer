@@ -809,4 +809,45 @@ try:
     check("a cell that is not there is said so", False)
 except od.OneDriveError as exc:
     check("a cell that is not there is said so", "no folder" in str(exc))
+# ------------------------- a save keeps the fields it was not given
+# A card is written field by field from CELL_FIELDS, so a field left out
+# of the call used to be written back as "": the call replaced the card
+# instead of changing part of it. Saving from a screen with no Tags box
+# emptied the tags.
+fake4 = FakeGraph()
+od._request = fake4
+w = od.OneDriveStore(client_id="cid", refresh_token="r0", tenant="common")
+w.save_cell_info({"cell": "K1", "name": "alpha", "tags": "treated, redo",
+                  "notes": "keep me", "cover": "p.png",
+                  "afm_height_um": "12"})
+w.save_cell_info({"cell": "K1", "name": "beta"})        # one field only
+card = w.load_cell_info("K1")
+check("the field that was given is changed", card["name"] == "beta", card)
+check("tags the caller never mentioned are kept",
+      card["tags"] == "treated, redo", card)
+check("so are notes, cover and the afm reading",
+      (card["notes"], card["cover"], card["afm_height_um"])
+      == ("keep me", "p.png", "12"), card)
+w.save_cell_info({"cell": "K1", "notes": ""})           # cleared on purpose
+card = w.load_cell_info("K1")
+check("a field given as empty is still cleared", card["notes"] == "", card)
+check("and its neighbours are not", card["tags"] == "treated, redo", card)
+_row = w.load_cells_index()
+_row = _row[_row["cell"].astype(str) == "K1"].iloc[-1]
+check("the index row says the same as the card",
+      str(_row["tags"]) == "treated, redo", dict(_row))
+
+# the same for the bulk write, which carried nothing over at all
+w.save_cell_info({"cell": "K2", "name": "gamma", "tags": "other"})
+w.save_many_cells([{"cell": "K1", "condition": "treated"},
+                   {"cell": "K2", "condition": "ctrl"}])
+k1, k2 = w.load_cell_info("K1"), w.load_cell_info("K2")
+check("save_many_cells keeps what it was not given",
+      (k1["tags"], k2["tags"]) == ("treated, redo", "other"), (k1, k2))
+check("and writes what it was",
+      (k1["condition"], k2["condition"]) == ("treated", "ctrl"),
+      (k1["condition"], k2["condition"]))
+check("neither cell borrowed the other's fields",
+      (k1["name"], k2["name"]) == ("beta", "gamma"), (k1["name"], k2["name"]))
+
 print("all passing" if not FAILURES else f"{len(FAILURES)} failing")
