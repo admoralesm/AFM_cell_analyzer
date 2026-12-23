@@ -49570,8 +49570,17 @@ def cells_edit_table(table):
             f"never heard of {', '.join(old_store)}, so anything typed "
             "there would be dropped without a word when it saves. "
             "Update onedrive_store.py and it will keep them.", icon="⚠")
+    # A fresh key after each save. st.data_editor keeps what was typed in
+    # its own session entry, as {row number: {column: value}}, and that
+    # survives the save and is laid over whatever is in the grid next
+    # time. The rows are numbered by position, and a save reorders them
+    # (a renamed cell sorts somewhere else), so the typing came back down
+    # on whichever cell had moved into that position — renaming one cell
+    # could rename another. Pressing save again wrote it. Bumping the key
+    # makes a new, empty widget, which is the only way to clear it.
+    editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}"
     after = st.data_editor(
-        before, hide_index=True, **STRETCH, key="cells_editor",
+        before, hide_index=True, **STRETCH, key=editor_key,
         column_order=cells_library_order(before),
         disabled=locked, num_rows="fixed",
         column_config={
@@ -49608,6 +49617,31 @@ def cells_edit_table(table):
         (st.success if note.startswith("✅") else st.error)(note)
 
 
+def cells_text(value):
+    """
+    A value out of the grid as the text a person would have typed.
+
+    `str(value or "")` was used here, and it is wrong twice over: a
+    missing number is NaN, which is truthy, so an empty box compared as
+    the word "nan"; and a missing value in a pandas string column is
+    pd.NA, whose truth value raises, which took the whole comparison
+    down and left the table looking as though nothing had been edited.
+    """
+    if value is None:
+        return ""
+    try:
+        missing = pd.isna(value)          # a plain bool for one value,
+    except Exception:                     # an array for many
+        missing = False
+    if getattr(missing, "ndim", 0) == 0:
+        try:
+            if missing:
+                return ""
+        except Exception:
+            pass
+    return str(value).strip()
+
+
 def cells_changes(before, after):
     """Which rows a person actually changed, and to what. Only the
     fields that can be edited are compared, so a column the app works
@@ -49620,13 +49654,13 @@ def cells_changes(before, after):
         for column, field in CELLS_EDITABLE.items():
             if column not in before.columns:
                 continue
-            was = str(before.iloc[n][column] or "").strip()
-            now = str(after.iloc[n][column] or "").strip()
+            was = cells_text(before.iloc[n][column])
+            now = cells_text(after.iloc[n][column])
             if was != now:
                 edits[field] = now
         rename = ""
         if "Cell" in getattr(after, "columns", ()):
-            now = str(after.iloc[n]["Cell"] or "").strip()
+            now = cells_text(after.iloc[n]["Cell"])
             if now and now != str(cell).strip():
                 rename = now
         if edits or rename:
@@ -49749,6 +49783,10 @@ def cells_edit_save(store, changed):
                         + ("…" if len(renamed) > 4 else "") + ")")
         if n:
             done.append(f"{n} card(s) saved{slow}")
+        if done:
+            # something was written, so the rows may be in a new order:
+            # start the grid empty rather than replay the old typing
+            s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
         s["_cells_edit_note"] = (
             ("✅ " + ", ".join(done) + ". The list below is as it now "
              "stands." if done else "Nothing was written.")
@@ -50458,7 +50496,15 @@ def cells_save_card(cell, names):
             "you typed is still on the page.")
         return
     store = cell_store()
-    info = {"cell": cell}
+    # Start from the card as it stands, not from nothing. save_cell_info
+    # writes every one of CELL_FIELDS from what it is handed, so a field
+    # left out is written back as empty: it replaces the card, it does
+    # not merge into it. This editor has no Tags box, so saving the card
+    # here used to silently erase the tags set in ✏️ the list, and the
+    # same would happen to any field added to the store later.
+    info = {k: v for k, v in (db_card(cell) or {}).items()
+            if k not in ("updated_at",)}
+    info["cell"] = cell
     info.update({name: str(s.get(f"cellcard_{name}_{cell}") or "").strip()
                  for name in names})
     if info.get("date"):
