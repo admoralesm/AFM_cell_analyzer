@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 7}
+COMPANION_VERSIONS = {"onedrive_store": 9}
 
 
 def import_companion(name):
@@ -11666,7 +11666,8 @@ def _od_api():
     mod = onedrive_store
     return (mod._request, mod.safe_name, mod.plain_name,
             getattr(mod, "_missing",
-                    lambda exc: "404" in str(exc) or "not found"
+                    lambda exc: "404" in str(exc) or "410" in str(exc)
+                    or "not found"
                     in str(exc).lower()),
             mod.OneDriveError)
 
@@ -11945,7 +11946,24 @@ def od_store_gap():
     taught: [] when it can do everything (the usual)."""
     if OneDriveStore is None:
         return []
-    return od_teach_store(OneDriveStore)
+    gap = list(od_teach_store(OneDriveStore))
+    # Behaviour, not only missing methods. Graph answers 404 for
+    # something that never existed and 410 for something deleted, and
+    # an older copy reads only the 404 as "not there". So anything that
+    # touches a folder already in the recycle bin — merging a pair
+    # whose folder went in an earlier attempt — stops with a bare 410
+    # instead of carrying on. It cannot be taught from out here: the
+    # test sits inside the store's own error handling.
+    try:
+        if not onedrive_store._missing(onedrive_store.OneDriveError(
+                "OneDrive said 410: Access to the target resource is no "
+                "longer available.")):
+            gap.append("reading 410 Gone as “not there” (a merge of a "
+                       "pair that was part-merged before stops with "
+                       "“OneDrive said 410”)")
+    except Exception:
+        pass
+    return gap
 
 
 def od_store():
@@ -48336,7 +48354,8 @@ def fm_cell_first_box():
                                + (f"  (moved {shift:+.2f} s)"
                                   if shift else "")})
     for d, why in bad:
-        missing = "404" in why or "not found" in why.lower()
+        missing = ("404" in why or "410" in why
+                   or "not found" in why.lower())
         if d["kind"] == "video" and missing:
             # Not a failure of this run: it was saved before the trace
             # was kept with it. Say that, and offer to put the trace in
@@ -51495,7 +51514,7 @@ def cells_delete_item(store, cell, kind, item_id):
         cells_bin(store, store._item_folder(cell, kind, item_id))
     except Exception as exc:
         # already gone from OneDrive: its line still goes out of the list
-        if "404" not in str(exc) and "not found" not in str(exc).lower():
+        if not onedrive_store._missing(exc):
             raise
     frame = store.load_items_index()
     if not frame.empty and {"item_id", "cell", "kind"} <= set(frame):
@@ -51638,7 +51657,16 @@ def cells_merge_run(other, keep):
                     "folder is in OneDrive's recycle bin, and ↩️ Recent "
                     "changes puts the cards back.")
     except Exception as exc:
-        s["_cells_note"] = f"⚠️ Could not merge them: {exc}"
+        note = f"⚠️ Could not merge them: {exc}"
+        if "410" in str(exc) and od_store_gap():
+            note += ("  \n**This one is already fixed.** The "
+                     "onedrive_store.py loaded reads 410 as a failure "
+                     "rather than as “already gone”, which is exactly "
+                     "what a folder recycled by an earlier attempt "
+                     "answers. Upload the newest onedrive_store.py into "
+                     "GitHub beside app.py, on the same branch, then "
+                     "reboot the app (⋮ at the top right → Reboot).")
+        s["_cells_note"] = note
     app_rerun_here()
 
 
@@ -56330,7 +56358,7 @@ def figs_delete(name):
     try:
         cells_bin(store, folder)
     except Exception as exc:
-        if "404" not in str(exc) and "not found" not in str(exc).lower():
+        if not onedrive_store._missing(exc):
             s["_figs_note"] = f"⚠️ Could not delete it: {exc}"
             return
     frame = figs_index(refresh=True)
