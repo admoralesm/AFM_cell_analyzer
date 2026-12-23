@@ -827,6 +827,12 @@ try:
     import afm_history
 except Exception:
     afm_history = None
+# Checking a merge against OneDrive itself, and finishing one that
+# stopped half way. Optional like the rest.
+try:
+    import afm_merge_check
+except Exception:
+    afm_merge_check = None
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 # admin_panel() puts "Administrator access" in the sidebar, and the CSS
@@ -50267,6 +50273,8 @@ def cells_gallery(catalog):
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     if is_admin():
         cells_merge_two(catalog)
+        cells_merge_report_box()
+        cells_merge_verify_box([str(c) for c in catalog["Cell"]])
         cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
@@ -51585,6 +51593,20 @@ def cells_merge(cell, other):
                      + (" and more" if len(got["renamed"]) > 3 else "")
                      + " renamed where a name was taken")
         s["_cells_note"] = note + ". Its folder is in OneDrive's recycle bin."
+        # Look at OneDrive itself and say whether it really took. A
+        # merge touches five things — the folder, the list of cells,
+        # the list of analyses, the fitted moduli and the card — and
+        # when one of them does not happen there was no way to tell
+        # which from the screen.
+        if afm_merge_check is not None:
+            try:
+                s["_cells_merge_report"] = dict(
+                    afm_merge_check.inspect(store, other, cell),
+                    pair=(other, cell))
+            except Exception as exc:
+                s["_cells_merge_report"] = {
+                    "done": None, "pair": (other, cell), "left": [],
+                    "lines": [(None, f"Could not check it: {exc}")]}
         cells_read_again()
         s.pop("_cells_merge", None)
         s.pop("_cells_merge_open", None)
@@ -51613,6 +51635,76 @@ def cells_merge_confirm(where, only=None):
         y2.button("Leave them apart", key=f"cellsmn_{where}", **STRETCH,
                   on_click=lambda: [s.pop("_cells_merge", None),
                                     s.pop("_cells_merge_open", None)])
+
+
+def cells_merge_report_box():
+    """What the last merge actually did, read back from OneDrive."""
+    s = st.session_state
+    got = s.get("_cells_merge_report")
+    if not got:
+        return
+    other, keep = got.get("pair", ("", ""))
+    with st.container(border=True):
+        if got.get("done"):
+            st.success(f"Checked against OneDrive: {other} is merged into "
+                       f"{keep}, and nothing is left over.", icon="✅")
+        elif got.get("done") is None:
+            st.warning(f"{other} → {keep}: the merge could not be checked.",
+                       icon="⚠️")
+        else:
+            st.error(f"{other} → {keep} did not finish. What is left is "
+                     "below; **Finish it** does the rest.", icon="⚠️")
+        for good, line in got.get("lines", []):
+            st.caption(("✅ " if good else "⚠️ " if good is False else "• ")
+                       + line)
+        b1, b2 = st.columns(2)
+        if not got.get("done") and b1.button(
+                "🔧 Finish it", key="cellsb_mergefinish", type="primary",
+                **STRETCH):
+            store = cell_store()
+            n, said = afm_merge_check.finish(store, other, keep)
+            s["_cells_note"] = ("✅ " if n else "ℹ️ ") + said
+            try:
+                s["_cells_merge_report"] = dict(
+                    afm_merge_check.inspect(store, other, keep),
+                    pair=(other, keep))
+            except Exception:
+                s.pop("_cells_merge_report", None)
+            cells_read_again()
+            app_rerun_here()
+        if b2.button("Hide this", key="cellsb_mergehide", **STRETCH):
+            s.pop("_cells_merge_report", None)
+            app_rerun_here()
+
+
+def cells_merge_verify_box(every):
+    """🔍 Check any two cells, whether they were merged just now or
+    long ago: what OneDrive says, step by step."""
+    if afm_merge_check is None or len(every) < 2:
+        return
+    s = st.session_state
+    with st.expander("🔍 Check a merge"):
+        st.caption(
+            "Reads OneDrive and says, for one cell merged into another, "
+            "which of the five parts are done: the folder, the list of "
+            "cells, the list of analyses, the fitted moduli and the "
+            "card. Nothing is written unless you press Finish it.")
+        v1, v2, v3 = st.columns([2, 2, 1.2], vertical_alignment="bottom")
+        v1.selectbox("The cell merged away", every, key="cellsv_from")
+        v2.selectbox("into this one", every, key="cellsv_into", index=min(
+            1, len(every) - 1))
+        if v3.button("🔍 Check", key="cellsb_mergecheck", **STRETCH):
+            store = cell_store()
+            a, b = str(s.get("cellsv_from")), str(s.get("cellsv_into"))
+            if a == b:
+                s["_cells_note"] = "⚠️ Choose two different cells."
+            else:
+                try:
+                    s["_cells_merge_report"] = dict(
+                        afm_merge_check.inspect(store, a, b), pair=(a, b))
+                except Exception as exc:
+                    s["_cells_note"] = f"⚠️ Could not check it: {exc}"
+            app_rerun_here()
 
 
 def cells_history_box():
