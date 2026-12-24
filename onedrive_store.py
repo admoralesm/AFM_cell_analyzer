@@ -240,7 +240,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 10
+STORE_VERSION = 11
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -1267,13 +1267,204 @@ class OneDriveStore:
     # are written. Re-running the same pair resumes the same paths.
     MERGE_PLAN = "_afm_merge_pending.json"
 
+    def _merge_id_url(self, item_id):
+        return f"{GRAPH}{self._drive()}/items/{urllib.parse.quote(str(item_id), safe='')}"
+
+    def _merge_list_url(self, url):
+        """A strict paginated listing: a failed request is never an empty folder."""
+        out = []
+        while url:
+            listing = _request("GET", url, token=self.token())
+            if not isinstance(listing, dict) or not isinstance(listing.get("value"), list):
+                raise OneDriveError("OneDrive returned an invalid folder listing.")
+            out.extend(listing["value"])
+            url = listing.get("@odata.nextLink")
+        return out
+
+    def _merge_children_id(self, folder_id):
+        if not folder_id:
+            raise OneDriveError("The folder has no OneDrive item ID.")
+        return self._merge_list_url(self._merge_id_url(folder_id) + "/children")
+
+    def _merge_children(self, path, folder_id=None):
+        """Strict merge-only listing, falling back to the stable folder ID."""
+        if folder_id:
+            return self._merge_children_id(folder_id)
+        try:
+            suffix = ":/children" if path else "/children"
+            return self._merge_list_url(self._by_path(path) + suffix)
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+            info = self._merge_exists(path)
+            if not info or not info.get("id") or "file" in info:
+                raise OneDriveError(f"Cannot verify folder {path!r}; OneDrive reported it unavailable. Do not recycle it.") from exc
+            return self._merge_children_id(info["id"])
+
     def _merge_exists(self, path):
+        """A path-based 410 can be stale: verify through its parent listing."""
         try:
             return _request("GET", self._by_path(path), token=self.token())
         except OneDriveError as exc:
-            if _missing(exc):
+            if not _missing(exc):
+                raise
+            # Work from the parent if a path lookup (e.g. a name containing
+            # '#' or a recently moved folder) is temporarily unavailable.
+            if not path or "/" not in path:
                 return None
-            raise
+            parent, name = path.rsplit("/", 1)
+            info = self._merge_exists(parent)
+            if not info or "file" in info:
+                return None
+            # First try the normal listing. If that path is stale, use the
+            # parent's actual item ID rather than interpreting a 410 as empty.
+            rows = self._merge_children(parent)
+            return next((e for e in rows
+                         if str(e.get("name", "")).casefold() == name.casefold()), None)
+
+    def _merge_read_json(self, path, parent_id=None):
+        """Read merge metadata safely, including an existing v10 journal."""
+        try:
+            raw = self._download(path)
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+            parent, name = path.rsplit("/", 1)
+            rows = self._merge_children(parent, parent_id)
+            entry = next((e for e in rows if e["name"].casefold() == name.casefold()), None)
+            if entry is None:
+                return None
+            if "folder" in entry or not entry.get("id"):
+                raise OneDriveError(f"Cannot verify metadata file {path}. The merge plan was not replaced.") from exc
+            raw = _request("GET", self._merge_id_url(entry["id"]) + "/content",
+                           token=self.token(), raw=True)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise OneDriveError(f"Invalid JSON record: {path}") from exc
+        if not isinstance(value, dict):
+            raise OneDriveError(f"Invalid JSON record: {path}")
+        return value
+
+    @staticmethod
+    def _merge_location(item, parent_id, name, expected):
+        return (str(item.get("id") or "") == str(expected)
+                and "deleted" not in item
+                and str((item.get("parentReference") or {}).get("id") or "") == str(parent_id)
+                and str(item.get("name") or "").casefold() == name.casefold())
+
+    def _merge_apply_move(self, move):
+        """Move by immutable ID; retry an ambiguous 410 only after verification.
+
+        A v10 journal already contains the IDs, so no planning or naming
+        decisions need to be repeated. A 410 is not proof of success.
+        """
+        src, dst = move["source"], move["target"]
+        parent, name = dst.rsplit("/", 1)
+        old_parent, old_name = src.rsplit("/", 1)
+        expected = move.get("id")
+        if not expected:
+            # A legacy response without an ID cannot prove a previously
+            # completed move from the filename alone.
+            rows = self._merge_children(old_parent)
+            source = next((e for e in rows if e["name"].casefold() == old_name.casefold()), None)
+            if source is None:
+                raise OneDriveError(f"Cannot verify moved file/folder {src} → {dst}: saved item ID is missing.")
+            expected = source.get("id")
+            if not expected:
+                # Compatibility with drivers that omit child IDs, but
+                # never guess that a missing source was successfully moved.
+                if any(e["name"].casefold() == name.casefold() for e in self._merge_children(parent)):
+                    raise OneDriveError(f"Destination {dst} is occupied. No file was overwritten.")
+                self.move_item(src, parent, name=name)
+                return True
+        # The destination parent must be a real folder with a stable ID.
+        dest = self._merge_exists(parent)
+        if not dest or "file" in dest or not dest.get("id"):
+            raise OneDriveError(f"Cannot verify destination folder {parent}.")
+        dest_id = str(dest["id"])
+        if move.get("target_parent_id") and str(move["target_parent_id"]) != dest_id:
+            raise OneDriveError(f"Destination folder {parent} changed after the merge started.")
+        url = self._merge_id_url(expected)
+        last = None
+        attempted = False
+        for attempt in range(3):
+            try:
+                info = _request("GET", url, token=self.token())
+            except OneDriveError as exc:
+                if not _missing(exc):
+                    raise
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise OneDriveError(
+                    f"OneDrive cannot locate the saved item ID for {src} → {dst}. "
+                    "The item may have been moved elsewhere or recycled. "
+                    "Neither cell was recycled; inspect both folders in OneDrive and retry."
+                ) from exc
+            if self._merge_location(info, dest_id, name, expected):
+                # A successful move whose previous response/path was lost.
+                self.forget_folder(src)
+                return attempted
+            source_parent = self._merge_exists(old_parent)
+            if not source_parent or "file" in source_parent or not source_parent.get("id"):
+                raise OneDriveError(f"Cannot verify former parent folder {old_parent} for {src}.")
+            old_id = str(source_parent["id"])
+            if move.get("source_parent_id") and str(move["source_parent_id"]) != old_id:
+                raise OneDriveError(f"Source folder {old_parent} changed after the merge started.")
+            if not self._merge_location(info, old_id, old_name, expected):
+                raise OneDriveError(f"The saved item for {src} is no longer in its original or planned location. No item was overwritten.")
+            if ("folder" in info) != bool(move.get("folder")):
+                raise OneDriveError(f"Item type changed for {src}; no move was attempted.")
+            target = next((e for e in self._merge_children_id(dest_id)
+                           if e["name"].casefold() == name.casefold()), None)
+            if target is not None:
+                if str(target.get("id")) == str(expected):
+                    # Source metadata and target listing disagree. Wait for
+                    # Graph to converge; never PATCH on conflicting evidence.
+                    last = OneDriveError(f"OneDrive listings disagree about {dst}.")
+                    if attempt < 2:
+                        time.sleep(0.5 * (attempt + 1))
+                        continue
+                    raise last
+                raise OneDriveError(f"Destination {dst} is now occupied. No file was overwritten.")
+            body = {"parentReference": {"id": dest_id}, "name": name}
+            headers = {"Content-Type": "application/json"}
+            if info.get("eTag"):
+                headers["If-Match"] = info["eTag"]
+            attempted = True
+            try:
+                # Explicitly disable generic network retries on this mutation.
+                # Re-read the stable ID before a retry, since the PATCH may
+                # have committed even when its response was a 410/timeout.
+                reply = _request("PATCH", url, token=self.token(),
+                                 data=json.dumps(body).encode(), headers=headers, tries=0)
+            except OneDriveError as exc:
+                # A busy drive observes the shared Retry-After cooldown;
+                # stop immediately rather than issue extra Graph reads.
+                if MANAGER.remaining() > 0 or "429" in str(exc):
+                    raise
+                if not (_missing(exc) or "409" in str(exc) or "412" in str(exc)
+                        or "could not reach" in str(exc).lower()
+                        or any(code in str(exc) for code in ("500", "502", "503", "504"))):
+                    raise
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                continue
+            if self._merge_location(reply, dest_id, name, expected):
+                self.forget_folder(src)
+                return True
+            # The PATCH response should identify the new parent; if not,
+            # re-read the real item rather than assuming success.
+            last = OneDriveError(f"OneDrive did not confirm the new parent for {dst}.")
+        # The last request could have succeeded before returning a 410.
+        info = _request("GET", url, token=self.token())
+        if self._merge_location(info, dest_id, name, expected):
+            self.forget_folder(src)
+            return attempted
+        raise OneDriveError(f"Move could not be verified for {src} → {dst}. The original plan is retained. Last Graph response: {last}") from last
 
     def _merge_json(self, path):
         try:
@@ -1296,7 +1487,7 @@ class OneDriveStore:
         rows = frame[frame["cell"].astype(str).map(self._merge_key)
                      == self._merge_key(cell)] if "cell" in frame else frame.iloc[:0]
         indexed = rows.iloc[-1].to_dict() if not rows.empty else {}
-        actual = self._merge_json(f"{path}/cell.json") or {}
+        actual = self._merge_read_json(f"{path}/cell.json") or {}
         return dict(indexed, **actual)
 
     def _merge_buckets(self):
@@ -1324,15 +1515,15 @@ class OneDriveStore:
                 return candidate
             n += 1
 
-    def _merge_plan(self, source, target, cell):
+    def _merge_plan(self, source, target, cell, source_id=None, target_id=None):
         """Plan only the two cells, with collision-free destination paths."""
         buckets, canonical = self._merge_buckets()
         moves = []
-        root_source = self._children(source)
-        root_target = self._children(target)
+        root_source = self._merge_children(source, source_id)
+        root_target = self._merge_children(target, target_id)
         source_by = {e["name"].casefold(): e for e in root_source}
         target_by = {e["name"].casefold(): e for e in root_target}
-        legacy = self._merge_json(f"{source}/record.json") if "record.json" in source_by else None
+        legacy = self._merge_read_json(f"{source}/record.json", source_id) if "record.json" in source_by else None
         fit_files = set()
         archive = None
         if legacy is not None:
@@ -1353,13 +1544,22 @@ class OneDriveStore:
                 self.ensure_folder(archive_name, target)
                 target_by[archive_name.casefold()] = {"name": archive_name, "folder": {}}
 
+        parent_ids = {target: target_id}
         def add(src, dst, entry):
+            dest_parent = dst.rsplit("/", 1)[0]
+            if dest_parent not in parent_ids and entry.get("id"):
+                info = self._merge_exists(dest_parent)
+                if not info or not info.get("id") or "file" in info:
+                    raise OneDriveError(f"Cannot verify destination folder {dest_parent}.")
+                parent_ids[dest_parent] = info["id"]
             moves.append({"source": src, "target": dst, "id": entry.get("id"),
-                          "folder": "folder" in entry})
+                          "folder": "folder" in entry,
+                          "source_parent_id": (entry.get("parentReference") or {}).get("id"),
+                          "target_parent_id": parent_ids.get(dest_parent)})
 
         def plan_dir(src, dst, inside_items=False):
-            dest = {e["name"].casefold(): e for e in self._children(dst)}
-            for entry in self._children(src):
+            dest = {e["name"].casefold(): e for e in self._merge_children(dst)}
+            for entry in self._merge_children(src):
                 name, folder = entry["name"], "folder" in entry
                 old = dest.get(name.casefold())
                 if old and folder and "folder" in old and not inside_items:
@@ -1412,36 +1612,15 @@ class OneDriveStore:
             dest = next((e for e in existing if e["name"].casefold() == wanted.casefold()), existing[0])
             base = f"{target}/{dest['name']}"
             taken = {e["name"].casefold() for bucket in existing
-                     for e in self._children(f"{target}/{bucket['name']}")}
+                     for e in self._merge_children(f"{target}/{bucket['name']}")}
             for group_entry in group:
                 src = f"{source}/{group_entry['name']}"
-                for entry in self._children(src):
+                for entry in self._merge_children(src):
                     name = entry["name"]
                     new = self._merge_new_name(name, cell, taken, "folder" in entry, analysis="folder" in entry)
                     add(f"{src}/{name}", f"{base}/{new}", entry)
                     taken.add(new.casefold())
         return moves, archive
-
-    def _merge_apply_move(self, move):
-        """Validate both ends. A lost PATCH response must not duplicate data."""
-        src, dst = move["source"], move["target"]
-        parent, name = dst.rsplit("/", 1)
-        old_parent, old_name = src.rsplit("/", 1)
-        source = next((e for e in self._children(old_parent)
-                       if e["name"].casefold() == old_name.casefold()), None)
-        target = next((e for e in self._children(parent)
-                       if e["name"].casefold() == name.casefold()), None)
-        expected = move.get("id")
-        if source is None:
-            if target is not None and (not expected or target.get("id") == expected):
-                return False                  # already moved on a previous attempt
-            raise OneDriveError(f"Cannot verify moved file/folder {src} → {dst}. Leave both cells in place.")
-        if expected and source.get("id") != expected:
-            raise OneDriveError(f"The source {src} changed after the merge started.")
-        if target is not None:
-            raise OneDriveError(f"Destination {dst} is now occupied. No file was overwritten.")
-        self.move_item(src, parent, name=name)
-        return True
 
     @staticmethod
     def _merge_mapped_path(path, moves):
@@ -1452,7 +1631,7 @@ class OneDriveStore:
                 return move["target"] + text[len(old):]
         return text
 
-    def _merge_records(self, cell, into, source, target, moves):
+    def _merge_records(self, cell, into, source, target, moves, target_id=None):
         """Read and fix item.json in the two-cell destination only.
 
         Use the actual folder name as item_id, and replace stale links.
@@ -1463,16 +1642,16 @@ class OneDriveStore:
         records = []
         lookup = {}
         physical = set()
-        for entry in self._children(target):
+        for entry in self._merge_children(target, target_id):
             kind = buckets.get(entry["name"].casefold())
             if not kind or "folder" not in entry:
                 continue
             base = f"{target}/{entry['name']}"
-            for item in self._children(base):
+            for item in self._merge_children(base, entry.get("id")):
                 if "folder" not in item:
                     continue
                 folder = f"{base}/{item['name']}"
-                record = self._merge_json(f"{folder}/item.json")
+                record = self._merge_read_json(f"{folder}/item.json", item.get("id"))
                 if record is None:
                     continue   # an incomplete/unindexed save; files are kept
                 current = dict(record)
@@ -1576,10 +1755,10 @@ class OneDriveStore:
             list(frame.columns) + [k for r in rebuilt.values() for k in r])))
         return self._put_items_index(result), moved_rows
 
-    def _merge_empty(self, path, root=True):
-        for item in self._children(path):
+    def _merge_empty(self, path, root=True, folder_id=None):
+        for item in self._merge_children(path, folder_id):
             if "folder" in item:
-                if not self._merge_empty(f"{path}/{item['name']}", False):
+                if not self._merge_empty(f"{path}/{item['name']}", False, item.get("id")):
                     return False
             elif not (root and item["name"].casefold() in ("cell.json", self.MERGE_PLAN.casefold())):
                 return False
@@ -1609,7 +1788,11 @@ class OneDriveStore:
                 self.forget_folder(target)
                 cards = self.load_cells_index()
                 source_info, target_info = self._merge_exists(source), self._merge_exists(target)
-                plan = self._merge_json(f"{source}/{self.MERGE_PLAN}") if source_info is not None else None
+                def stable_folder_id(info):
+                    # Older servers may omit parentReference (and child IDs).
+                    return info.get("id") if info and (info.get("parentReference") or {}).get("id") else None
+                source_id, target_id = stable_folder_id(source_info), stable_folder_id(target_info)
+                plan = self._merge_read_json(f"{source}/{self.MERGE_PLAN}", source_id) if source_info is not None else None
                 if plan:
                     if plan.get("source") != source or plan.get("target") != target:
                         raise OneDriveError("This cell has an unfinished merge into " + str(plan.get("into")) +
@@ -1636,8 +1819,9 @@ class OneDriveStore:
                         target_info = self._merge_exists(target)
                     if not target_info:
                         raise OneDriveError("Cannot verify the destination folder.")
+                    target_id = stable_folder_id(target_info)
                     # Do not merge into a cell with a pending outbound merge.
-                    if self._merge_json(f"{target}/{self.MERGE_PLAN}") is not None:
+                    if self._merge_read_json(f"{target}/{self.MERGE_PLAN}", target_id) is not None:
                         raise OneDriveError(f"{into} has an unfinished merge of its own.")
                     old = self._merge_card(cell, cards, source)
                     old.update({k: v for k, v in dict(source_edits or {}).items()
@@ -1645,7 +1829,7 @@ class OneDriveStore:
                     card = self._merge_card(into, cards, target)
                     step = "planning collision-free file moves"
                     say(step)
-                    moves, archive = self._merge_plan(source, target, cell)
+                    moves, archive = self._merge_plan(source, target, cell, source_id, target_id)
                     plan = {"source": source, "target": target, "cell": cell, "into": into,
                             "source_id": source_info.get("id"), "target_id": target_info.get("id"),
                             "moves": moves, "archive": archive, "old": old, "card": card}
@@ -1661,14 +1845,17 @@ class OneDriveStore:
                 moved = 0
                 for i, move in enumerate(moves, 1):
                     say(f"moving {i}/{len(moves)}: {move['source'].rsplit('/', 1)[-1]}")
-                    moved += int(self._merge_apply_move(move))
+                    try:
+                        moved += int(self._merge_apply_move(move))
+                    except Exception as exc:
+                        raise OneDriveError(f"Move {i}/{len(moves)}: {move['source']} → {move['target']}: {exc}") from exc
                 step = "checking remaining source files"
                 say(step)
-                if not self._merge_empty(source):
+                if not self._merge_empty(source, folder_id=source_id):
                     raise OneDriveError("New or unplanned files remain in the source. No folder was recycled; inspect the source before retrying.")
                 step = "updating saved analysis records and links"
                 say(step)
-                records, n = self._merge_records(cell, into, source, target, moves)
+                records, n = self._merge_records(cell, into, source, target, moves, target_id)
                 step = "updating the analysis index"
                 say(step)
                 items, relisted = self._merge_index(cell, into, source, target, moves, records)
@@ -1685,7 +1872,7 @@ class OneDriveStore:
                         self.upload(self.ensure_folder(self.root_folder), self.INDEX_NAME, fitted.to_csv(index=False))
                 # Keep legacy fitted record readable as a bundle.
                 fit_base = archive or target
-                legacy = self._merge_json(f"{fit_base}/record.json")
+                legacy = self._merge_read_json(f"{fit_base}/record.json")
                 if legacy and (archive or self._merge_key(legacy.get("cell_id", "")) == self._merge_key(cell)):
                     legacy = dict(legacy, cell_id=into, onedrive_path=fit_base)
                     for name in ("video_path", "thumbnail_path"):
@@ -1720,13 +1907,33 @@ class OneDriveStore:
                 # contains nothing but its own card, plan and empty folders.
                 step = "verifying and recycling the empty source"
                 say(step)
-                if not self._merge_empty(source):
+                if not self._merge_empty(source, folder_id=source_id):
                     raise OneDriveError("Files appeared in the source during the merge. It was not recycled.")
+                current = self._merge_exists(source)
+                if not current or current.get("id") != source_info.get("id"):
+                    raise OneDriveError("The source folder cannot be verified before recycling. No delete was issued.")
+                delete_url = self._merge_id_url(source_id) if source_id else self._by_path(source)
+                headers = {"If-Match": current["eTag"]} if current.get("eTag") else None
                 try:
-                    _request("DELETE", self._by_path(source), token=self.token())
+                    if source_id:
+                        _request("DELETE", delete_url, token=self.token(), headers=headers, tries=0)
+                    else:
+                        _request("DELETE", delete_url, token=self.token(), headers=headers)
                 except OneDriveError as exc:
                     if not _missing(exc):
                         raise
+                    # 410 can be a stale reference. Verify that the folder is
+                    # actually gone, rather than report success on an error.
+                    if source_id:
+                        try:
+                            _request("GET", delete_url, token=self.token())
+                        except OneDriveError as check:
+                            if not _missing(check):
+                                raise
+                        else:
+                            raise OneDriveError("OneDrive did not recycle the empty source; retry the same merge.") from exc
+                    if self._merge_exists(source) is not None:
+                        raise OneDriveError("OneDrive still lists the empty source; retry the same merge.") from exc
                 self.forget_folder(source)
                 self.forget_folder(target)
                 MANAGER.invalidate()

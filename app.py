@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 10}
+COMPANION_VERSIONS = {"onedrive_store": 11}
 
 
 def import_companion(name):
@@ -49873,7 +49873,7 @@ def cells_require_merge_store(store):
     require_admin()
     if store is None:
         raise RuntimeError("OneDrive is not connected.")
-    if getattr(onedrive_store, "STORE_VERSION", 0) < 10 or not hasattr(store, "merge_cells"):
+    if getattr(onedrive_store, "STORE_VERSION", 0) < 11 or not hasattr(store, "merge_cells"):
         raise RuntimeError("Upload the updated onedrive_store.py and reboot before merging or renaming cells.")
 
 
