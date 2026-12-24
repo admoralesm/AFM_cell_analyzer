@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 12}
+COMPANION_VERSIONS = {"onedrive_store": 13}
 
 
 def import_companion(name):
@@ -49621,9 +49621,19 @@ CELL_AFM_FIELDS = {
 CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
                "Young's Modulus Ec (kPa)": "Ec_kPa",
                "Young's Modulus En (kPa)": "En_kPa"}
+CELL_BIOLOGY_FIELDS = {"Cell source": "cell_source", "Species": "species",
+    "Mouse / donor ID": "mouse_donor_id", "Strain / background": "strain",
+    "Genetic status": "genetic_status", "Genotype / allele": "genotype",
+    "Sex": "sex", "Age": "age", "Passage": "passage",
+    "Culture batch / lot": "culture_batch", "Dish / well": "dish_well"}
+CELL_SOURCE_OPTIONS = ("", "Primary mouse", "Primary other animal", "Primary human",
+                       "Cultured cell line", "Stem-cell-derived", "Other")
+CELL_GENETIC_OPTIONS = ("", "Wild type", "Mutant", "Genetically modified", "Unknown", "Not applicable")
+CELL_SEX_OPTIONS = ("", "Male", "Female", "Mixed", "Unknown", "Not applicable")
+
 CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Cantilever", "k (N/m)",
-                      "Experiment", "Preview", "Cell type", "Type of Loading",
-                      "Relaxed", "Contracted", "Width", "Area",
+                      "Experiment", "Preview", "Cell source", "Cell type",
+                      *(c for c in CELL_BIOLOGY_FIELDS if c != "Cell source"), "Condition", "Type of Loading", "Relaxed", "Contracted", "Width", "Area",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
 
@@ -49633,7 +49643,7 @@ def cells_library_order(frame):
 
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", "Type of Loading", "Sample", "Condition", "Tags", "Notes",
+                 "Cell type", *CELL_BIOLOGY_FIELDS, "Type of Loading", "Sample", "Condition", "Tags", "Notes",
                  "Analyses", "Normality", "_normal_share"]
 CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
 CELLS_COLUMNS += list(CELL_AFM_FIELDS) + list(CELL_MODULI)
@@ -49644,7 +49654,205 @@ CELLS_COLUMNS += ["Saved", "Last saved", "Analysed by", "_card"]
 CELLS_EDITABLE = {"Name": "name", "Date": "date", "Cantilever": "cantilever",
                   "k (N/m)": "k", "Cell type": "cell_type", "Type of Loading": "loading_type",
                   "Sample": "sample", "Condition": "condition",
-                  "Tags": "tags", "Notes": "notes", **CELL_AFM_FIELDS}
+                  "Tags": "tags", "Notes": "notes", **CELL_BIOLOGY_FIELDS, **CELL_AFM_FIELDS}
+
+
+def cells_cantilevers(store, refresh=False, strict=False):
+    """Lazy, short-lived navigation read; writes always re-read in the store."""
+    s = st.session_state
+    if store is None or not hasattr(store, "load_cantilevers"):
+        if strict:
+            raise RuntimeError("Upload the updated onedrive_store.py first.")
+        return {}
+    cached = s.get("_afm_cantilevers_cache")
+    if not refresh and cached and cached[0] == id(store) and time.time() - cached[1] < 90:
+        return cached[2]
+    try:
+        records = db_browse(store, "load_cantilevers", refresh=refresh)
+        s["_afm_cantilevers_cache"] = (id(store), time.time(), records)
+        s.pop("_afm_cantilevers_error", None)
+        return records
+    except Exception as exc:
+        s["_afm_cantilevers_error"] = str(exc)
+        if strict:
+            raise
+        return cached[2] if cached and cached[0] == id(store) else {}
+
+
+def cells_cantilever_record(registry, ident):
+    key = str(ident or "").strip().casefold()
+    return next((rec for i, rec in registry.items() if i.casefold() == key), None)
+
+
+def cells_cantilever_options(registry, current=()):
+    return list(dict.fromkeys(["", *sorted(registry, key=str.casefold),
+                               *[str(x) for x in current if str(x or "").strip()]]))
+
+
+def cells_cantilever_label(registry, ident):
+    if not ident:
+        return "— No cantilever selected —"
+    rec = cells_cantilever_record(registry, ident)
+    return f"{ident} · {rec['k']} N/m" if rec else f"{ident} (legacy / unregistered)"
+
+
+def cells_cantilever_apply(registry, probe_key, k_key):
+    """Callback before widgets render; acts only on an explicit user choice."""
+    s = st.session_state
+    record = cells_cantilever_record(registry, s.get(probe_key))
+    s[k_key] = record["k"] if record else ""
+
+
+def cells_biology_inputs(values, prefix, *, state_key=None, dynamic=False):
+    """Biology is optional; primary animal/donor and cultured cell fields
+    are separate, and existing values are never silently discarded."""
+    values = {field: str((values or {}).get(field) or "") for field in CELL_BIOLOGY_FIELDS.values()}
+    s = st.session_state
+    def wkey(field):
+        return state_key(field) if state_key else f"{prefix}_{field}"
+    def text(container, label, field, placeholder=""):
+        if state_key:
+            return container.text_input(label, key=wkey(field), placeholder=placeholder)
+        return container.text_input(label, value=values[field], key=wkey(field), placeholder=placeholder)
+    def select(container, label, field, options):
+        current = str(s.get(wkey(field), values[field]) or "")
+        opts = list(dict.fromkeys([*options, values[field], current]))
+        kw = {"key":wkey(field), "format_func":lambda v: v or "— Unspecified —"}
+        if not state_key:
+            kw["index"] = opts.index(values[field]) if values[field] in opts else 0
+        return container.selectbox(label, opts, **kw)
+    out = {}
+    a, b = st.columns(2)
+    out["cell_source"] = select(a, "Cell source", "cell_source", CELL_SOURCE_OPTIONS)
+    out["species"] = text(b, "Species", "species", "Mouse, human…")
+    a, b = st.columns(2)
+    out["genetic_status"] = select(a, "Genetic status", "genetic_status", CELL_GENETIC_OPTIONS)
+    out["genotype"] = text(b, "Genotype / allele", "genotype", "WT, gene +/−, mutation…")
+    source = out["cell_source"]
+    primary_fields = ("mouse_donor_id", "strain", "sex", "age")
+    culture_fields = ("passage", "culture_batch")
+    # Keep populated fields visible even if the source was changed, so an
+    # administrator can deliberately correct them rather than erase them.
+    show_primary = (not dynamic or not source or source.startswith("Primary")
+                    or source in ("Stem-cell-derived", "Other")
+                    or any(values[f] or s.get(wkey(f)) for f in primary_fields))
+    show_culture = (not dynamic or not source or source in ("Cultured cell line", "Stem-cell-derived", "Other")
+                    or any(values[f] or s.get(wkey(f)) for f in culture_fields))
+    if show_primary:
+        st.markdown("**Animal / donor details**")
+        a, b = st.columns(2)
+        out["mouse_donor_id"] = text(a, "Mouse / donor ID", "mouse_donor_id", "Mouse #1")
+        out["strain"] = text(b, "Strain / genetic background", "strain", "C57BL/6J")
+        a, b = st.columns(2)
+        out["sex"] = select(a, "Sex", "sex", CELL_SEX_OPTIONS)
+        out["age"] = text(b, "Age (include unit)", "age", "12 weeks")
+    if show_culture:
+        st.markdown("**Culture details**")
+        a, b = st.columns(2)
+        out["passage"] = text(a, "Passage", "passage", "P12 or 12")
+        out["culture_batch"] = text(b, "Culture batch / lot", "culture_batch", "Batch A")
+    out["dish_well"] = text(st, "Dish / well", "dish_well", "Dish 3, B2")
+    for f in CELL_BIOLOGY_FIELDS.values():
+        if f not in out:
+            out[f] = str(s.get(wkey(f), values[f]) or "")
+    return out
+
+
+def cells_cantilever_registry(store):
+    st.subheader("Cantilever registry")
+    st.caption("One ID per calibrated spring constant. Select this ID on a cell or experiment to fill k automatically. A recalibration uses a new ID; existing cell values and scientific results are never rewritten.")
+    if st.button("Refresh cantilevers", key="afm_cant_registry_refresh"):
+        st.session_state.pop("_afm_cantilevers_cache", None)
+        try:
+            cells_cantilevers(store, refresh=True, strict=True)
+        except Exception:
+            pass
+    try:
+        records = cells_cantilevers(store, strict=True)
+    except Exception as exc:
+        st.error(f"Could not load the cantilever registry: {exc}")
+        return
+    cards = db_cards()
+    legacy = {}
+    if cards is not None and "cantilever" in cards and "k" in cards:
+        for _, row in cards.iterrows():
+            ident, k = str(row.get("cantilever") or "").strip(), str(row.get("k") or "").strip()
+            if ident:
+                entry = legacy.setdefault(ident.casefold(), {"id":ident, "values":set(), "count":0})
+                entry["count"] += 1
+                if k:
+                    try:
+                        value = float(k)
+                        if np.isfinite(value) and value > 0:
+                            entry["values"].add(value)
+                    except (TypeError, ValueError):
+                        pass
+    rows = []
+    for ident, rec in sorted(records.items(), key=lambda x: x[0].casefold()):
+        usage = legacy.get(ident.casefold(), {"count":0, "values":set()})
+        mismatch = sorted(v for v in usage["values"] if v != float(rec["k"]))
+        rows.append({"Cantilever ID":ident, "k (N/m)":rec["k"], "Model / probe":rec.get("model", ""),
+                     "Probe diameter (µm)":rec.get("diameter_um", ""), "Calibration date":rec.get("calibrated_on", ""),
+                     "Calibration method":rec.get("calibration_method", ""), "Cells":usage["count"],
+                     "Other recorded k (N/m)":", ".join(f"{v:g}" for v in mismatch), "Notes":rec.get("notes", "")})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, **STRETCH)
+    else:
+        st.info("No cantilever calibrations registered yet.")
+    unmatched = [r for r in legacy.values() if not cells_cantilever_record(records, r["id"])]
+    if unmatched:
+        with st.expander(f"Unregistered cantilevers in existing cells ({len(unmatched)})"):
+            st.dataframe(pd.DataFrame([{"ID":r["id"], "Recorded k (N/m)":", ".join(f"{x:g}" for x in sorted(r["values"])),
+                                       "Cells":r["count"]} for r in unmatched]), hide_index=True, **STRETCH)
+            st.caption("Existing values are not changed when a calibration is registered. Conflicting historical values must be checked against your calibration records.")
+    if not is_admin():
+        st.caption("Administrator Mode is required to register or edit a cantilever.")
+        return
+    wanted = st.session_state.pop("_afm_cant_registry_next", None)
+    picks = ["new", *["registered:"+i for i in sorted(records, key=str.casefold)],
+             *["legacy:"+r["id"] for r in sorted(unmatched, key=lambda r:r["id"].casefold())]]
+    if wanted in picks:
+        st.session_state["afm_cant_registry_pick"] = wanted
+    elif st.session_state.get("afm_cant_registry_pick") not in picks:
+        st.session_state["afm_cant_registry_pick"] = "new"
+    selection = st.selectbox("Calibration entry", picks, key="afm_cant_registry_pick",
+        format_func=lambda x: "＋ New calibration" if x == "new" else (x.split(":",1)[1] if x.startswith("registered:") else "Register existing ID: "+x.split(":",1)[1]))
+    editing = selection.startswith("registered:")
+    selected_id = selection.split(":",1)[1] if selection != "new" else ""
+    record = records.get(selected_id, {}) if editing else {}
+    historic = legacy.get(selected_id.casefold(), {})
+    values = sorted(historic.get("values", set()))
+    suggest = f"{values[0]:g}" if len(values) == 1 and not editing else ""
+    if not editing and len(values) > 1:
+        st.warning("Multiple historical spring constants exist for this ID. Check your calibration record before registering it.")
+    elif suggest:
+        st.caption(f"Suggested from existing cell cards: {suggest} N/m. Confirm against your calibration record.")
+    import hashlib
+    form_id = hashlib.sha256(selection.encode()).hexdigest()[:16]
+    with st.form("afm_cant_form_"+form_id, clear_on_submit=False):
+        a, b = st.columns(2)
+        ident = a.text_input("Cantilever / calibration ID", value=selected_id, disabled=editing, placeholder="Probe-04-2026-12-15")
+        k = b.text_input("Spring constant (N/m)", value=record.get("k", suggest), disabled=editing)
+        a, b = st.columns(2)
+        model = a.text_input("Cantilever model / probe", value=record.get("model", ""), placeholder="AC240, spherical bead")
+        diameter = b.text_input("Probe diameter (µm, optional)", value=record.get("diameter_um", ""))
+        a, b = st.columns(2)
+        date = a.text_input("Calibration date (YYYY-MM-DD, optional)", value=record.get("calibrated_on", ""))
+        method = b.text_input("Calibration method", value=record.get("calibration_method", ""), placeholder="Added-mass method")
+        notes = st.text_area("Notes", value=record.get("notes", ""))
+        save = st.form_submit_button("Save description" if editing else "Register calibration", type="primary")
+    if save:
+        try:
+            require_admin()
+            rec = store.save_cantilever(dict(id=ident, k=k, model=model, diameter_um=diameter,
+                calibrated_on=date, calibration_method=method, notes=notes), create=not editing)
+            st.session_state.pop("_afm_cantilevers_cache", None)
+            st.session_state["_afm_cant_registry_next"] = "registered:" + rec["id"]
+            st.session_state["_cells_note"] = f"✅ Cantilever {rec['id']} saved; k = {rec['k']} N/m."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save cantilever: {exc}")
+
 
 
 def cells_edit_table(table):
@@ -49663,12 +49871,10 @@ def cells_edit_table(table):
     before = table.drop(columns=["_normal_share"], errors="ignore")
     locked = [c for c in before.columns
               if c not in CELLS_EDITABLE and c != "Cell"]
-    st.caption(
-        "Change any of **Cell**, " + ", ".join(f"**{c}**" for c in
-                                               CELLS_EDITABLE)
-        + ". The rest is worked out from what is saved in each cell and "
-          "cannot be typed over. Tags are yours to invent — commas, "
-          "words, whatever you search for later.")
+    registry = cells_cantilevers(store)
+    if s.get("_afm_cantilevers_error"):
+        st.warning("The cantilever registry is temporarily unavailable; current IDs remain visible.")
+    st.caption("Edit metadata directly in the table. Choose a registered cantilever to populate its spring constant on Save. Existing legacy values are preserved unless you explicitly edit the calibration.")
     st.caption(
         "**Cell** is the ID the whole record hangs on, so changing it "
         "renames the cell: its folder in OneDrive, every analysis, plot "
@@ -49710,9 +49916,21 @@ def cells_edit_table(table):
                      "treated, discard, redo, paper figure 2…"),
             "Notes": st.column_config.TextColumn(width="large"),
             "Type of Loading": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*LOADING_TYPES, *before["Type of Loading"].astype(str).tolist()]))),
+            "Cantilever": st.column_config.SelectboxColumn(
+                options=cells_cantilever_options(registry, before["Cantilever"].astype(str).tolist()),
+                help="Registered IDs automatically populate k on Save; existing legacy IDs remain selectable."),
+            "Cell source": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_SOURCE_OPTIONS, *before["Cell source"].astype(str)]))),
+            "Genetic status": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_GENETIC_OPTIONS, *before["Genetic status"].astype(str)]))),
+            "Sex": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_SEX_OPTIONS, *before["Sex"].astype(str)]))),
             "k (N/m)": st.column_config.TextColumn(
-                help="Typed as text so an empty one stays empty.")})
+                help="For registered IDs, k comes from the calibration; legacy k can be edited manually.")})
     changed = cells_changes(before, after)
+    linked = [(one["cell"], cells_cantilever_record(registry, one["edits"].get("cantilever")))
+              for one in changed if "cantilever" in one["edits"]]
+    linked = [(c, r) for c, r in linked if r is not None]
+    if linked:
+        text = "; ".join(f"{c}: {r['id']} → {r['k']} N/m" for c, r in linked[:5])
+        st.caption("On Save: " + text + ("; additional assignments" if len(linked) > 5 else ""))
     every = set(db_cells()) | set(before["Cell"].astype(str))
     pairs = cells_edit_merge_pair(changed, every)
     structural = any(c.get("rename") for c in changed)
@@ -49873,7 +50091,7 @@ def cells_require_merge_store(store):
     require_admin()
     if store is None:
         raise RuntimeError("OneDrive is not connected.")
-    if getattr(onedrive_store, "STORE_VERSION", 0) < 12 or not hasattr(store, "merge_cells"):
+    if getattr(onedrive_store, "STORE_VERSION", 0) < 13 or not hasattr(store, "merge_cells"):
         raise RuntimeError("Upload the updated onedrive_store.py and reboot before merging or renaming cells.")
 
 
@@ -50171,6 +50389,7 @@ def cells_catalog():
             **afm, "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
+            **{label: str(card.get(field) or "") for label, field in CELL_BIOLOGY_FIELDS.items()},
             "Type of Loading": str(card.get("loading_type") or ""),
             "Sample": str(card.get("sample") or ""),
             "Condition": str(card.get("condition") or ""),
@@ -50188,7 +50407,7 @@ def cells_catalog():
     return frame
 
 
-CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment")
+CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment", "🔧 Cantilevers")
 # a cell's pictures shown at first in its own view (then: Show all)
 CELLS_PICTURES_SHOWN = 12
 CELLS_NO_PICTURE = (
@@ -50462,6 +50681,18 @@ def cells_gallery(catalog):
     cells_bulk_controls(store, catalog, experiments)
     loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
     shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
+    with st.expander("Biological filters"):
+        filters = st.columns(4)
+        for label, col, slot in zip(("Cell source", "Mouse / donor ID", "Genetic status", "Passage"),
+                                    ("Cell source", "Mouse / donor ID", "Genetic status", "Passage"), filters):
+            options_bio = sorted({str(v) for v in catalog[col] if str(v).strip()}, key=str.casefold)
+            bio_key = "afm_bio_filter_" + CELL_BIOLOGY_FIELDS[col]
+            opts = ["All", *options_bio]
+            if s.get(bio_key) not in opts:
+                s[bio_key] = "All"
+            chosen = slot.selectbox(label, opts, key=bio_key)
+            if chosen != "All":
+                shown = shown[shown[col].astype(str) == chosen]
     grid_area, navigator = st.columns([4, 1.25], gap="medium")
     samples = catalog["Sample"].fillna("").astype(str)
     options = ["All cells", "Unassigned", *sorted(set(samples) - {""} | set(experiments))]
@@ -50631,7 +50862,7 @@ def cells_card_box(store, cell, open_it=None):
     defaults = {"name": card.get("name") or "",
                 "date": row.get("Date") or "",
                 "cantilever": card.get("cantilever") or "",
-                "k": card.get("k") or row.get("k (N/m)") or "",
+                "k": card.get("k") or (row.get("k (N/m)") if not card.get("cantilever") else "") or "",
                 "cell_type": card.get("cell_type") or "",
                 "loading_type": card.get("loading_type") or "",
                 "sample": card.get("sample") or "",
@@ -50640,6 +50871,7 @@ def cells_card_box(store, cell, open_it=None):
                 "cover": card.get("cover") or "",
                 "video": card.get("video") or ""}
     defaults.update({field: card.get(field) or "" for field in CELL_AFM_FIELDS.values()})
+    defaults.update({field: card.get(field) or "" for field in CELL_BIOLOGY_FIELDS.values()})
     # Fill the boxes from the card again when the card itself has
     # changed since they were filled.
     #
@@ -50688,19 +50920,37 @@ def cells_card_box(store, cell, open_it=None):
         a1.text_input("Date", key=key("date"), placeholder="YYYY-MM-DD",
                       help="When the cell was recorded. Taken from its ID "
                            "when that holds a date.")
-        a2.text_input("Cantilever", key=key("cantilever"),
-                      placeholder="e.g. MLCT-BIO C")
+        registry = cells_cantilevers(store)
+        a2.selectbox("Cantilever ID", cells_cantilever_options(registry, [s.get(key("cantilever"), "")]),
+                     key=key("cantilever"), format_func=lambda x: cells_cantilever_label(registry, x),
+                     on_change=cells_cantilever_apply, args=(registry, key("cantilever"), key("k")))
+        selected_cal = cells_cantilever_record(registry, s.get(key("cantilever")))
         a3.text_input("Spring constant k (N/m)", key=key("k"),
-                      placeholder="e.g. 0.01",
-                      help="Filled from its analyses' k when they had one.")
+                      placeholder="e.g. 0.01", disabled=bool(selected_cal),
+                      help="Selecting a registered calibration fills k. Existing measurements are not changed.")
+        if selected_cal:
+            try:
+                matches = float(s.get(key("k")) or 0) == float(selected_cal["k"])
+            except ValueError:
+                matches = False
+            if not matches:
+                st.warning(f"Recorded k is missing or differs from {selected_cal['id']}'s registered {selected_cal['k']} N/m. The card is unchanged unless you explicitly apply the registry value.")
+                st.button("Apply registered k to this card", key=f"afm_apply_k_{cell}",
+                          on_click=cells_cantilever_apply, args=(registry, key("cantilever"), key("k")))
+        if s.get("_afm_cantilevers_error"):
+            st.caption("Cantilever registry temporarily unavailable; current card values are retained.")
+        elif not registry:
+            st.caption("Register a calibration under Cells → Cantilevers.")
         b1, b2, b3 = st.columns(3)
         b1.text_input("Cell type", key=key("cell_type"),
                       placeholder="e.g. hiPSC-CM")
-        b2.text_input("Sample", key=key("sample"),
-                      placeholder="dish, well, passage…")
+        b2.text_input("Sample / experiment ID", key=key("sample"),
+                      placeholder="Experiment notebook ID")
         b3.text_input("Condition", key=key("condition"),
                       placeholder="control, drug, stretched…",
                       help="What 📊 Across cells can group the cells by.")
+        st.markdown("**Biological identity**")
+        cells_biology_inputs(defaults, f"card_{cell}", state_key=key, dynamic=True)
         st.selectbox("Type of Loading", loading_options(s.get(key("loading_type"))), key=key("loading_type"))
         st.text_area("Notes", key=key("notes"), height=70)
         st.markdown("**AFM measurements**")
@@ -50750,7 +51000,7 @@ def cells_save_card(cell, names):
     info = {k: v for k, v in (db_card(cell) or {}).items()
             if k not in ("updated_at",)}
     info["cell"] = cell
-    info.update({name: str(s.get(f"cellcard_{name}_{cell}") or "").strip()
+    info.update({name: str(s.get(f"cellcard_{name}_{cell}", info.get(name, "")) or "").strip()
                  for name in names})
     if info.get("date"):
         try:
@@ -53092,7 +53342,10 @@ def cells_one(store, items):
              f"🔧 {card.get('cantilever')}" if card.get("cantilever")
              else "", f"k {card.get('k')} N/m" if card.get("k") else "",
              card.get("cell_type") or "", card.get("sample") or "",
-             card.get("condition") or ""]
+             card.get("condition") or "", card.get("cell_source") or "",
+             f"Mouse/donor {card['mouse_donor_id']}" if card.get("mouse_donor_id") else "",
+             card.get("genetic_status") or "", card.get("genotype") or "",
+             f"Passage {card['passage']}" if card.get("passage") else ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
     if not mine.empty:
@@ -53185,6 +53438,7 @@ def cells_read_again():
     if s.get("_db_read_error"):
         return
     s.pop("_nb_experiments", None)
+    s.pop("_afm_cantilevers_cache", None)
     s.pop("_workspace_figures", None)
     s.pop("_cells_figs", None)
     s.pop("_cells_localthumb", None)
@@ -53204,6 +53458,7 @@ def cells_experiment_notebook(store):
     if not is_admin():
         return
     s = st.session_state
+    registry = cells_cantilevers(store)
     st.subheader("Experiment notebook")
     st.caption("Create an experiment once, then add individual cells as you work. Files can be attached later.")
     if s.get("_db_read_error"):
@@ -53260,8 +53515,15 @@ def cells_experiment_notebook(store):
         title = st.text_input("Experiment title", value=record.get("title", ""))
         a, b = st.columns(2)
         k = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
-        probe = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+        probe_options = cells_cantilever_options(registry, [record.get("probe", "")])
+        probe = b.selectbox("Cantilever / calibration ID", probe_options,
+                            index=probe_options.index(str(record.get("probe") or "")),
+                            format_func=lambda x: cells_cantilever_label(registry, x))
+        st.caption("Registered cantilever IDs set k automatically when saved.")
         notes = st.text_area("Experiment description / general notes", value=record.get("notes", ""), height=220)
+        st.markdown("**Biological defaults for new cells in this experiment**")
+        default_cell_type = st.text_input("Default cell type / cell line", value=record.get("default_cell_type", ""), placeholder="VCM or C2C12")
+        bio_defaults = cells_biology_inputs(record.get("biology_defaults") or {}, key+"_biology")
         # Named for what it will do, so a selection quietly lost cannot
         # look like saving while it is making another record.
         save = st.form_submit_button(
@@ -53269,11 +53531,11 @@ def cells_experiment_notebook(store):
             type="primary")
     if save:
         try:
-            if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+            if not cells_cantilever_record(registry, probe) and k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
                 raise ValueError("Spring constant must be positive and finite.")
             import uuid
             eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
-            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes)
+            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes, default_cell_type=default_cell_type, biology_defaults=bio_defaults)
             store.save_experiment(updated)
             # Clear the shared cache, not just this copy: it still held
             # the list from before, so the next refresh brought back a
@@ -53303,17 +53565,21 @@ def cells_experiment_notebook(store):
                 opts = loading_options(row.get("loading_type", ""))
                 loading = st.selectbox("Type of Loading", opts, index=opts.index(str(row.get("loading_type") or "")))
                 ck = a.text_input("Spring constant (N/m)", value=str(row.get("k", "")))
-                cp = b.text_input("Cantilever / probe", value=str(row.get("cantilever", "")))
+                cp_options = cells_cantilever_options(registry, [row.get("cantilever", "")])
+                cp = b.selectbox("Cantilever / calibration ID", cp_options,
+                                 index=cp_options.index(str(row.get("cantilever") or "")),
+                                 format_func=lambda x: cells_cantilever_label(registry, x))
+                bio = cells_biology_inputs(row.to_dict(), "nb9_child_bio_"+cell)
                 cn = st.text_area("Cell observations, protocol and planned file names", value=str(row.get("notes", "")), height=180)
                 edit = st.form_submit_button("Save cell notes")
             if edit:
                 try:
-                    if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                    if not cells_cantilever_record(registry, cp) and ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
                         raise ValueError("Spring constant must be positive and finite.")
                     current = store.load_cell_info(cell)
                     if current is None:
                         raise ValueError("Could not read the current cell card; no changes saved.")
-                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn)
+                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn, **bio)
                     store.save_cell_info(current)
                     db_cards(refresh=True)
                     st.success("Cell notes saved.")
@@ -53325,11 +53591,15 @@ def cells_experiment_notebook(store):
             cell = st.text_input("Unique cell ID")
             name = st.text_input("Cell title (optional)")
             a, b = st.columns(2)
-            typ = a.text_input("Cell type")
+            typ = a.text_input("Cell type", value=record.get("default_cell_type", ""))
             condition = b.text_input("Condition / treatment")
             loading = st.selectbox("Type of Loading", LOADING_TYPES)
             ck = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
-            cp = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+            cp_options = cells_cantilever_options(registry, [record.get("probe", "")])
+            cp = b.selectbox("Cantilever / calibration ID", cp_options,
+                             index=cp_options.index(str(record.get("probe") or "")),
+                             format_func=lambda x: cells_cantilever_label(registry, x))
+            bio = cells_biology_inputs(record.get("biology_defaults") or {}, "nb9_add_bio_"+selected)
             cn = st.text_area("Cell observations and protocol", height=160)
             files = st.text_area("Planned files / recording details")
             add = st.form_submit_button("Add cell to experiment", type="primary")
@@ -53338,11 +53608,11 @@ def cells_experiment_notebook(store):
                 cell = cell.strip()
                 if not cell or onedrive_store.safe_name(cell) != cell:
                     raise ValueError("Enter a valid unique cell ID.")
-                if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                if not cells_cantilever_record(registry, cp) and ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
                     raise ValueError("Spring constant must be positive and finite.")
                 if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
                     raise ValueError("That cell ID already exists; choose a unique ID.")
-                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
+                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else ""), **bio))
                 db_cards(refresh=True)
                 st.rerun()
             except Exception as exc:
@@ -53422,6 +53692,9 @@ def cells_tab():
                 st.success("Indexes rebuilt.")
             except Exception as exc:
                 st.error(f"Repair did not complete: {exc}")
+    if s["cells_mode"] == CELLS_MODES[3]:
+        cells_cantilever_registry(store)
+        return
     if s["cells_mode"] == CELLS_MODES[2]:
         cells_experiment_notebook(store)
         return
@@ -53453,19 +53726,20 @@ XC_EACH = ("Every analysis", "Each cell's mean", "Each cell's latest")
 XC_VIEWS = ("📦 By group", "📅 Over time", "🔗 Cell by cell",
             "✳️ Against another")
 # what the dots can be grouped by: (its name, its column in xc_frame)
+XC_BIOLOGY = tuple((label, "_" + field) for label, field in CELL_BIOLOGY_FIELDS.items())
 XC_GROUPS = (("Nothing (all together)", ""), ("Condition", "_condition"),
              ("🏷 Tag (before, after…)", "Tag"),
              ("Cell type", "_cell_type"), ("Sample", "_sample"),
              ("Cantilever", "_cantilever"), ("Spring constant k", "_k"),
              ("Date recorded", "_date"), ("Month recorded", "_month"),
-             ("Cell", "cell"), ("Analysed by", "_by"))
+             ("Cell", "cell"), ("Analysed by", "_by"), *XC_BIOLOGY)
 # what the cells can be chosen by
 XC_FILTERS = (("Condition", "_condition"), ("🏷 Tag", "Tag"),
               ("Cell type", "_cell_type"),
               ("Sample", "_sample"), ("Cantilever", "_cantilever"),
-              ("Analysed by", "_by"))
+              ("Analysed by", "_by"), *XC_BIOLOGY)
 XC_CARD = ("_date", "_month", "_cantilever", "_k", "_cell_type", "_sample",
-           "_condition", "_by", "Tag")
+           "_condition", "_by", "Tag", *(col for _, col in XC_BIOLOGY))
 XC_META = {"item_id", "cell", "kind", "name", "analysed_by", "saved_at",
            "notes", "source", "file", "onedrive_path", "folder_url",
            "video_url", "date", "cell_type", "cell_id"}
@@ -53561,7 +53835,7 @@ def xc_frame(kind):
     for name, column in (("_date", "Date"), ("_cantilever", "Cantilever"),
                          ("_k", "k (N/m)"), ("_cell_type", "Cell type"),
                          ("_sample", "Sample"),
-                         ("_condition", "Condition")):
+                         ("_condition", "Condition"), *((col, label) for label, col in XC_BIOLOGY)):
         frame[name] = (xc_text(frame["cell"].map(card[column]))
                        if column in card else "")
     if kind == XC_FITTING:
