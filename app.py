@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 9}
+COMPANION_VERSIONS = {"onedrive_store": 10}
 
 
 def import_companion(name):
@@ -49672,9 +49672,9 @@ def cells_edit_table(table):
     st.caption(
         "**Cell** is the ID the whole record hangs on, so changing it "
         "renames the cell: its folder in OneDrive, every analysis, plot "
-        "and figure in it, and its fitted moduli all follow. An ID "
-        "another cell already uses is refused rather than quietly "
-        "merging the two.")
+        "and figure in it, and its fitted moduli all follow. To merge "
+        "two cells, type the ID you want to keep on the row you want to "
+        "merge away, then explicitly confirm the merge.")
     fields = set(getattr(store, "CELL_FIELDS", ()) or ()) if store else set()
     old_store = sorted({f for c, f in CELLS_EDITABLE.items()
                         if fields and f not in fields})
@@ -49692,7 +49692,9 @@ def cells_edit_table(table):
     # on whichever cell had moved into that position — renaming one cell
     # could rename another. Pressing save again wrote it. Bumping the key
     # makes a new, empty widget, which is the only way to clear it.
-    editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}"
+    import hashlib
+    identity = hashlib.sha256(json.dumps(before["Cell"].astype(str).tolist()).encode()).hexdigest()[:16]
+    editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}_{identity}"
     after = st.data_editor(
         before, hide_index=True, **STRETCH, key=editor_key,
         column_order=cells_library_order(before),
@@ -49702,7 +49704,7 @@ def cells_edit_table(table):
             "Cell": st.column_config.TextColumn(
                 help="The cell's ID. Typing a new one renames the cell "
                      "and moves everything saved under it. An ID "
-                     "already in use is refused."),
+                     "already in use requires explicit merge confirmation."),
             "Tags": st.column_config.TextColumn(
                 help="Anything you want to find them by later: "
                      "treated, discard, redo, paper figure 2…"),
@@ -49711,19 +49713,29 @@ def cells_edit_table(table):
             "k (N/m)": st.column_config.TextColumn(
                 help="Typed as text so an empty one stays empty.")})
     changed = cells_changes(before, after)
+    every = set(db_cells()) | set(before["Cell"].astype(str))
+    pairs = cells_edit_merge_pair(changed, every)
+    structural = any(c.get("rename") for c in changed)
+    multi = structural and len(changed) != 1
+    confirmed = None
+    if multi:
+        st.warning("Save ordinary metadata edits separately. Rename or merge one cell at a time to avoid ambiguous edits.")
+    elif pairs:
+        other, keep = pairs[0]
+        st.warning(f"Merge {other} into {keep}? The retained cell keeps its nonblank card fields; missing fields and notes come from the source. All files and analyses move, and name conflicts are preserved under distinct names.")
+        confirm_id = hashlib.sha256(json.dumps(changed, sort_keys=True).encode()).hexdigest()[:16]
+        if st.checkbox(f"Confirm merge into {keep}", key=f"cells_edit_confirm_{confirm_id}"):
+            confirmed = (other, keep)
     c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
     if changed:
-        c1.info(
-            f"✏️ {len(changed)} cell(s) changed: "
-            + ", ".join(sorted(c["cell"] for c in changed)[:8])
-            + ("…" if len(changed) > 8 else "")
-            + ". Nothing is written until you save.", icon="✏️")
+        c1.info(f"{len(changed)} cell(s) changed. Nothing is written until you save.")
     else:
         c1.caption("No change yet.")
-    if c2.button("💾 Save the changes", key="cellsb_editsave", **STRETCH,
-                 disabled=not changed or store is None,
+    if c2.button("🔗 Merge cells" if pairs else "💾 Save the changes",
+                 key="cellsb_editsave", **STRETCH,
+                 disabled=not changed or store is None or multi or bool(pairs and not confirmed),
                  type="primary" if changed else "secondary"):
-        cells_edit_save(store, changed)
+        cells_edit_save(store, changed, confirmed_pair=confirmed)
     if store is None:
         st.caption("Connect OneDrive (☁️ Database) to save changes.")
     note = s.pop("_cells_edit_note", None)
@@ -49844,92 +49856,147 @@ def cells_remember(store, what, cells, note=""):
     return got
 
 
-def cells_edit_save(store, changed):
-    """
-    Write the changed rows: each cell's card kept whole, with only the
-    edited fields replaced.
+def cells_edit_merge_pair(changed, every):
+    """Explicit merge proposal when an administrator types an existing ID."""
+    taken = {cells_id_key(c): str(c) for c in every}
+    pairs = []
+    for one in changed:
+        new = one.get("rename")
+        if new and cells_id_key(new) != cells_id_key(one["cell"]):
+            target = taken.get(cells_id_key(new))
+            if target:
+                pairs.append((str(one["cell"]), target))
+    return pairs
 
-    ``save_many_cells`` rewrites the index once for the lot. An
-    onedrive_store.py older than this app.py has not got it, so rather
-    than failing, each cell is written on its own — the same result,
-    one index rewrite per cell instead of one in total.
-    """
+
+def cells_require_merge_store(store):
+    require_admin()
+    if store is None:
+        raise RuntimeError("OneDrive is not connected.")
+    if getattr(onedrive_store, "STORE_VERSION", 0) < 10 or not hasattr(store, "merge_cells"):
+        raise RuntimeError("Upload the updated onedrive_store.py and reboot before merging or renaming cells.")
+
+
+def cells_after_merge(other, keep, got):
+    """Publish committed indexes without extra Graph reads or stale grid edits."""
     s = st.session_state
+    folder = str(got.get("folder") or onedrive_store.safe_name(other))
+    s["_db_merged_away"] = sorted(set(s.get("_db_merged_away") or ()) | {folder})
+    holder = od_holder()
+    if holder is not None:
+        holder["merged_away"] = sorted(set(holder.get("merged_away") or ()) | {folder})
+    frames = (got.get("items_frame"), got.get("cards_frame"), got.get("fitted_frame"))
+    if all(frame is not None for frame in frames):
+        items, cards, fitted = frames
+        names = {n for n in s.get("_db_cells", []) if cells_id_key(n) != cells_id_key(other)}
+        names |= {str(n) for frame, col in ((items, "cell"), (cards, "cell"), (fitted, "cell_id"))
+                  for n in frame.get(col, pd.Series(dtype=str)).dropna() if str(n).strip()}
+        names.add(keep)
+        names = sorted(names, key=str.lower)
+        s.update(_db_items=items.copy(), _db_cards=cards.copy(), _cells_fitted=fitted.copy(), _db_cells=names)
+        s.pop("_db_read_error", None)
+        if holder is not None:
+            holder.update(items=items.copy(), cards=cards.copy(), cells=names,
+                          read_at=time.time(), cards_at=time.time())
+    else:
+        # No guess about committed data if an older caller lacks snapshots.
+        db_items_stale()
+        s["_db_cards"] = None
+        s.pop("_cells_fitted", None)
+        if holder is not None:
+            holder["cards_at"] = 0
+    if cells_id_key(s.get("db_cell", "")) == cells_id_key(other):
+        s["db_cell"] = keep
+    for key in list(s.keys()):
+        if str(key).startswith("_opened_"):
+            ctx = s.get(key)
+            if isinstance(ctx, dict) and cells_id_key(ctx.get("cell", "")) == cells_id_key(other):
+                s.pop(key, None)   # don't save an edited analysis back to an obsolete folder
+        if str(key).startswith(("cellcard_", "_cells_files_")):
+            s.pop(key, None)
+    for key in ("_cells_catalog", "_db_pics", "_cells_figs", "_workspace_figures",
+                "_cells_localthumb", "_cells_picbytes", "_cells_url",
+                "_cells_video_preview", "_cells_video_tables",
+                "_cells_merge_pair", "_cells_retry_merge", "_cells_merge_report",
+                "_afm_bulk_pending"):
+        s.pop(key, None)
+    for key in ("_cells_editor_ver", "_afm_grid_generation", "_cells_merge_selection_ver"):
+        s[key] = int(s.get(key, 0) or 0) + 1
+    db_touch()
+
+
+def cells_merge_failure(other, keep, exc, *, rename=False, source_edits=None):
+    """Keep an explicit retry target, even when the cell list changed."""
+    s = st.session_state
+    s["_cells_retry_merge"] = dict(other=other, keep=keep, rename=rename,
+                                   source_edits=dict(source_edits or {}), error=str(exc))
+    s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
+    s["_cells_merge_selection_ver"] = int(s.get("_cells_merge_selection_ver", 0) or 0) + 1
+    s.pop("_cells_catalog", None)
+    db_items_stale()
+    s["_db_cards"] = None
+    s.pop("_cells_fitted", None)
+    holder = od_holder()
+    if holder is not None:
+        holder["cards_at"] = 0
+    db_touch()
+
+
+def cells_edit_save(store, changed, confirmed_pair=None):
+    """One structural edit at a time; normal metadata edits remain batched."""
+    s = st.session_state
+    active = None
     try:
-        # what they all said before, first of all: a rename cannot be
-        # typed back from memory once the old ID is gone
-        cells_remember(
-            store, "rename" if any(c.get("rename") for c in changed)
-            else "edit",
-            [c["cell"] for c in changed] + [c["rename"] for c in changed
-                                            if c.get("rename")],
-            note=", ".join(sorted(c["cell"] for c in changed)[:6]))
-        # the renames first: a renamed row's card is written by the move
-        # itself, and its later field edits have to land on the new ID.
-        cards_now = db_cards()
-        every = (cards_now["cell"].astype(str).tolist()
-                 if cards_now is not None
-                 and not getattr(cards_now, "empty", True)
-                 and "cell" in cards_now else [])
-        problems = cells_rename_problems(changed, every)
-        renamed = []
-        for one in changed:
-            if not one.get("rename") or one["cell"] in problems:
-                continue
-            if not hasattr(store, "merge_cells"):
-                problems[one["cell"]] = (
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive: upload the latest one in GitHub beside "
-                    "app.py and reboot the app")
-                continue
-            got = store.merge_cells(one["cell"], one["rename"]) or {}
-            one["now"] = one["rename"]
-            one["card"] = dict(got.get("card") or {})
-            renamed.append(f"{one['cell']} → {one['rename']}")
-        cards = []
-        for one in changed:
-            if one["cell"] in problems:
-                continue
-            if one.get("now") and not one["edits"]:
-                continue          # the move already wrote this card
-            card = dict(one.get("card") or db_card(one["cell"]) or {})
-            card["cell"] = one.get("now") or one["cell"]
-            card.update(one["edits"])
-            cards.append(card)
-        if not cards:
-            n, slow = 0, ""
-        elif hasattr(store, "save_many_cells"):
-            n = store.save_many_cells(cards)
-            slow = ""
+        require_admin()
+        if store is None:
+            raise RuntimeError("OneDrive is not connected.")
+        # Read actual IDs on Save, not a stale card-only snapshot. Folder
+        # checks in the store are definitive too.
+        every = store.cell_names()
+        pairs = cells_edit_merge_pair(changed, every)
+        structural = [c for c in changed if c.get("rename")]
+        if structural:
+            cells_require_merge_store(store)
+            if len(changed) != 1 or len(structural) != 1:
+                raise RuntimeError("Save ordinary card edits separately, then rename or merge one cell at a time.")
+            one = structural[0]
+            old = str(one["cell"])
+            if pairs:
+                pair = pairs[0]
+                if confirmed_pair != pair:
+                    raise RuntimeError(f"{pair[1]} already exists. Explicitly confirm merging the two IDs.")
+                keep = pair[1]
+                rename = False
+            else:
+                problems = cells_rename_problems(changed, every)
+                if problems:
+                    raise RuntimeError(next(iter(problems.values())))
+                keep = one["rename"]
+                rename = True
+            active = (old, keep, rename, one["edits"])
+            # Optional backup never substitutes for the persisted move plan.
+            cells_remember(store, "rename" if rename else "merge", [old, keep], note=f"{old} → {keep}")
+            with st.status(f"{'Renaming' if rename else 'Merging'} {old} → {keep}", expanded=True) as box:
+                got = store.merge_cells(old, keep, progress=lambda text: box.update(label=text),
+                    rename=rename, require_existing=not rename, source_edits=one["edits"])
+            cells_after_merge(old, keep, got)
+            s["_cells_edit_note"] = (f"✅ {old} {'renamed to' if rename else 'merged into'} {keep}. "
+                                    "Files and saved analyses follow the retained ID.")
         else:
-            for card in cards:
-                store.save_cell_info(card)
-            n = len(cards)
-            slow = (" (one at a time: update onedrive_store.py to save "
-                    "them in one go)")
-        db_cards(refresh=True)
-        st.session_state.pop("_cells_catalog", None)
-        lost = cells_edit_lost(
-            store, [c for c in changed if c["cell"] not in problems])
-        done = []
-        if renamed:
-            done.append(f"{len(renamed)} renamed ({', '.join(renamed[:4])}"
-                        + ("…" if len(renamed) > 4 else "") + ")")
-        if n:
-            done.append(f"{n} card(s) saved{slow}")
-        if done:
-            # something was written, so the rows may be in a new order:
-            # start the grid empty rather than replay the old typing
+            cells_remember(store, "edit", [c["cell"] for c in changed])
+            cards = [dict(cell=one["cell"], **one["edits"]) for one in changed]
+            n = store.save_many_cells(cards)
             s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
-        s["_cells_edit_note"] = (
-            ("✅ " + ", ".join(done) + ". The list below is as it now "
-             "stands." if done else "Nothing was written.")
-            + lost
-            + ("".join(f"  \n⚠ **{cell}** was left as it was: {why}."
-                       for cell, why in sorted(problems.items()))))
+            db_cards(refresh=True)
+            s.pop("_cells_catalog", None)
+            s["_cells_edit_note"] = f"✅ {n} card(s) saved." + cells_edit_lost(store, changed)
     except Exception as exc:
+        if active:
+            old, keep, rename, edits = active
+            cells_merge_failure(old, keep, exc, rename=rename, source_edits=edits)
         s["_cells_edit_note"] = f"⚠ Could not save: {exc}"
-    app_rerun_here()
+    # A full rerun updates all dependent cell pickers and clears stale editor rows.
+    st.rerun()
 
 
 def cells_edit_lost(store, changed):
@@ -50040,6 +50107,9 @@ def cells_catalog():
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
         fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
+        for row in ordered.to_dict("records"):
+            if str(row.get("onedrive_path") or "").rstrip("/").rsplit("/", 1)[-1].casefold() == cells_id_key(row["cell_id"]):
+                fit_map[str(row["cell_id"])] = row
     rows = []
     grouped = ({str(k): v for k, v in items.groupby(items["cell"].astype(str), sort=False)}
                if items is not None and not items.empty and "cell" in items else {})
@@ -50352,7 +50422,6 @@ def cells_gallery(catalog):
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     if is_admin():
         cells_merge_two(catalog)
-        cells_merge_report_box()
         cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
@@ -51638,152 +51707,65 @@ def cells_twins(cell, every):
             if str(c) != str(cell) and cells_same_cell(c) == mine]
 
 
-def cells_merge_run(other, keep):
-    """
-    The merge itself, in the page, saying where it has got to.
-
-    It used to happen inside the button's click handler, which cannot
-    draw: the page simply sat there for as long as it took and then
-    came back changed, or not, with no way to tell which part had run.
-    Here each step is written out as it finishes and the box turns
-    green when there is nothing left over.
-    """
+def cells_merge_run(other, keep, *, rename=False, source_edits=None):
+    """Use only the resumable store operation; never retry a TypeError blindly."""
     s = st.session_state
     s.pop("_cells_merge_go", None)
     s.pop("_cells_merge_open", None)
     s.pop("_cells_merge_report", None)
     store = cell_store()
     try:
-        with st.status(f"Merging {other} into {keep}…", expanded=True) as box:
+        cells_require_merge_store(store)
+        with st.status(f"{'Renaming' if rename else 'Merging'} {other} → {keep}…", expanded=True) as box:
             def say(text):
                 box.update(label=f"{other} → {keep}: {text}")
-                st.write(f"• {text}")
-
-            if store is None:
-                raise RuntimeError("OneDrive is not connected.")
-            if not hasattr(store, "merge_cells"):
-                raise RuntimeError(
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive. Upload the latest one beside app.py "
-                    "and reboot the app (⋮ → Reboot)")
-
-            say("keeping both cards as they are, so this can be undone")
-            cells_remember(store, "merge", [other, keep],
+            cells_remember(store, "rename" if rename else "merge", [other, keep],
                            note=f"{other} into {keep}")
-            try:
-                got = store.merge_cells(other, keep, progress=say) or {}
-            except TypeError:
-                # an onedrive_store.py from before progress was added
-                say("merging (this copy cannot report its progress)")
-                got = store.merge_cells(other, keep) or {}
-
-            folder = str(got.get("folder")
-                         or onedrive_store.safe_name(other))
-            s["_db_merged_away"] = sorted(
-                set(s.get("_db_merged_away") or ()) | {folder})
-            holder = od_holder()
-            if holder is not None:
-                holder["merged_away"] = sorted(
-                    set(holder.get("merged_away") or ()) | {folder})
-
-            left = []
-            if afm_merge_check is not None:
-                say("checking it against OneDrive")
-                report = afm_merge_check.inspect(store, other, keep)
-                left = report.get("left") or []
-                for good, line in report.get("lines", []):
-                    if good is not True:
-                        st.write(("⚠️ " if good is False else "• ") + line)
-            say("reading the cells again")
-            cells_read_again()
-
-            moved = int(got.get("moved", 0) or 0)
-            summary = (f"{moved} folder(s) and file(s) moved over"
-                       + (f", {len(got['renamed'])} renamed where the name "
-                          "was taken" if got.get("renamed") else ""))
-            if left:
-                box.update(
-                    label=f"⚠️ {other} → {keep} did not finish",
-                    state="error", expanded=True)
-                s["_cells_merge_report"] = dict(
-                    afm_merge_check.inspect(store, other, keep),
-                    pair=(other, keep))
-            else:
-                box.update(
-                    label=f"✅ {other} is part of {keep} now · {summary}",
-                    state="complete", expanded=False)
-                s["_cells_note"] = (
-                    f"✅ {other} is part of {keep} now: {summary}. Its "
-                    "folder is in OneDrive's recycle bin, and ↩️ Recent "
-                    "changes puts the cards back.")
+            got = store.merge_cells(other, keep, progress=say, rename=rename,
+                require_existing=not rename, source_edits=source_edits)
+            cells_after_merge(other, keep, got)
+            summary = f"{got.get('planned', got.get('moved', 0))} file/folder moves verified"
+            if got.get("renamed"):
+                summary += f"; {len(got['renamed'])} names changed to avoid collisions"
+            box.update(label=f"✅ {keep}: {summary}", state="complete", expanded=False)
+            s["_cells_note"] = f"✅ {other} {'renamed to' if rename else 'merged into'} {keep}. {summary}."
+            if got.get("fit_archive"):
+                s["_cells_note"] += " A second legacy fitted record is retained in " + got["fit_archive"].rsplit("/",1)[-1] + "."
     except Exception as exc:
-        note = f"⚠️ Could not merge them: {exc}"
-        if "410" in str(exc) and od_store_gap():
-            note += ("  \n**This one is already fixed.** The "
-                     "onedrive_store.py loaded reads 410 as a failure "
-                     "rather than as “already gone”, which is exactly "
-                     "what a folder recycled by an earlier attempt "
-                     "answers. Upload the newest onedrive_store.py into "
-                     "GitHub beside app.py, on the same branch, then "
-                     "reboot the app (⋮ at the top right → Reboot).")
-        s["_cells_note"] = note
-    app_rerun_here()
+        cells_merge_failure(other, keep, exc, rename=rename, source_edits=source_edits)
+        s["_cells_note"] = f"⚠️ Merge or rename paused: {exc}"
+    st.rerun()
 
 
 def cells_merge_pending(only=None):
-    """
-    Run the merge the button asked for, if there is one.
-
-    There used to be a second button here: press merge, then answer
-    "yes, merge them". One thing the person had decided, asked twice.
-    What that question said is worth knowing, so it is said beside the
-    button instead, before it is pressed, rather than after. The merge
-    itself still happens here and not in the click handler, because a
-    click handler cannot draw and this one has a status box to show.
-    """
     going = st.session_state.get("_cells_merge_go")
+    if going and not is_admin():
+        st.session_state.pop("_cells_merge_go", None)
+        return
     if going and (only is None or going[1] == only):
         cells_merge_run(*going)
 
 
 def cells_merge_report_box():
-    """What the last merge actually did, read back from OneDrive."""
-    s = st.session_state
-    got = s.get("_cells_merge_report")
-    if not got:
+    """The exact failed pair can be retried even after filters or rows change."""
+    if not is_admin():
         return
-    other, keep = got.get("pair", ("", ""))
+    s = st.session_state
+    pending = s.get("_cells_retry_merge")
+    if not pending:
+        return
     with st.container(border=True):
-        if got.get("done"):
-            st.success(f"Checked against OneDrive: {other} is merged into "
-                       f"{keep}, and nothing is left over.", icon="✅")
-        elif got.get("done") is None:
-            st.warning(f"{other} → {keep}: the merge could not be checked.",
-                       icon="⚠️")
-        else:
-            st.error(f"{other} → {keep} did not finish. What is left is "
-                     "below; **Finish it** does the rest.", icon="⚠️")
-        for good, line in got.get("lines", []):
-            st.caption(("✅ " if good else "⚠️ " if good is False else "• ")
-                       + line)
+        st.warning(f"Unfinished operation: {pending['other']} → {pending['keep']}")
+        st.caption(pending.get("error", ""))
+        st.caption("Retry the same pair once OneDrive is available. The saved move plan prevents overwriting existing files. Do not edit or delete either cell while finishing.")
         b1, b2 = st.columns(2)
-        if not got.get("done") and b1.button(
-                "🔧 Finish it", key="cellsb_mergefinish", type="primary",
-                **STRETCH):
-            store = cell_store()
-            n, said = afm_merge_check.finish(store, other, keep)
-            s["_cells_note"] = ("✅ " if n else "ℹ️ ") + said
-            try:
-                s["_cells_merge_report"] = dict(
-                    afm_merge_check.inspect(store, other, keep),
-                    pair=(other, keep))
-            except Exception:
-                s.pop("_cells_merge_report", None)
-            cells_read_again()
-            app_rerun_here()
-        if b2.button("Hide this", key="cellsb_mergehide", **STRETCH):
-            s.pop("_cells_merge_report", None)
-            app_rerun_here()
+        if b1.button("Resume merge / rename", key="cellsb_mergefinish", type="primary", **STRETCH):
+            cells_merge_run(pending["other"], pending["keep"],
+                            rename=pending.get("rename", False),
+                            source_edits=pending.get("source_edits"))
+        if b2.button("Hide reminder", key="cellsb_mergehide", **STRETCH):
+            s.pop("_cells_retry_merge", None)
+            st.rerun()
 
 
 def cells_history_box():
@@ -51829,68 +51811,38 @@ def cells_history_box():
 
 
 def cells_rename_one(old):
-    """
-    ✏️ One cell's ID and its name, changed together.
-
-    The two boxes are read here rather than passed in: a button's args
-    are fixed when the button is drawn, which is before the typing, so
-    passing them would have renamed it to whatever was in the boxes on
-    the run before.
-
-    The ID is the folder everything hangs on, so changing it is the same
-    move merge uses: into a free ID, which renames rather than merges.
-    An ID another cell holds is refused, because that would be a merge
-    and nobody types one of those by accident.
-    """
+    """Callback: rename into a free ID or save only its display name."""
     s = st.session_state
     old = str(old).strip()
     new_id = str(s.get(f"cellsr_id_{old}", old) or "").strip()
     new_name = str(s.get(f"cellsr_name_{old}", "") or "").strip()
+    active = False
     try:
+        require_admin()
         store = cell_store()
         if store is None:
-            raise RuntimeError("OneDrive is not connected")
-        moving = new_id and cells_id_key(new_id) != cells_id_key(old)
-        if moving:
-            taken = {cells_id_key(c): str(c) for c in db_cells()
-                     if str(c).strip() != old}
-            clash = taken.get(cells_id_key(new_id))
-            if clash:
-                s["_cells_note"] = (
-                    f"⚠️ {clash} already uses that ID, so {old} was left "
-                    "as it was. Tick both and merge them if that is what "
-                    "you meant.")
-                return
-            if not hasattr(store, "merge_cells"):
-                raise RuntimeError(
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive. Upload the latest one beside app.py")
-        cells_remember(store, "rename", [old, new_id] if moving else [old],
-                       note=f"{old} → {new_id}" if moving else old)
-        now = old
-        if moving:
-            got = store.merge_cells(old, new_id) or {}
-            folder = str(got.get("folder")
-                         or onedrive_store.safe_name(old))
-            s["_db_merged_away"] = sorted(
-                set(s.get("_db_merged_away") or ()) | {folder})
-            holder = od_holder()
-            if holder is not None:
-                holder["merged_away"] = sorted(
-                    set(holder.get("merged_away") or ()) | {folder})
-            now = new_id
-        card = dict(db_card(now) or db_card(old) or {})
-        card["cell"] = now
-        card["name"] = str(new_name).strip()
-        store.save_cell_info(card)
-        s["_cells_note"] = (
-            (f"✅ {old} is {now} now" if moving else f"✅ {now} saved")
-            + (f", named “{card['name']}”" if card["name"] else "")
-            + ". ↩️ Recent changes puts it back."
-            + (" Its old folder is in OneDrive's recycle bin."
-               if moving else ""))
-        cells_read_again()
+            raise RuntimeError("OneDrive is not connected.")
+        if not new_id:
+            raise ValueError("The cell needs an ID.")
+        if new_id != old and cells_id_key(new_id) == cells_id_key(old):
+            raise ValueError("OneDrive treats these IDs as the same folder. Use a genuinely distinct ID.")
+        if cells_id_key(new_id) != cells_id_key(old):
+            cells_require_merge_store(store)
+            if any(cells_id_key(c) == cells_id_key(new_id) for c in store.cell_names()):
+                raise ValueError(f"{new_id} already exists. Select both cells and confirm Merge.")
+            active = True
+            cells_remember(store, "rename", [old, new_id], note=f"{old} → {new_id}")
+            got = store.merge_cells(old, new_id, rename=True, source_edits={"name": new_name})
+            cells_after_merge(old, new_id, got)
+            s["_cells_note"] = f"✅ {old} renamed to {new_id}."
+        else:
+            cells_remember(store, "edit", [old])
+            store.save_cell_info({"cell": old, "name": new_name})
+            cells_read_again()
+            s["_cells_note"] = f"✅ {old} saved."
     except Exception as exc:
+        if active:
+            cells_merge_failure(old, new_id, exc, rename=True, source_edits={"name": new_name})
         s["_cells_note"] = f"⚠️ Could not rename it: {exc}"
 
 
@@ -51931,8 +51883,11 @@ def cells_merge_two(catalog):
         picks = catalog[["Cell", "Name", "Analyses", "Saved", "Date"]].copy()
         picks.insert(1, "", ["👀" if str(c) in look else ""
                              for c in picks["Cell"]])
+        import hashlib
+        pick_id = hashlib.sha256(json.dumps(every).encode()).hexdigest()[:16]
+        pick_key = f"cellsm_pick_{s.get('_cells_merge_selection_ver', 0)}_{pick_id}"
         chosen = st.dataframe(
-            picks, hide_index=True, key="cellsm_pick", height=260,
+            picks, hide_index=True, key=pick_key, height=260,
             on_select="rerun", selection_mode="multi-row", **STRETCH,
             column_config={"": st.column_config.TextColumn(
                 width="small", help="Looks like another cell here.")})
@@ -51991,12 +51946,12 @@ def cells_merge_two(catalog):
                 f"**{other}** goes into **{keep}**: everything it holds "
                 f"moves over, and {other}'s own folder goes to OneDrive's "
                 "recycle bin, where it can be restored. Analyses keep "
-                "their names and settings, and ↩️ Recent changes puts "
-                "the cards back.")
-            k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
-                      type="primary", **STRETCH,
-                      on_click=lambda: s.update(
-                          _cells_merge_go=(other, keep)))
+                "their display names and settings. This is not a full file undo.")
+            confirmation = st.checkbox(f"Confirm keeping {keep} and merging {other}",
+                key="cellsm_confirm_" + hashlib.sha256(json.dumps([other, keep, s.get("_cells_merge_selection_ver", 0)]).encode()).hexdigest()[:16])
+            if k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
+                         type="primary", disabled=not confirmation, **STRETCH):
+                cells_merge_run(other, keep)
             for cell in (a, b):
                 row = catalog[catalog["Cell"].astype(str) == cell]
                 if row.empty:
@@ -52044,14 +51999,12 @@ def cells_merge_box(cell, every):
                      format_func=lambda c: f"{c} (looks like the same cell)"
                      if c in twins else c)
         other = str(s.get(key) or "")
-        m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
-                  type="primary",
-                  on_click=lambda: s.update(_cells_merge_go=(other, cell)),
-                  disabled=not other,
-                  help=f"Everything in it moves into {cell} and its own "
-                       "folder goes to OneDrive's recycle bin, where it "
-                       "can be restored. ↩️ Recent changes puts the cards "
-                       "back.")
+        import hashlib
+        confirm = st.checkbox(f"Confirm merging {other} into {cell}",
+            key="cellsmb_confirm_" + hashlib.sha256(json.dumps([other, cell, s.get("_cells_merge_selection_ver", 0)]).encode()).hexdigest()[:16])
+        if m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
+                     type="primary", disabled=not other or not confirm):
+            cells_merge_run(other, cell)
         catalog = cells_catalog()
         his = catalog[catalog["Cell"] == other]
         if not his.empty:
@@ -53377,6 +53330,8 @@ def cells_tab():
         (st.success if note.startswith("✅") else st.warning)(note)
     od_old_store_note("a cell's own name, merging two cells and the "
                       "figures' tags")
+    if is_admin():
+        cells_merge_report_box()
     db_warm()
     db_items()
     db_cards()

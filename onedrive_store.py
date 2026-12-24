@@ -240,7 +240,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 8
+STORE_VERSION = 10
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -277,10 +277,22 @@ _OPENER = urllib.request.build_opener(_NoTokenElsewhere)
 
 
 def _missing(exc):
-    """Whether an error means the file is not there (not that it could not
-    be read)."""
+    """
+    Whether an error means the file is not there (not that it could not
+    be read).
+
+    410 Gone counts. Graph answers 404 for something that never
+    existed and 410 for something that existed and has been deleted —
+    a folder just recycled, an item moved out from under a path. Every
+    place here that says "if it is not there, that is fine" was reading
+    only the 404, so the 410 came back out as a failure: merging a pair
+    whose folder had already gone stopped with "OneDrive said 410:
+    Access to the target resource is no longer available" instead of
+    carrying on, and the same for deleting and for reading a card.
+    """
     text = str(exc).lower()
-    return "404" in text or "not found" in text or "itemnotfound" in text
+    return ("404" in text or "410" in text or "not found" in text
+            or "itemnotfound" in text or "no longer available" in text)
 
 
 # Graph answers 429 while it is throttling, and 500, 502, 503 or 504
@@ -604,11 +616,13 @@ class OneDriveStore:
         if path in known:
             return path
         try:
-            _request("GET", self._by_path(path), token=self.token())
+            info = _request("GET", self._by_path(path), token=self.token())
+            if "file" in info:
+                raise OneDriveError(f"A file blocks folder {path}.")
             known.add(path)
             return path
         except OneDriveError as exc:
-            if "404" not in str(exc) and "not found" not in str(exc).lower():
+            if not _missing(exc):
                 raise OneDriveError(f"{exc} (looking for the folder {path})"
                                     ) from exc
         parent = self._by_path(parent_path)
@@ -619,7 +633,11 @@ class OneDriveStore:
             self._make_folder(f"{parent}:/children" if parent_path
                               else f"{parent}/children", name)
         except OneDriveError as exc:
-            raise OneDriveError(f"{exc} (making the folder {path})") from exc
+            if "409" not in str(exc) and "namealreadyexists" not in str(exc).lower():
+                raise OneDriveError(f"{exc} (making the folder {path})") from exc
+            existing = _request("GET", self._by_path(path), token=self.token())
+            if "file" in existing:
+                raise OneDriveError(f"A file blocks folder {path}.") from exc
         known.add(path)
         return path
 
@@ -631,7 +649,7 @@ class OneDriveStore:
                 {
                     "name": name,
                     "folder": {},
-                    "@microsoft.graph.conflictBehavior": "replace",
+                    "@microsoft.graph.conflictBehavior": "fail",
                 }
             ).encode(),
             headers={"Content-Type": "application/json"},
@@ -675,8 +693,8 @@ class OneDriveStore:
         frame = self.load_cells_index()
         if frame is None or frame.empty or "cell" not in frame:
             return False
-        keep = frame[frame["cell"].astype(str).map(safe_name)
-                     != safe_name(cell)]
+        keep = frame[frame["cell"].astype(str).map(lambda x: safe_name(x).casefold())
+                     != safe_name(cell).casefold()]
         if len(keep) == len(frame):
             return False
         self.upload(self.ensure_folder(self.root_folder), self.CELLS_INDEX,
@@ -724,7 +742,7 @@ class OneDriveStore:
                 try:
                     return plain()
                 except OneDriveError as exc:
-                    if "410" in str(exc) or "404" in str(exc):
+                    if _missing(exc):
                         return again()
                     raise
             try:
@@ -799,6 +817,11 @@ class OneDriveStore:
 
     def save_cell(self, record, curve_csv=None, thumbnail_png=None,
                   video_bytes=None, video_name="video.mp4"):
+        with _ITEMS_WRITE_LOCK:
+            return self._save_cell_locked(record, curve_csv, thumbnail_png, video_bytes, video_name)
+
+    def _save_cell_locked(self, record, curve_csv=None, thumbnail_png=None,
+                          video_bytes=None, video_name="video.mp4"):
         """
         Write one cell's folder, then add it to the index.
 
@@ -877,7 +900,7 @@ class OneDriveStore:
 
         try:
             text = self._download(self._index_path()).decode("utf-8")
-            return pd.read_csv(io.StringIO(text))
+            return pd.read_csv(io.StringIO(text), dtype={"cell_id": str})
         except OneDriveError as exc:
             if not _missing(exc):
                 raise
@@ -886,6 +909,10 @@ class OneDriveStore:
             return pd.DataFrame(columns=self.index_columns())
 
     def append_to_index(self, record):
+        with _ITEMS_WRITE_LOCK:
+            return self._append_to_index_locked(record)
+
+    def _append_to_index_locked(self, record):
         """Add or replace one row, keeping the newest save of each cell."""
         import pandas as pd
 
@@ -1087,7 +1114,7 @@ class OneDriveStore:
                     "series": "Series", "beats": "Beat analysis",
                     "fourier": "Fourier", "force": "Force curve",
                     "across": "Across cells", "figure": "Figures"}
-    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "tag",
+    ITEMS_FIRST = ["item_id", "cell", "kind", "name", "of_item", "of_name", "tag",
                    "analysed_by", "saved_at", "notes", "window", "source",
                    "file"]
     ITEMS_LAST = ["onedrive_path", "folder_url"]
@@ -1124,6 +1151,10 @@ class OneDriveStore:
                 f"{safe_name(item_id)}")
 
     def save_item(self, record, files):
+        with _ITEMS_WRITE_LOCK:
+            return self._save_item_locked(record, files)
+
+    def _save_item_locked(self, record, files):
         if not AFM_ACCESS_CONTROL:
             return self._save_item_impl(record, files)
         from afm_permissions import is_admin, analysis_write
@@ -1232,139 +1263,504 @@ class OneDriveStore:
             seen.discard(known)
         return answer
 
-    def _merge_into(self, source, target, cell, counts, items=False):
-        """
-        Everything inside the folder ``source`` moved into ``target``: a
-        name free there is moved as it stands (one request, a whole
-        analysis's folder included), a folder in both is merged folder by
-        folder, and anything whose name is taken lands as
-        "name (from <cell>)". ``items`` marks a folder of analyses, whose
-        folders are each one analysis and so are never merged into each
-        other.
-        """
-        kinds = set(self.ITEM_FOLDERS.values())
-        taken = {e["name"] for e in self._children(target)}
-        for entry in self._children(source):
-            name = entry["name"]
-            if name == "cell.json":
-                continue                     # the cards are merged below
-            if name not in taken:
-                self.move_item(f"{source}/{name}", target)
-                taken.add(name)
-                counts["moved"] += 1
-            elif "folder" in entry and not items:
-                self._merge_into(f"{source}/{name}",
-                                 self.ensure_folder(name, target), cell,
-                                 counts, items=name in kinds)
-            else:
-                stem, dot, ext = name.rpartition(".")
-                new = (f"{stem} (from {plain_name(cell)}){dot}{ext}" if dot
-                       else f"{name} (from {plain_name(cell)})")
-                self.move_item(f"{source}/{name}", target, name=new)
-                taken.add(new)
-                counts["moved"] += 1
-                counts["renamed"].append(new)
+    # A small, durable plan stays in the source until all records/indexes
+    # are written. Re-running the same pair resumes the same paths.
+    MERGE_PLAN = "_afm_merge_pending.json"
 
-    def merge_cells(self, cell, into):
-        """
-        One cell emptied into another: every analysis, plot and figure,
-        every raw file and picture moved over (OneDrive moves them where
-        they stand), the other's card filled in from this one wherever it
-        was blank and their notes joined, this cell's folder sent to
-        OneDrive's recycle bin, and the lists of analyses, cells and
-        fitted moduli written again. -> what moved and the card kept.
-        """
-        cell, into = str(cell or "").strip(), str(into or "").strip()
-        if not cell or not into:
-            raise OneDriveError("Name both cells.")
-        if safe_name(cell) == safe_name(into):
-            raise OneDriveError("That is the same cell.")
-        source = f"{self.cells_folder()}/{safe_name(cell)}"
+    def _merge_exists(self, path):
         try:
-            _request("GET", self._by_path(source), token=self.token())
+            return _request("GET", self._by_path(path), token=self.token())
         except OneDriveError as exc:
             if _missing(exc):
-                raise OneDriveError(f"{cell} has no folder in OneDrive "
-                                    "to merge.") from exc
+                return None
             raise
-        target = self.cell_folder(into)
-        counts = {"moved": 0, "renamed": [], "items": 0}
-        self._merge_into(source, target, cell, counts)
-        # every analysis moved over belongs to the other cell now
-        for where in sorted(set(self.ITEM_FOLDERS.values())):
-            base = f"{target}/{where}"
+
+    def _merge_json(self, path):
+        try:
+            value = json.loads(self._download(path).decode("utf-8"))
+        except OneDriveError as exc:
+            if _missing(exc):
+                return None
+            raise
+        if not isinstance(value, dict):
+            raise OneDriveError(f"Invalid JSON record: {path}")
+        return value
+
+    @staticmethod
+    def _merge_key(value):
+        return safe_name(str(value)).casefold()
+
+    def _merge_card(self, cell, frame, path):
+        # Old cards sometimes exist only in the CSV. Prefer the actual card
+        # (including intentionally blank values), use CSV for missing fields.
+        rows = frame[frame["cell"].astype(str).map(self._merge_key)
+                     == self._merge_key(cell)] if "cell" in frame else frame.iloc[:0]
+        indexed = rows.iloc[-1].to_dict() if not rows.empty else {}
+        actual = self._merge_json(f"{path}/cell.json") or {}
+        return dict(indexed, **actual)
+
+    def _merge_buckets(self):
+        mapping = dict(self.ITEM_FOLDERS)
+        for kind in ("force_motion", "value", "test", "data"):
+            mapping.setdefault(kind, safe_name(kind))
+        return {name.casefold(): kind for kind, folder in mapping.items()
+                for name in (kind, folder)}, mapping
+
+    @staticmethod
+    def _merge_new_name(name, cell, taken, is_folder=False, analysis=False):
+        # Graph names are case insensitive. Never choose the same suffix
+        # twice; filenames with a dot in a folder name are not extensions.
+        if name.casefold() not in taken:
+            return name
+        import os
+        stem, ext = (name, "") if is_folder else os.path.splitext(name)
+        suffix = (f" from {plain_name(cell)[:55]}" if analysis else
+                  f" (from {plain_name(cell)[:55]})")
+        n = 1
+        while True:
+            tail = suffix + (f" {n}" if n > 1 else "") + ext
+            candidate = (plain_name if analysis else safe_name)(stem[:max(1, 240-len(tail))] + tail)
+            if candidate.casefold() not in taken:
+                return candidate
+            n += 1
+
+    def _merge_plan(self, source, target, cell):
+        """Plan only the two cells, with collision-free destination paths."""
+        buckets, canonical = self._merge_buckets()
+        moves = []
+        root_source = self._children(source)
+        root_target = self._children(target)
+        source_by = {e["name"].casefold(): e for e in root_source}
+        target_by = {e["name"].casefold(): e for e in root_target}
+        legacy = self._merge_json(f"{source}/record.json") if "record.json" in source_by else None
+        fit_files = set()
+        archive = None
+        if legacy is not None:
+            fit_files = {"record.json", "curve.csv", "thumbnail.png"}
+            for field in ("video_path", "thumbnail_path"):
+                val = str(legacy.get(field) or "")
+                if val.startswith(source + "/"):
+                    fit_files.add(val[len(source)+1:].casefold())
+            fit_files &= set(source_by)
+            if any(k in target_by for k in fit_files):
+                # Keep the old fitted curve and record together. Do not
+                # scatter them as separately renamed root files.
+                archive_name = self._merge_new_name("Merged fit", cell, set(target_by), True)
+                if archive_name == "Merged fit":
+                    archive_name = self._merge_new_name(
+                        f"Merged fit (from {plain_name(cell)[:55]})", cell, set(target_by), True)
+                archive = f"{target}/{archive_name}"
+                self.ensure_folder(archive_name, target)
+                target_by[archive_name.casefold()] = {"name": archive_name, "folder": {}}
+
+        def add(src, dst, entry):
+            moves.append({"source": src, "target": dst, "id": entry.get("id"),
+                          "folder": "folder" in entry})
+
+        def plan_dir(src, dst, inside_items=False):
+            dest = {e["name"].casefold(): e for e in self._children(dst)}
+            for entry in self._children(src):
+                name, folder = entry["name"], "folder" in entry
+                old = dest.get(name.casefold())
+                if old and folder and "folder" in old and not inside_items:
+                    plan_dir(f"{src}/{name}", f"{dst}/{old['name']}")
+                else:
+                    new = self._merge_new_name(name, cell, set(dest), folder)
+                    add(f"{src}/{name}", f"{dst}/{new}", entry)
+                    dest[new.casefold()] = dict(entry, name=new)
+
+        # Plan files first, and group analysis containers by kind. Legacy
+        # plain kind folders and modern names belong to the same kind.
+        source_groups = {}
+        for entry in root_source:
+            name, low, folder = entry["name"], entry["name"].casefold(), "folder" in entry
+            if low in ("cell.json", self.MERGE_PLAN.casefold()):
+                if folder:
+                    raise OneDriveError(f"Unexpected folder named {name}; resolve it before merging.")
+                continue
+            if archive and low in fit_files:
+                add(f"{source}/{name}", f"{archive}/{name}", entry)
+                continue
+            if folder and low in buckets:
+                source_groups.setdefault(buckets[low], []).append(entry)
+                continue
+            old = target_by.get(low)
+            if old and folder and "folder" in old:
+                plan_dir(f"{source}/{name}", f"{target}/{old['name']}")
+            else:
+                # If a standard raw/picture container is blocked by a file,
+                # stop rather than silently making its contents invisible.
+                if old and folder and low in ("files", "pictures"):
+                    raise OneDriveError(f"{target}/{name} is blocked by a file; resolve that name before merging.")
+                new = self._merge_new_name(name, cell, set(target_by), folder)
+                add(f"{source}/{name}", f"{target}/{new}", entry)
+                target_by[new.casefold()] = dict(entry, name=new)
+        for kind, group in source_groups.items():
+            existing = [e for e in root_target if "folder" in e and
+                        buckets.get(e["name"].casefold()) == kind]
+            wanted = canonical[kind]
+            if not existing and len(group) == 1 and wanted.casefold() not in target_by:
+                entry = group[0]
+                add(f"{source}/{entry['name']}", f"{target}/{wanted}", entry)
+                target_by[wanted.casefold()] = dict(entry, name=wanted)
+                continue
+            if not existing:
+                if wanted.casefold() in target_by:
+                    raise OneDriveError(f"Analysis folder {wanted} is blocked by a file.")
+                self.ensure_folder(wanted, target)
+                existing = [{"name": wanted, "folder": {}}]
+            dest = next((e for e in existing if e["name"].casefold() == wanted.casefold()), existing[0])
+            base = f"{target}/{dest['name']}"
+            taken = {e["name"].casefold() for bucket in existing
+                     for e in self._children(f"{target}/{bucket['name']}")}
+            for group_entry in group:
+                src = f"{source}/{group_entry['name']}"
+                for entry in self._children(src):
+                    name = entry["name"]
+                    new = self._merge_new_name(name, cell, taken, "folder" in entry, analysis="folder" in entry)
+                    add(f"{src}/{name}", f"{base}/{new}", entry)
+                    taken.add(new.casefold())
+        return moves, archive
+
+    def _merge_apply_move(self, move):
+        """Validate both ends. A lost PATCH response must not duplicate data."""
+        src, dst = move["source"], move["target"]
+        parent, name = dst.rsplit("/", 1)
+        old_parent, old_name = src.rsplit("/", 1)
+        source = next((e for e in self._children(old_parent)
+                       if e["name"].casefold() == old_name.casefold()), None)
+        target = next((e for e in self._children(parent)
+                       if e["name"].casefold() == name.casefold()), None)
+        expected = move.get("id")
+        if source is None:
+            if target is not None and (not expected or target.get("id") == expected):
+                return False                  # already moved on a previous attempt
+            raise OneDriveError(f"Cannot verify moved file/folder {src} → {dst}. Leave both cells in place.")
+        if expected and source.get("id") != expected:
+            raise OneDriveError(f"The source {src} changed after the merge started.")
+        if target is not None:
+            raise OneDriveError(f"Destination {dst} is now occupied. No file was overwritten.")
+        self.move_item(src, parent, name=name)
+        return True
+
+    @staticmethod
+    def _merge_mapped_path(path, moves):
+        text = str(path or "")
+        for move in moves:
+            old = move["source"]
+            if text.casefold() == old.casefold() or text.casefold().startswith(old.casefold() + "/"):
+                return move["target"] + text[len(old):]
+        return text
+
+    def _merge_records(self, cell, into, source, target, moves):
+        """Read and fix item.json in the two-cell destination only.
+
+        Use the actual folder name as item_id, and replace stale links.
+        Remember the former identity so an interrupted index update can be
+        resumed without confusing a same-named target analysis.
+        """
+        buckets, _ = self._merge_buckets()
+        records = []
+        lookup = {}
+        physical = set()
+        for entry in self._children(target):
+            kind = buckets.get(entry["name"].casefold())
+            if not kind or "folder" not in entry:
+                continue
+            base = f"{target}/{entry['name']}"
             for item in self._children(base):
                 if "folder" not in item:
                     continue
                 folder = f"{base}/{item['name']}"
-                try:
-                    record = json.loads(
-                        self._download(f"{folder}/item.json").decode("utf-8"))
-                except Exception:
-                    continue
-                if str(record.get("cell") or "") == into:
-                    continue
-                record["cell"] = into
-                self.upload(folder, "item.json", json.dumps(record, indent=2))
-                counts["items"] += 1
-        # the cards: whatever the other cell has not got, and both notes
-        old = self.load_cell_info(cell) or {}
-        card = dict(self.load_cell_info(into) or {}, cell=into)
-        for field in self.CELL_FIELDS:
-            if field in ("cell", "updated_at", "notes"):
+                record = self._merge_json(f"{folder}/item.json")
+                if record is None:
+                    continue   # an incomplete/unindexed save; files are kept
+                current = dict(record)
+                key = (str(record.get("kind") or kind), item["name"].casefold())
+                if key in physical:
+                    raise OneDriveError(f"Two legacy analysis folders have the same ID: {key}. Resolve the ambiguity before finishing.")
+                physical.add(key)
+                # Recover identity from the durable move plan, including
+                # folders that moved wholesale. Old merges left old paths.
+                prior = str(record.get("onedrive_path") or "")
+                from_path = next((m["source"] + folder[len(m["target"]):]
+                    for m in moves if folder.casefold() == m["target"].casefold()
+                    or folder.casefold().startswith(m["target"].casefold() + "/")), "")
+                if from_path and from_path.casefold().startswith(source.casefold()+"/"):
+                    if self._merge_key((record.get("_afm_merge_origin") or {}).get("cell", "")) != self._merge_key(cell):
+                        record["_afm_merge_origin"] = {
+                            "cell": cell, "item_id": from_path.rsplit("/", 1)[-1],
+                            "path": from_path, "of_item": record.get("of_item", "")}
+                elif (prior.casefold().startswith(source.casefold()+"/") or
+                      self._merge_key(record.get("cell", "")) == self._merge_key(cell)):
+                    if self._merge_key((record.get("_afm_merge_origin") or {}).get("cell", "")) != self._merge_key(cell):
+                        record["_afm_merge_origin"] = {
+                            "cell": cell, "item_id": str(record.get("item_id") or item["name"]),
+                            "path": prior, "of_item": record.get("of_item", "")}
+                origin = record.get("_afm_merge_origin") or {}
+                if self._merge_key(origin.get("cell", "")) == self._merge_key(cell):
+                    lookup.setdefault(str(origin.get("item_id", "")).casefold(), []).append(record)
+                record.update(cell=into, kind=key[0], item_id=item["name"], onedrive_path=folder)
+                if current.get("onedrive_path") != folder or current.get("item_id") != item["name"] or current.get("cell") != into:
+                    # Read the URL from the actual moved folder; a transient
+                    # error should pause the merge instead of losing the link.
+                    info = self._merge_exists(folder)
+                    if info is None:
+                        raise OneDriveError(f"Moved analysis folder is not readable yet: {folder}")
+                    record["folder_url"] = info.get("webUrl") or ""
+                records.append((folder, current, record))
+        changed = 0
+        for folder, current, record in records:
+            origin = record.get("_afm_merge_origin") or {}
+            # A moved figure's parent may have acquired a new folder ID.
+            old_parent = str(origin.get("of_item", record.get("of_item")) or "").casefold()
+            if self._merge_key(origin.get("cell", "")) == self._merge_key(cell) and old_parent:
+                matches = [r for r in lookup.get(old_parent, []) if r.get("kind") != "figure"]
+                # Also match directly by the new id after an earlier retry.
+                if len(matches) == 1:
+                    record["of_item"] = matches[0]["item_id"]
+            if record != current:
+                self.upload(folder, "item.json", json.dumps(record, indent=2, default=str))
+                changed += 1
+        return records, changed
+
+    def _merge_index(self, cell, into, source, target, moves, records):
+        """Reconcile indexed rows with physical records; never silently drop a
+        source row whose file cannot be found, including old partial merges."""
+        import pandas as pd
+        frame = self.load_items_index()
+        if not frame.empty and not {"cell", "kind", "item_id"} <= set(frame):
+            raise OneDriveError("The saved-analysis index has missing columns. Back it up and repair before merging.")
+        def key(row):
+            return (str(row.get("kind") or ""), str(row.get("item_id") or "").casefold())
+        by_path = {folder.casefold(): rec for folder, _, rec in records}
+        by_key = {key(rec): rec for _, _, rec in records}
+        by_origin = {}
+        for _, _, rec in records:
+            origin = rec.get("_afm_merge_origin") or {}
+            if self._merge_key(origin.get("cell", "")) == self._merge_key(cell):
+                by_origin.setdefault((str(rec["kind"]), str(origin.get("item_id") or "").casefold()), []).append(rec)
+        kept, rebuilt, moved_rows = [], {}, 0
+        for row in frame.to_dict("records"):
+            row_key = self._merge_key(row.get("cell", ""))
+            if row_key not in {self._merge_key(cell), self._merge_key(into)}:
+                kept.append(row)
                 continue
-            if not str(card.get(field) or "").strip():
-                card[field] = old.get(field, "")
-        notes = [str(c.get("notes") or "").strip() for c in (card, old)]
-        if notes[1] and notes[1] not in notes[0]:
-            card["notes"] = "\n".join(n for n in notes if n)
-        self.save_cell_info(card)
-        # the emptied folder to the recycle bin, from where it can come back
-        try:
-            _request("DELETE", self._by_path(source), token=self.token())
-        except OneDriveError as exc:
-            if not _missing(exc):
-                raise
-        self.forget_folder(source)
-        # the fitted moduli follow the cell
-        try:
-            frame = self.load_index()
-            if not frame.empty and "cell_id" in frame.columns:
-                hit = frame["cell_id"].astype(str) == cell
-                if hit.any():
-                    frame.loc[hit, "cell_id"] = into
-                    self.upload(self.ensure_folder(self.root_folder),
-                                self.INDEX_NAME, frame.to_csv(index=False))
-        except OneDriveError:
-            pass
-        # The two lists, changed where they mention these two cells.
-        #
-        # This was a full rebuild_items_index: every cell folder walked
-        # and every cell.json and item.json downloaded, to change two
-        # cells. On a library of any size that is hundreds of requests,
-        # which is why a merge took so long. It was also why a merge
-        # would not stick: a delete in OneDrive is not instant, so the
-        # walk still found the folder just recycled, read its card and
-        # wrote the merged-away cell straight back into the list.
-        counts["relisted"] = self.move_item_rows(cell, into)
-        self.drop_cell_row(cell)
-        counts["folder"] = safe_name(cell)
-        counts["card"] = card
-        return counts
+            is_source = row_key == self._merge_key(cell)
+            old_path = row.get("onedrive_path")
+            rec = None
+            if isinstance(old_path, str) and old_path:
+                rec = by_path.get(self._merge_mapped_path(old_path, moves).casefold())
+            if is_source and (rec is None or
+                    self._merge_key((rec.get("_afm_merge_origin") or {}).get("cell", "")) != self._merge_key(cell)):
+                matches = by_origin.get(key(row), [])
+                rec = matches[0] if len(matches) == 1 else None
+            if not is_source and rec is None:
+                rec = by_key.get(key(row))
+            if rec is None:
+                raise OneDriveError(f"Cannot verify indexed analysis {row.get('item_id')} of {row.get('cell')}. No source folder was recycled.")
+            # Retain legacy columns as well as current scientific results.
+            new = dict(row, **self.item_row(rec))
+            for k in ("of_item", "of_name", "tag", "window"):
+                if k in rec:
+                    new[k] = rec[k]
+            rebuilt[key(rec)] = dict(rebuilt.get(key(rec), {}), **new)
+            moved_rows += int(is_source)
+        for _, _, rec in records:
+            row = self.item_row(rec)
+            for k in ("of_item", "of_name", "tag", "window"):
+                if k in rec:
+                    row[k] = rec[k]
+            rebuilt[key(rec)] = dict(rebuilt.get(key(rec), {}), **row)
+        result = pd.DataFrame(kept + list(rebuilt.values()), columns=list(dict.fromkeys(
+            list(frame.columns) + [k for r in rebuilt.values() for k in r])))
+        return self._put_items_index(result), moved_rows
+
+    def _merge_empty(self, path, root=True):
+        for item in self._children(path):
+            if "folder" in item:
+                if not self._merge_empty(f"{path}/{item['name']}", False):
+                    return False
+            elif not (root and item["name"].casefold() in ("cell.json", self.MERGE_PLAN.casefold())):
+                return False
+        return True
+
+    def merge_cells(self, cell, into, progress=None, *, rename=False,
+                    require_existing=False, source_edits=None):
+        """Resumable merge or rename; never recycle before all indexes commit."""
+        if AFM_ACCESS_CONTROL:
+            from afm_permissions import require_admin
+            require_admin()
+        def say(text):
+            if progress is not None:
+                progress(text)
+        cell, into = str(cell or "").strip(), str(into or "").strip()
+        if not cell or not into:
+            raise OneDriveError("Name both cells.")
+        if self._merge_key(cell) == self._merge_key(into):
+            raise OneDriveError("That is the same cell folder (OneDrive IDs are case-insensitive).")
+        with _ITEMS_WRITE_LOCK:
+            root = self.cells_folder()
+            source, target = f"{root}/{safe_name(cell)}", f"{root}/{safe_name(into)}"
+            step = "checking both cells"
+            try:
+                say(step)
+                self.forget_folder(source)
+                self.forget_folder(target)
+                cards = self.load_cells_index()
+                source_info, target_info = self._merge_exists(source), self._merge_exists(target)
+                plan = self._merge_json(f"{source}/{self.MERGE_PLAN}") if source_info is not None else None
+                if plan:
+                    if plan.get("source") != source or plan.get("target") != target:
+                        raise OneDriveError("This cell has an unfinished merge into " + str(plan.get("into")) +
+                                            ". Resume that same pair first.")
+                    if target_info is None or (plan.get("target_id") and target_info.get("id") != plan["target_id"]):
+                        raise OneDriveError("The destination folder changed since the merge started.")
+                    if plan.get("source_id") and source_info.get("id") != plan["source_id"]:
+                        raise OneDriveError("The source folder changed since the merge started.")
+                    moves, archive = plan["moves"], plan.get("archive")
+                    old, card = plan["old"], plan["card"]
+                    say("resuming the previous merge plan")
+                else:
+                    if source_info is None:
+                        raise OneDriveError(f"{cell} has no folder in OneDrive to merge. If an earlier attempt already recycled it, restore that folder from the recycle bin before retrying; do not run a broad index rebuild first.")
+                    if "file" in source_info or (target_info is not None and "file" in target_info):
+                        raise OneDriveError("Both IDs must refer to folders.")
+                    if rename and (target_info is not None or ("cell" in cards and
+                            self._merge_key(into) in set(cards["cell"].astype(str).map(self._merge_key)))):
+                        raise OneDriveError(f"{into} already exists. Use the explicit Merge action.")
+                    if require_existing and target_info is None:
+                        raise OneDriveError(f"{into} no longer has a folder. Refresh the library.")
+                    if target_info is None:
+                        self.cell_folder(into)
+                        target_info = self._merge_exists(target)
+                    if not target_info:
+                        raise OneDriveError("Cannot verify the destination folder.")
+                    # Do not merge into a cell with a pending outbound merge.
+                    if self._merge_json(f"{target}/{self.MERGE_PLAN}") is not None:
+                        raise OneDriveError(f"{into} has an unfinished merge of its own.")
+                    old = self._merge_card(cell, cards, source)
+                    old.update({k: v for k, v in dict(source_edits or {}).items()
+                                if k in self.CELL_FIELDS and k not in ("cell", "updated_at")})
+                    card = self._merge_card(into, cards, target)
+                    step = "planning collision-free file moves"
+                    say(step)
+                    moves, archive = self._merge_plan(source, target, cell)
+                    plan = {"source": source, "target": target, "cell": cell, "into": into,
+                            "source_id": source_info.get("id"), "target_id": target_info.get("id"),
+                            "moves": moves, "archive": archive, "old": old, "card": card}
+                    self.upload(source, self.MERGE_PLAN, json.dumps(plan, indent=2, default=str))
+                # Validate paths before processing a persisted plan.
+                for move in moves:
+                    if not (move["source"].startswith(source+"/") and move["target"].startswith(target+"/")
+                            and all(p not in (".", "..", "") for p in
+                                    move["source"].split("/") + move["target"].split("/"))):
+                        raise OneDriveError("Invalid saved merge plan. No files were moved.")
+                step = "moving files and analysis folders"
+                say(step)
+                moved = 0
+                for i, move in enumerate(moves, 1):
+                    say(f"moving {i}/{len(moves)}: {move['source'].rsplit('/', 1)[-1]}")
+                    moved += int(self._merge_apply_move(move))
+                step = "checking remaining source files"
+                say(step)
+                if not self._merge_empty(source):
+                    raise OneDriveError("New or unplanned files remain in the source. No folder was recycled; inspect the source before retrying.")
+                step = "updating saved analysis records and links"
+                say(step)
+                records, n = self._merge_records(cell, into, source, target, moves)
+                step = "updating the analysis index"
+                say(step)
+                items, relisted = self._merge_index(cell, into, source, target, moves, records)
+                step = "updating the fitted-moduli index"
+                say(step)
+                fitted = self.load_index()
+                if not fitted.empty and "cell_id" in fitted.columns:
+                    hit = fitted["cell_id"].astype(str).map(self._merge_key) == self._merge_key(cell)
+                    if hit.any():
+                        fitted.loc[hit, "cell_id"] = into
+                        if "onedrive_path" in fitted:
+                            fitted["onedrive_path"] = fitted["onedrive_path"].astype(object)
+                            fitted.loc[hit, "onedrive_path"] = archive or target
+                        self.upload(self.ensure_folder(self.root_folder), self.INDEX_NAME, fitted.to_csv(index=False))
+                # Keep legacy fitted record readable as a bundle.
+                fit_base = archive or target
+                legacy = self._merge_json(f"{fit_base}/record.json")
+                if legacy and (archive or self._merge_key(legacy.get("cell_id", "")) == self._merge_key(cell)):
+                    legacy = dict(legacy, cell_id=into, onedrive_path=fit_base)
+                    for name in ("video_path", "thumbnail_path"):
+                        if legacy.get(name):
+                            legacy[name] = self._merge_mapped_path(legacy[name], moves)
+                    self.upload(fit_base, "record.json", json.dumps(legacy, indent=2, default=str))
+                step = "saving the combined card"
+                say(step)
+                card = dict(self._merge_card(into, self.load_cells_index(), target), cell=into)
+                for field in self.CELL_FIELDS:
+                    if field in ("cell", "updated_at", "notes"):
+                        continue
+                    if card.get(field) is None or not str(card.get(field, "")).strip():
+                        val = old.get(field, "")
+                        if field in ("cover", "video") and val:
+                            for move in moves:
+                                if move["source"].rsplit("/",1)[-1] == val:
+                                    val = move["target"].rsplit("/",1)[-1]
+                                    break
+                        card[field] = val
+                notes = [str(c.get("notes") or "").strip() for c in (card, old)]
+                if notes[1] and notes[1] not in notes[0]:
+                    card["notes"] = "\n".join(n for n in notes if n)
+                if archive:
+                    note = f"An additional fitted record is preserved in {archive.rsplit('/', 1)[-1]}."
+                    if note not in str(card.get("notes", "")):
+                        card["notes"] = "\n".join(x for x in (card.get("notes",""), note) if x)
+                card = self.save_cell_info(card)
+                self.drop_cell_row(cell)
+                cards = self.load_cells_index()
+                # Only after all writes, recheck that the emptied source
+                # contains nothing but its own card, plan and empty folders.
+                step = "verifying and recycling the empty source"
+                say(step)
+                if not self._merge_empty(source):
+                    raise OneDriveError("Files appeared in the source during the merge. It was not recycled.")
+                try:
+                    _request("DELETE", self._by_path(source), token=self.token())
+                except OneDriveError as exc:
+                    if not _missing(exc):
+                        raise
+                self.forget_folder(source)
+                self.forget_folder(target)
+                MANAGER.invalidate()
+                return {"moved": moved, "planned": len(moves), "items": n,
+                        "renamed": [m["target"].rsplit("/",1)[-1] for m in moves
+                                    if m["source"].rsplit("/",1)[-1] != m["target"].rsplit("/",1)[-1]],
+                        "relisted": relisted, "folder": safe_name(cell), "card": card,
+                        "items_frame": items, "cards_frame": cards, "fitted_frame": fitted,
+                        "fit_archive": archive}
+            except Exception as exc:
+                self.forget_folder(source)
+                self.forget_folder(target)
+                MANAGER.invalidate()
+                raise OneDriveError(f"Merge paused while {step}: {exc}. Retry the same source and destination after resolving the error; completed moves are retained.") from exc
 
     def load_item(self, cell, kind, item_id):
-        """An analysis's record (item.json), or None."""
-        try:
-            return json.loads(self._download(
-                f"{self._item_folder(cell, kind, item_id)}/item.json")
-                .decode("utf-8"))
-        except OneDriveError:
-            return None
+        """Read the canonical folder, then the legacy kind folder if absent."""
+        folder = self._item_folder(cell, kind, item_id)
+        record = self._merge_json(f"{folder}/item.json")
+        if record is not None:
+            return record
+        legacy = f"{self.cells_folder()}/{safe_name(cell)}/{safe_name(kind)}/{safe_name(item_id)}"
+        return self._merge_json(f"{legacy}/item.json") if legacy != folder else None
 
     def item_file(self, cell, kind, item_id, rel):
         parts = [safe_name(p) for p in str(rel).strip("/").split("/") if p]
-        return self._download(f"{self._item_folder(cell, kind, item_id)}/"
-                              + "/".join(parts))
+        folder = self._item_folder(cell, kind, item_id)
+        try:
+            return self._download(folder + "/" + "/".join(parts))
+        except OneDriveError as exc:
+            legacy = f"{self.cells_folder()}/{safe_name(cell)}/{safe_name(kind)}/{safe_name(item_id)}"
+            if not _missing(exc) or legacy == folder:
+                raise
+            return self._download(legacy + "/" + "/".join(parts))
 
     def load_items_index(self):
         """Every analysis saved in a cell, one line each, newest first;
@@ -1374,7 +1770,7 @@ class OneDriveStore:
         try:
             text = self._download(
                 self.items_index_path(make=False)).decode("utf-8")
-            frame = pd.read_csv(io.StringIO(text))
+            frame = pd.read_csv(io.StringIO(text), dtype={"cell": str, "item_id": str, "kind": str})
         except OneDriveError as exc:
             if not _missing(exc):
                 raise OneDriveError(f"{exc} (reading the list of saved "
@@ -1635,6 +2031,10 @@ class OneDriveStore:
         return card
 
     def save_many_cells(self, cards):
+        with _ITEMS_WRITE_LOCK:
+            return self._save_many_cells_locked(cards)
+
+    def _save_many_cells_locked(self, cards):
         """
         Write several cells' cards at once, rewriting the index once
         rather than once each. -> how many were written.
@@ -1676,6 +2076,10 @@ class OneDriveStore:
         return len(done)
 
     def save_cell_info(self, info):
+        with _ITEMS_WRITE_LOCK:
+            return self._save_cell_info_locked(info)
+
+    def _save_cell_info_locked(self, info):
         """
         Write a cell's card: cell.json in its folder (made if new), then its
         line in cells_index.csv (replacing the old one). -> the card.
