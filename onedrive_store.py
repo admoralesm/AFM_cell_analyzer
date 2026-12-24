@@ -240,7 +240,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 12
+STORE_VERSION = 14
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -1277,6 +1277,238 @@ class OneDriveStore:
     # are written. Re-running the same pair resumes the same paths.
     MERGE_PLAN = "_afm_merge_pending.json"
 
+    FILE_MOVE_PLAN = "_afm_file_move_pending.json"
+
+    def _file_move_admin(self):
+        if AFM_ACCESS_CONTROL:
+            from afm_permissions import require_admin
+            require_admin()
+
+    def _file_move_folder(self, path):
+        info = self._merge_exists(path)
+        if not info or "folder" not in info or not info.get("id"):
+            raise OneDriveError(f"Cannot verify existing OneDrive folder {path}.")
+        return str(info["id"])
+
+    def _file_move_write(self, path, value):
+        # Unlike upload(), never recreate a missing cell on a stale path.
+        _request("PUT", self._by_path(path) + ":/content", token=self.token(),
+                 data=json.dumps(value, indent=2, default=str).encode("utf-8"),
+                 headers={"Content-Type": "application/json"}, tries=0)
+
+    def pending_file_move(self, cell):
+        """Look up the durable recovery plan only on explicit admin request."""
+        self._file_move_admin()
+        path = f"{self.cells_folder()}/{safe_name(cell)}"
+        folder_id = self._file_move_folder(path)
+        plan = self._merge_read_json(f"{path}/{self.FILE_MOVE_PLAN}", folder_id)
+        if plan is None:
+            return None
+        if plan.get("source") != path or plan.get("source_id") != folder_id:
+            raise OneDriveError("The file move recovery journal does not match this cell.")
+        return {"source": plan["cell"], "target": plan["into"],
+                "files": plan["requested"]}
+
+    def move_cell_files(self, cell, into, files=None, progress=None):
+        """Move individual raw/media files, never cells or saved analyses.
+
+        A journal records the immutable IDs and collision-free names before
+        the first PATCH. Retry the same selection or pass files=None to
+        resume that journal. Never delete/replace a destination file.
+        """
+        self._file_move_admin()
+        cell, into = str(cell or "").strip(), str(into or "").strip()
+        if not cell or not into or self._merge_key(cell) == self._merge_key(into):
+            raise OneDriveError("Choose two different existing cells.")
+        def say(message):
+            if progress is not None:
+                progress(message)
+        def requested(entries):
+            result, seen = [], set()
+            for item in entries:
+                name, folder = str(item.get("name") or ""), item.get("folder", "Files")
+                if (not name or name in (".", "..") or "/" in name or "\\" in name
+                        or folder not in ("", "Files", "Pictures")
+                        or (folder == "" and not picture_kind(name))):
+                    raise OneDriveError("Only individual files in Files/Pictures or root photos/videos can be moved.")
+                key = (folder, name.casefold())
+                if key not in seen:
+                    seen.add(key)
+                    result.append({"name": name, "folder": folder, "id": str(item.get("id") or "")})
+            return result
+        def signature(entries):
+            return sorted((x["folder"], x["name"].casefold()) for x in entries)
+        with _ITEMS_WRITE_LOCK:
+            root = self.cells_folder()
+            source, target = f"{root}/{safe_name(cell)}", f"{root}/{safe_name(into)}"
+            try:
+                say("Checking both cells")
+                sid, tid = self._file_move_folder(source), self._file_move_folder(target)
+                journal = f"{source}/{self.FILE_MOVE_PLAN}"
+                plan = self._merge_read_json(journal, sid)
+                if plan is not None:
+                    if (plan.get("source") != source or plan.get("source_id") != sid
+                            or plan.get("target") != target or plan.get("target_id") != tid
+                            or (files is not None and signature(requested(files)) != signature(plan["requested"]))):
+                        raise OneDriveError("This cell already has a different unfinished file move. Use Check unfinished file moves on the source cell to resume the saved operation.")
+                elif files is None:
+                    raise OneDriveError("There is no unfinished file move for this cell.")
+                for path, ident in ((source, sid), (target, tid)):
+                    if self._merge_read_json(f"{path}/{self.MERGE_PLAN}", ident) is not None:
+                        raise OneDriveError("Finish the pending cell merge/rename before moving individual files.")
+                if self._merge_read_json(f"{target}/{self.FILE_MOVE_PLAN}", tid) is not None:
+                    raise OneDriveError("The destination has an unfinished file move. Finish that move first.")
+                if plan is None:
+                    chosen = requested(files)
+                    if not chosen:
+                        raise OneDriveError("Select at least one file.")
+                    say("Planning safe file names")
+                    src_lists, dst_lists, src_ids, dst_ids = {}, {}, {}, {}
+                    # Read once per affected folder; include all media locations
+                    # in collision checks because cover/video fields use names.
+                    for folder in ("", "Files", "Pictures"):
+                        sp = f"{source}/{folder}".rstrip("/")
+                        dp = f"{target}/{folder}".rstrip("/")
+                        for path, lists, ids in ((sp, src_lists, src_ids), (dp, dst_lists, dst_ids)):
+                            info = self._merge_exists(path)
+                            if info is None:
+                                continue
+                            if "folder" not in info or not info.get("id"):
+                                raise OneDriveError(f"Cannot verify {path} as a folder.")
+                            ids[folder] = str(info["id"])
+                            lists[folder] = self._merge_children_id(info["id"])
+                    source_tags = self._merge_read_json(f"{source}/file_tags.json", sid) or {} if any(x["folder"] == "Files" for x in chosen) else {}
+                    target_tags = self._merge_read_json(f"{target}/file_tags.json", tid) or {} if any(x["folder"] == "Files" for x in chosen) else {}
+                    legacy = (self._merge_read_json(f"{source}/record.json", sid)
+                              if any(x.get("name", "").casefold() == "record.json" for x in src_lists.get("", [])) else None)
+                    references = {str((legacy or {}).get(k) or "").replace("\\", "/").casefold()
+                                  for k in ("video_path", "thumbnail_path")}
+                    taken = {folder: {x["name"].casefold() for x in dst_lists.get(folder, [])}
+                             for folder in ("", "Files", "Pictures")}
+                    taken["Files"].update(str(k).casefold() for k in target_tags)
+                    media_names = set().union(*taken.values())
+                    moves = []
+                    for item in chosen:
+                        folder, name = item["folder"], item["name"]
+                        entry = next((x for x in src_lists.get(folder, [])
+                                      if x["name"].casefold() == name.casefold()), None)
+                        if not entry or "file" not in entry or not entry.get("id"):
+                            raise OneDriveError(f"File {name} is missing or cannot be verified. Refresh the source cell.")
+                        if item["id"] and item["id"] != str(entry["id"]):
+                            raise OneDriveError(f"{name} changed since the list was opened. Refresh the source cell.")
+                        name = entry["name"]
+                        sp = f"{source}/{folder}".rstrip("/")
+                        dp = f"{target}/{folder}".rstrip("/")
+                        src = f"{sp}/{name}"
+                        if legacy and (src.casefold() in references or
+                                       (folder == "" and (name.casefold() == "thumbnail.png" or
+                                           name.casefold() in {r.rsplit("/", 1)[-1] for r in references}))):
+                            raise OneDriveError(f"{name} belongs to a saved fitting record. Move its analysis separately; the original is unchanged.")
+                        if folder not in dst_ids:
+                            self.forget_folder(dp)
+                            self.ensure_folder(folder, target)
+                            dst_ids[folder] = self._file_move_folder(dp)
+                        occupied = taken[folder] | media_names if picture_kind(name) else taken[folder]
+                        new = self._merge_new_name(name, cell, occupied)
+                        taken[folder].add(new.casefold())
+                        media_names.add(new.casefold())
+                        tag_key = next((k for k in source_tags if str(k).casefold() == name.casefold()), None) if folder == "Files" else None
+                        moves.append({"source": src, "target": f"{dp}/{new}",
+                                      "id": str(entry["id"]), "folder": False,
+                                      "source_parent_id": src_ids[folder], "target_parent_id": dst_ids[folder],
+                                      "source_folder": folder, "name": name, "new_name": new,
+                                      "tag_key": tag_key, "tag": source_tags.get(tag_key)})
+                    plan = {"cell": cell, "into": into, "source": source, "target": target,
+                            "source_id": sid, "target_id": tid, "requested": chosen, "moves": moves}
+                    self._file_move_write(journal, plan)
+                # A corrupt/edited journal cannot authorize a move outside
+                # the two exact cell folders; never move a folder or record.
+                moves = plan["moves"]
+                if not moves or len(moves) != len(plan["requested"]):
+                    raise OneDriveError("Invalid file move journal. Leave it in place.")
+                for move in moves:
+                    folder = move["source_folder"]
+                    if (folder not in ("", "Files", "Pictures") or move.get("folder") is not False
+                            or not move.get("id") or not move.get("source_parent_id") or not move.get("target_parent_id")
+                            or any(not n or n in (".", "..") or "/" in n or "\\" in n for n in (move["name"], move["new_name"]))
+                            or (folder == "" and not (picture_kind(move["name"]) and picture_kind(move["new_name"])))
+                            or move["source"] != f"{source}/{folder}/{move['name']}".replace("//", "/")
+                            or move["target"] != f"{target}/{folder}/{move['new_name']}".replace("//", "/")):
+                        raise OneDriveError("Invalid or unsafe file move journal. Leave it in place.")
+                for i, move in enumerate(moves, 1):
+                    say(f"Moving {i}/{len(moves)}: {move['name']}")
+                    self._merge_apply_move(move)
+                say("Updating tags and cell previews")
+                if self._file_move_folder(source) != sid or self._file_move_folder(target) != tid:
+                    raise OneDriveError("A cell folder changed during the operation.")
+                tagged = [m for m in moves if m.get("tag_key") is not None]
+                if tagged:
+                    old_tags = self._merge_read_json(f"{source}/file_tags.json", sid) or {}
+                    new_tags = self._merge_read_json(f"{target}/file_tags.json", tid) or {}
+                    old_before, new_before = dict(old_tags), dict(new_tags)
+                    raw_id = self._file_move_folder(f"{source}/Files")
+                    remaining = {e["name"].casefold() for e in self._merge_children_id(raw_id)}
+                    for move in tagged:
+                        key, value, new = move["tag_key"], move["tag"], move["new_name"]
+                        existing = next((k for k in new_tags if str(k).casefold() == new.casefold()), None)
+                        if existing is not None and new_tags[existing] != value:
+                            raise OneDriveError(f"The destination tag for {new} changed. The move journal was kept.")
+                        if existing is None:
+                            new_tags[new] = value
+                        if key in old_tags and move["name"].casefold() not in remaining:
+                            if old_tags[key] != value:
+                                raise OneDriveError(f"The source tag for {key} changed. The move journal was kept.")
+                            old_tags.pop(key)
+                    # Target first, then source; both writes are idempotent.
+                    if new_tags != new_before:
+                        self._file_move_write(f"{target}/file_tags.json", new_tags)
+                    if old_tags != old_before:
+                        self._file_move_write(f"{source}/file_tags.json", old_tags)
+                moved_media = {m["name"].casefold() for m in moves if picture_kind(m["name"])}
+                if moved_media:
+                    remaining = set()
+                    for folder in ("", "Files", "Pictures"):
+                        path = f"{source}/{folder}".rstrip("/")
+                        info = self._merge_exists(path)
+                        if info:
+                            remaining.update(e["name"].casefold() for e in self._merge_children_id(info["id"])
+                                             if "file" in e and picture_kind(e["name"]))
+                    missing = moved_media - remaining
+                    if missing:
+                        frame = self.load_cells_index()
+                        card = self._merge_card(cell, frame, source)
+                        rows = frame[frame["cell"].astype(str).map(self._merge_key) == self._merge_key(cell)] if "cell" in frame else frame.iloc[:0]
+                        indexed = rows.iloc[-1].to_dict() if not rows.empty else {}
+                        edits = {}
+                        for key in ("cover", "video"):
+                            actual = str(card.get(key) or "")
+                            # If the prior attempt wrote cell.json but not the
+                            # index, repair the index on resume too.
+                            if actual.casefold() in missing or (not actual and str(indexed.get(key) or "").casefold() in missing):
+                                edits[key] = ""
+                        if edits:
+                            self.save_cell_info(dict(card, **edits, cell=cell), associate_calibration=False)
+                say("Finishing file move")
+                if self._merge_read_json(journal, sid) != plan:
+                    raise OneDriveError("The recovery journal changed. It was not removed.")
+                entry = next((e for e in self._merge_children_id(sid)
+                              if e["name"].casefold() == self.FILE_MOVE_PLAN.casefold()), None)
+                if not entry or not entry.get("id") or "folder" in entry:
+                    raise OneDriveError("Cannot verify the recovery journal.")
+                try:
+                    _request("DELETE", self._merge_id_url(entry["id"]), token=self.token(),
+                             headers={"If-Match": entry["eTag"]} if entry.get("eTag") else None, tries=0)
+                except OneDriveError as exc:
+                    if not _missing(exc):
+                        raise
+                if self._merge_read_json(journal, sid) is not None:
+                    raise OneDriveError("The recovery journal is still present. Resume to finish.")
+                return {"source": cell, "target": into, "files": [{"name": m["name"], "new_name": m["new_name"], "folder": m["source_folder"]} for m in moves]}
+            finally:
+                MANAGER.invalidate()
+                self.forget_folder(source)
+                self.forget_folder(target)
+
     def _merge_id_url(self, item_id):
         return f"{GRAPH}{self._drive()}/items/{urllib.parse.quote(str(item_id), safe='')}"
 
@@ -1848,7 +2080,11 @@ class OneDriveStore:
         # rather than risk undoing another user's metadata edit.
         current = self._merge_card(plan["into"], self.load_cells_index(), target)
         snapshot = plan.get("card")
-        if not isinstance(snapshot, dict) or json.dumps(current, sort_keys=True, default=str) != json.dumps(snapshot, sort_keys=True, default=str):
+        # New schema columns defaulting to blank are not changes to the
+        # previous card. A populated new field still blocks legacy rollback.
+        def meaningful(fields):
+            return {k: str(v) for k, v in fields.items() if v is not None and str(v).strip()}
+        if not isinstance(snapshot, dict) or meaningful(current) != meaningful(snapshot):
             raise OneDriveError("The previous destination's cell card has changed. Cannot prove an uncommitted merge; the old plan is retained.")
         moved = [m for m, at_source, _, _ in locations if not at_source]
         def under_moved(path):
@@ -2014,6 +2250,9 @@ class OneDriveStore:
                         raise PendingMergeConflict(cell, saved_into, into)
                 target_info = self._merge_exists(target)
                 target_id = stable_folder_id(target_info)
+                for path, info in ((source, source_info), (target, target_info)):
+                    if info and self._merge_read_json(f"{path}/{self.FILE_MOVE_PLAN}", stable_folder_id(info)) is not None:
+                        raise OneDriveError("Finish the unfinished individual file move in both cells before merging or renaming.")
                 if plan:
                     if target_info is None or (plan.get("target_id") and target_info.get("id") != plan["target_id"]):
                         raise OneDriveError("The destination folder changed since the merge started.")
@@ -2047,8 +2286,11 @@ class OneDriveStore:
                     if self._merge_read_json(f"{target}/{self.MERGE_PLAN}", target_id) is not None:
                         raise OneDriveError(f"{into} has an unfinished merge of its own.")
                     old = self._merge_card(cell, cards, source)
+                    previous_source = dict(old)
                     old.update({k: v for k, v in dict(source_edits or {}).items()
                                 if k in self.CELL_FIELDS and k not in ("cell", "updated_at")})
+                    if source_edits and any(k in source_edits for k in ("cantilever", "k")):
+                        self._associate_calibration(old, previous_source)
                     card = self._merge_card(into, cards, target)
                     step = "planning collision-free file moves"
                     say(step)
@@ -2106,9 +2348,33 @@ class OneDriveStore:
                 step = "saving the combined card"
                 say(step)
                 card = dict(self._merge_card(into, self.load_cells_index(), target), cell=into)
+                provenance = {}
+                old_probe, keep_probe = str(old.get("cantilever") or "").strip(), str(card.get("cantilever") or "").strip()
+                old_k, keep_k = str(old.get("k") or "").strip(), str(card.get("k") or "").strip()
+                # The ID and its calibration are one logical unit. Fill only
+                # a matching or entirely empty pair, never mix calibrations.
+                if not keep_probe and not keep_k:
+                    card.update(cantilever=old_probe, k=old_k)
+                elif keep_probe and self._cantilever_key(keep_probe) == self._cantilever_key(old_probe) and not keep_k:
+                    card["k"] = old_k
+                elif (old_probe and self._cantilever_key(old_probe) != self._cantilever_key(keep_probe)) or (old_k and old_k != keep_k):
+                    provenance.update({k: v for k, v in (("cantilever", old_probe), ("k", old_k)) if v})
+                identity_fields = ("cell_type", "cell_source", "species", "mouse_donor_id", "strain",
+                                   "genetic_status", "genotype", "passage", "culture_batch", "dish_well")
+                source_conflict = any(str(old.get(f) or "").strip() and str(card.get(f) or "").strip()
+                                      and str(old[f]).strip().casefold() != str(card[f]).strip().casefold()
+                                      for f in identity_fields)
+                if source_conflict and old.get("cell_type") and old.get("cell_type") != card.get("cell_type"):
+                    provenance["cell_type"] = old["cell_type"]
                 for field in self.CELL_FIELDS:
-                    if field in ("cell", "updated_at", "notes"):
+                    if field in ("cell", "updated_at", "notes", "cantilever", "k"):
                         continue
+                    if field in self.BIOLOGY_FIELDS:
+                        v, was = str(old.get(field) or "").strip(), str(card.get(field) or "").strip()
+                        if v and (source_conflict or (was and was.casefold() != v.casefold())):
+                            if v != was:
+                                provenance[field] = v
+                            continue
                     if card.get(field) is None or not str(card.get(field, "")).strip():
                         val = old.get(field, "")
                         if field in ("cover", "video") and val:
@@ -2120,11 +2386,15 @@ class OneDriveStore:
                 notes = [str(c.get("notes") or "").strip() for c in (card, old)]
                 if notes[1] and notes[1] not in notes[0]:
                     card["notes"] = "\n".join(n for n in notes if n)
+                if provenance:
+                    note = f"Source metadata retained from {cell}: " + "; ".join(f"{f}: {v}" for f, v in provenance.items())
+                    if note not in str(card.get("notes") or ""):
+                        card["notes"] = "\n".join(x for x in (card.get("notes", ""), note) if x)
                 if archive:
                     note = f"An additional fitted record is preserved in {archive.rsplit('/', 1)[-1]}."
                     if note not in str(card.get("notes", "")):
                         card["notes"] = "\n".join(x for x in (card.get("notes",""), note) if x)
-                card = self.save_cell_info(card)
+                card = self.save_cell_info(card, associate_calibration=False)
                 self.drop_cell_row(cell)
                 cards = self.load_cells_index()
                 # Only after all writes, recheck that the emptied source
@@ -2333,10 +2603,151 @@ class OneDriveStore:
     # picture shown for it and its video. cell.json in its folder, and a
     # line in cells_index.csv so every cell is listed in one read.
 
+    CANTILEVERS_FILE = "cantilevers.json"
+    CANTILEVER_FIELDS = ("id", "k", "model", "diameter_um", "calibrated_on",
+                         "calibration_method", "notes", "created_at", "updated_at")
+    BIOLOGY_FIELDS = ("cell_source", "species", "mouse_donor_id", "strain",
+                      "genetic_status", "genotype", "sex", "age", "passage",
+                      "culture_batch", "dish_well")
+
+    @staticmethod
+    def _positive_number(value, label):
+        import math
+        try:
+            number = float(str(value).strip())
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise OneDriveError(f"{label} must be a positive, finite number.")
+        return number
+
+    @staticmethod
+    def _cantilever_key(value):
+        return str(value or "").strip().casefold()
+
+    def load_cantilevers(self):
+        """One shared calibration registry. No cell/index migration on read."""
+        root = self.root_folder.strip("/")
+        path = f"{root}/{self.CANTILEVERS_FILE}"
+        try:
+            raw = self._download(path)
+            data = json.loads(raw.decode("utf-8"))
+        except OneDriveError as exc:
+            if not _missing(exc):
+                raise
+            # Do not replace a temporarily unavailable registry with {}.
+            # Confirm absence by listing the actual parent or reading by ID.
+            parent = self._merge_exists(root)
+            if parent is None:
+                return {}
+            data = self._merge_read_json(path, parent.get("id") if (parent.get("parentReference") or {}).get("id") else None)
+            if data is None:
+                return {}
+        except (UnicodeError, ValueError) as exc:
+            raise OneDriveError("Invalid cantilever registry; it was not replaced.") from exc
+        if not isinstance(data, dict):
+            raise OneDriveError("Invalid cantilever registry; it was not replaced.")
+        seen = set()
+        for ident, rec in data.items():
+            if not isinstance(rec, dict) or not self._cantilever_key(ident) or rec.get("id") != ident:
+                raise OneDriveError("Invalid cantilever registry record.")
+            key = self._cantilever_key(ident)
+            if key in seen:
+                raise OneDriveError("Duplicate cantilever IDs in the calibration registry.")
+            seen.add(key)
+            self._positive_number(rec.get("k"), f"Spring constant for {ident}")
+        return data
+
+    def save_cantilever(self, record, *, create=True):
+        """Administrator-only; calibration ID and its k are immutable.
+        A recalibration gets a new ID, leaving historical assignments intact.
+        Descriptive fields can be corrected without touching a cell.
+        """
+        if AFM_ACCESS_CONTROL:
+            from afm_permissions import require_admin
+            require_admin()
+        ident = str(record.get("id") or "").strip()
+        if not ident or len(ident) > 160:
+            raise OneDriveError("Enter a unique cantilever/calibration ID (up to 160 characters).")
+        with _ITEMS_WRITE_LOCK:
+            records = self.load_cantilevers()
+            found = next((i for i in records if self._cantilever_key(i) == self._cantilever_key(ident)), None)
+            if create and found is not None:
+                raise OneDriveError(f"{found} already exists. Select that entry or give a recalibration a new ID.")
+            if not create and found is None:
+                raise OneDriveError("That cantilever no longer exists; refresh the registry.")
+            if found is not None:
+                ident = found
+            prior = records.get(ident, {})
+            value = dict(prior, **record)
+            value["id"] = ident
+            k = self._positive_number(value.get("k"), "Spring constant (N/m)")
+            if prior and k != self._positive_number(prior.get("k"), "Existing spring constant"):
+                raise OneDriveError("A saved calibration's spring constant cannot be overwritten. Create a new calibration ID.")
+            diameter = str(value.get("diameter_um") or "").strip()
+            if diameter:
+                self._positive_number(diameter, "Probe diameter (µm)")
+            if value.get("calibrated_on"):
+                import datetime as dt
+                try:
+                    value["calibrated_on"] = dt.date.fromisoformat(str(value["calibrated_on"])).isoformat()
+                except ValueError as exc:
+                    raise OneDriveError("Calibration date must use YYYY-MM-DD.") from exc
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            value["created_at"] = prior.get("created_at") or stamp
+            value["updated_at"] = stamp
+            saved = {f: str(value.get(f) or "").strip() for f in self.CANTILEVER_FIELDS}
+            # Keep the original representation of k on descriptive edits.
+            saved["k"] = str(prior.get("k") or value["k"]).strip()
+            records[ident] = saved
+            self.upload(self.ensure_folder(self.root_folder), self.CANTILEVERS_FILE,
+                        json.dumps(records, indent=2, ensure_ascii=False))
+            return saved
+
+    def _associate_calibration(self, card, previous, *, registry_cache=None):
+        """Resolve explicit ID/k edits, not historical or analysis metadata.
+        The stored k is a snapshot: registry creation never backfills cells.
+        """
+        new_id = str(card.get("cantilever") or "").strip()
+        old_id = str(previous.get("cantilever") or "").strip()
+        new_k = str(card.get("k") or "").strip()
+        old_k = str(previous.get("k") or "").strip()
+        changed_id = self._cantilever_key(new_id) != self._cantilever_key(old_id)
+        changed_k = new_k != old_k
+        if not (changed_id or changed_k):
+            return card
+        # Researcher saves must not be prevented by an unrelated registry.
+        if AFM_ACCESS_CONTROL:
+            from afm_permissions import is_admin
+            if not is_admin():
+                return card
+        if new_id:
+            cache = registry_cache if registry_cache is not None else {}
+            if "records" not in cache:
+                cache["records"] = self.load_cantilevers()
+                cache["by_key"] = {self._cantilever_key(i): r for i, r in cache["records"].items()}
+            record = cache["by_key"].get(self._cantilever_key(new_id))
+            if record:
+                registered_k = str(record["k"])
+                if not changed_id and changed_k and new_k:
+                    if self._positive_number(new_k, "Spring constant (N/m)") != self._positive_number(registered_k, "Registered spring constant"):
+                        raise OneDriveError(f"{record['id']} is calibrated at {registered_k} N/m. Select a new calibration ID for a different k.")
+                # A newly assigned ID supplies k even when the editor
+                # submitted the old row's value. Old analyses stay untouched.
+                card["cantilever"], card["k"] = record["id"], registered_k
+                return card
+        # An unregistered ID can be preserved for legacy cards. Never
+        # attach an unrelated previous cantilever's k to a new unknown ID.
+        if changed_id and old_id and not changed_k:
+            card["k"] = ""
+        elif changed_k and new_k:
+            self._positive_number(new_k, "Spring constant (N/m)")
+        return card
+
     CELLS_INDEX = "cells_index.csv"
     CELL_FIELDS = ["cell", "name", "date", "cantilever", "k", "cell_type",
-                   "sample", "condition", "loading_type", "tags", "notes", "cover", "video",
-                   "updated_at", "afm_pre_median_nn", "afm_loading_1_nn",
+                   "sample", "condition", "loading_type", *BIOLOGY_FIELDS,
+                   "tags", "notes", "cover", "video", "updated_at", "afm_pre_median_nn", "afm_loading_1_nn",
                    "afm_post_median_nn", "afm_loading_2_nn", "afm_height_um"]
 
     def cells_index_path(self, make=True):
@@ -2348,7 +2759,7 @@ class OneDriveStore:
         """Read-only navigation API; no cache is used for mutation code."""
         if method not in {"load_items_index", "load_cells_index", "load_index",
                           "cell_folders", "cell_pictures", "cell_files",
-                          "cell_url", "load_experiments", "item_file"}:
+                          "cell_url", "load_experiments", "load_cantilevers", "item_file"}:
             raise ValueError("Not a navigation read")
         if refresh:
             MANAGER.invalidate()
@@ -2409,10 +2820,17 @@ class OneDriveStore:
         return records
 
     def save_experiment(self, record):
-        records = self.load_experiments()
-        records[record["id"]] = dict(record)
-        self.upload(self.ensure_folder(self.root_folder), "experiments.json",
-                    json.dumps(records, indent=2, ensure_ascii=False))
+        with _ITEMS_WRITE_LOCK:
+            records = self.load_experiments()
+            previous = records.get(record["id"], {})
+            value = dict(previous, **record)
+            assigned = self._associate_calibration(
+                {"cantilever": value.get("probe", ""), "k": value.get("k", "")},
+                {"cantilever": previous.get("probe", ""), "k": previous.get("k", "")})
+            value.update(probe=assigned["cantilever"], k=assigned["k"])
+            records[record["id"]] = value
+            self.upload(self.ensure_folder(self.root_folder), "experiments.json",
+                        json.dumps(records, indent=2, ensure_ascii=False))
 
     def load_cell_info(self, cell):
         """A cell's card (cell.json), or None."""
@@ -2425,7 +2843,7 @@ class OneDriveStore:
                 return None
             raise
 
-    def _kept_card(self, info, frame=None):
+    def _kept_card(self, info, frame=None, *, associate_calibration=True, registry_cache=None):
         """
         A card to write, with every field the caller did not mention
         kept as it already was. -> the card.
@@ -2457,6 +2875,11 @@ class OneDriveStore:
                     value = row.get(field)
                     if value is not None and pd.notna(value):
                         was[field] = str(value)
+        if not was and cell:
+            actual = self.load_cell_info(cell)
+            if actual:
+                was = {field: str(actual[field]) for field in self.CELL_FIELDS
+                       if field in actual and actual[field] is not None}
         card = {}
         for key in self.CELL_FIELDS:
             if key in info:
@@ -2464,6 +2887,8 @@ class OneDriveStore:
             else:
                 card[key] = was.get(key, "")
         card["cell"] = cell
+        if associate_calibration:
+            self._associate_calibration(card, was, registry_cache=registry_cache)
         return card
 
     def save_many_cells(self, cards):
@@ -2490,13 +2915,12 @@ class OneDriveStore:
         # read once for the lot: every card is merged against the index
         # as it stands before any of them is written
         frame = self.load_cells_index()
-        done = []
-        for info in cards:
-            card = self._kept_card(info, frame)
+        registry_cache = {}
+        done = [self._kept_card(info, frame, registry_cache=registry_cache) for info in cards]
+        for card in done:
             card["updated_at"] = stamp
             self.upload(self.cell_folder(card["cell"]), "cell.json",
                         json.dumps(card, indent=2))
-            done.append(card)
         names = {c["cell"] for c in done}
         if not frame.empty:
             frame = frame[~frame["cell"].astype(str).isin(names)]
@@ -2511,11 +2935,11 @@ class OneDriveStore:
                     frame.to_csv(index=False))
         return len(done)
 
-    def save_cell_info(self, info):
+    def save_cell_info(self, info, *, associate_calibration=True):
         with _ITEMS_WRITE_LOCK:
-            return self._save_cell_info_locked(info)
+            return self._save_cell_info_locked(info, associate_calibration=associate_calibration)
 
-    def _save_cell_info_locked(self, info):
+    def _save_cell_info_locked(self, info, *, associate_calibration=True):
         """
         Write a cell's card: cell.json in its folder (made if new), then its
         line in cells_index.csv (replacing the old one). -> the card.
@@ -2526,7 +2950,7 @@ class OneDriveStore:
         if not cell:
             raise OneDriveError("The cell needs an ID.")
         frame = self.load_cells_index()
-        card = self._kept_card(info, frame)
+        card = self._kept_card(info, frame, associate_calibration=associate_calibration)
         card["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         self.upload(self.cell_folder(cell), "cell.json",
                     json.dumps(card, indent=2))
@@ -2583,6 +3007,7 @@ class OneDriveStore:
                     thumbs = (item.get("thumbnails") or [{}])[0] or {}
                     out[cell].append({
                         "name": item.get("name", ""), "kind": kind,
+                        "id": item.get("id", ""),
                         "thumb": (thumbs.get("medium") or thumbs.get("small")
                                   or {}).get("url", ""),
                         "large": (thumbs.get("large") or thumbs.get("medium")
@@ -2643,6 +3068,7 @@ class OneDriveStore:
                                    "/Files"):
             if "file" in item:
                 out.append({"name": item.get("name", ""),
+                            "id": item.get("id", ""),
                             "size": item.get("size", 0),
                             "url": item.get("webUrl", "")})
         return out

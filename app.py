@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 13}
+COMPANION_VERSIONS = {"onedrive_store": 14}
 
 
 def import_companion(name):
@@ -11854,6 +11854,7 @@ def _od_pictures_plain(self, cells):
                     continue
                 found.append({
                     "name": item.get("name", ""), "kind": kind,
+                    "id": item.get("id", ""),
                     "thumb": "", "large": "",
                     "url": item.get("webUrl", ""),
                     "size": item.get("size", 0), "folder": folder})
@@ -51346,6 +51347,117 @@ def cells_picture_src(cell, picture, height=170, make=True):
     return cells_local_thumb(cell, picture, height) or ""
 
 
+def cells_file_move_refresh(source, target):
+    """Invalidate the two file lists and media/tag views after any attempt."""
+    s = st.session_state
+    for cell in (source, target):
+        s.pop(f"_cells_files_{cell}", None)
+        s.pop(f"_cells_tags_{cell}", None)
+        (s.get("_db_pics") or {}).pop(cell, None)
+        for key in list(s.keys()):
+            if str(key).startswith(f"cellstag_{cell}_") or str(key) in (
+                    f"cellcard_cover_{cell}", f"cellcard_video_{cell}"):
+                s.pop(key, None)
+    for key in ("_cells_catalog", "_cells_picbytes", "_cells_localthumb",
+                "_cells_video_preview", "_cells_video_tables"):
+        s.pop(key, None)
+    s["_db_cards"] = None
+    holder = od_holder()
+    if holder is not None:
+        holder["cards_at"] = 0
+    s["_afm_grid_generation"] = int(s.get("_afm_grid_generation", 0)) + 1
+    s["_afm_file_move_generation"] = int(s.get("_afm_file_move_generation", 0)) + 1
+    db_touch()
+
+
+def cells_file_move_run(source, target, files):
+    s = st.session_state
+    try:
+        require_admin()
+        store = cell_store()
+        if store is None or not hasattr(store, "move_cell_files"):
+            raise RuntimeError("Upload the updated onedrive_store.py and reboot the app.")
+        with st.status("Moving selected files in OneDrive…", expanded=True) as status:
+            got = store.move_cell_files(source, target, files,
+                                        progress=lambda message: status.write(message))
+            status.update(label="File move complete", state="complete")
+        s.pop("_afm_file_move_retry", None)
+        entries = got["files"]
+        renamed = [f"{f['name']} → {f['new_name']}" for f in entries if f["name"] != f["new_name"]]
+        s["_cells_note"] = (f"✅ Moved {len(entries)} file(s) from {source} to {target}."
+                            + (" Renamed to avoid conflicts: " + "; ".join(renamed) if renamed else "")
+                            + " Saved analyses have not been moved.")
+    except Exception as exc:
+        s["_afm_file_move_retry"] = {"source": source, "target": target, "files": files,
+                                      "error": str(exc)}
+        s["_cells_note"] = f"⚠️ File move paused: {exc}"
+    cells_file_move_refresh(source, target)
+    st.rerun()
+
+
+def cells_file_move_check(cell):
+    try:
+        require_admin()
+        store = cell_store()
+        if store is None or not hasattr(store, "pending_file_move"):
+            raise RuntimeError("Upload the updated onedrive_store.py and reboot the app.")
+        pending = store.pending_file_move(cell)
+        if pending is None:
+            if st.session_state.get("_afm_file_move_retry", {}).get("source") == cell:
+                st.session_state.pop("_afm_file_move_retry", None)
+            st.session_state["_cells_note"] = f"✅ No unfinished file move was found in {cell}."
+        else:
+            st.session_state["_afm_file_move_retry"] = dict(pending, files=None, error="")
+    except Exception as exc:
+        st.session_state["_cells_note"] = f"⚠️ Could not check file moves: {exc}"
+
+
+def cells_file_move_report_box():
+    if not is_admin():
+        return
+    s = st.session_state
+    pending = s.get("_afm_file_move_retry")
+    if not pending:
+        return
+    with st.container(border=True):
+        st.warning(f"File move: {pending['source']} → {pending['target']}")
+        if pending.get("error"):
+            st.caption(pending["error"])
+        st.caption("Resume the original move. Files already moved are verified by OneDrive ID; no cell or analysis is merged. If another operation is blocking this one, open the source cell and use Check unfinished file moves.")
+        a, b = st.columns(2)
+        if a.button("Resume / retry file move", key="afm_resume_file_move", type="primary", **STRETCH):
+            cells_file_move_run(pending["source"], pending["target"], pending["files"])
+        if b.button("Hide reminder", key="afm_hide_file_move", **STRETCH):
+            s.pop("_afm_file_move_retry", None)
+            st.rerun()
+
+
+def cells_move_files_box(cell, files, scope):
+    """Admin-only, multi-selection of raw files or photos/videos."""
+    if not is_admin() or not files:
+        return
+    store = cell_store()
+    if store is None or not hasattr(store, "move_cell_files"):
+        return
+    options = {(str(f.get("folder", "Files")), str(f["name"])): f for f in files}
+    prefix = f"afm_move_{scope}_{cell}_{st.session_state.get('_afm_file_move_generation', 0)}"
+    with st.expander("↗ Move files to another cell"):
+        st.caption("Select misplaced files and the correct cell. Existing files are never replaced; duplicates get a new name. Saved analyses stay here.")
+        selected = st.multiselect("Files to move", list(options),
+                                  format_func=lambda k: f"{k[1]} ({k[0] or 'cell folder'})" if scope == "media" else k[1],
+                                  key=f"{prefix}_files")
+        choices = sorted({str(c) for c in db_cells() if cells_id_key(c) != cells_id_key(cell)}, key=str.lower)
+        cards = db_cards()
+        names = dict(zip(cards["cell"].astype(str), cards["name"].fillna("").astype(str))) if cards is not None and "cell" in cards and "name" in cards else {}
+        target = st.selectbox("Destination cell", [""] + choices,
+                              format_func=lambda c: "Choose an existing cell…" if not c else (f"{c} — {names[c]}" if names.get(c) else c),
+                              key=f"{prefix}_target")
+        if st.button(f"Move {len(selected)} selected file(s)", key=f"{prefix}_go",
+                     disabled=not selected or not target, type="primary", **STRETCH):
+            entries = [dict(options[k], folder=k[0], name=k[1]) for k in selected]
+            cells_file_move_run(cell, target, entries)
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -51376,6 +51488,7 @@ def cells_pictures_box(cell):
             + (", and would not list them the quick way either"
                if st.session_state.get("_db_pics_plain") else "")
             + ", so the app is showing the files themselves.")
+    cells_move_files_box(cell, pictures, "media")
     cells_thumb_budget(reset=True)
     cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
@@ -53190,6 +53303,7 @@ def cells_files_panel(cell, files):
     if not files:
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
+    cells_move_files_box(cell, [dict(f, folder="Files") for f in files], "raw")
     tags = cells_tags(cell)
     used = sorted({str(v) for v in tags.values() if str(v).strip()})
     for n, f in enumerate(files[:40]):
@@ -53369,6 +53483,10 @@ def cells_one(store, items):
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
+    if is_admin():
+        st.button("Check unfinished file moves", key=f"afm_check_file_move_{cell}",
+                  on_click=cells_file_move_check, args=(cell,),
+                  help="Recover a previously interrupted file move from OneDrive, even after the app was restarted.")
     fresh = (not rows and not files and f"_cells_files_{cell}" in s
              and not s.get("_db_read_error"))
     if fresh:
@@ -53656,6 +53774,7 @@ def cells_tab():
                       "figures' tags")
     if is_admin():
         cells_merge_report_box()
+        cells_file_move_report_box()
     db_warm()
     db_items()
     db_cards()
