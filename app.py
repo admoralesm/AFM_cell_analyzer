@@ -429,7 +429,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 11}
+COMPANION_VERSIONS = {"onedrive_store": 12}
 
 
 def import_companion(name):
@@ -49873,7 +49873,7 @@ def cells_require_merge_store(store):
     require_admin()
     if store is None:
         raise RuntimeError("OneDrive is not connected.")
-    if getattr(onedrive_store, "STORE_VERSION", 0) < 11 or not hasattr(store, "merge_cells"):
+    if getattr(onedrive_store, "STORE_VERSION", 0) < 12 or not hasattr(store, "merge_cells"):
         raise RuntimeError("Upload the updated onedrive_store.py and reboot before merging or renaming cells.")
 
 
@@ -49928,8 +49928,18 @@ def cells_after_merge(other, keep, got):
 def cells_merge_failure(other, keep, exc, *, rename=False, source_edits=None):
     """Keep an explicit retry target, even when the cell list changed."""
     s = st.session_state
-    s["_cells_retry_merge"] = dict(other=other, keep=keep, rename=rename,
-                                   source_edits=dict(source_edits or {}), error=str(exc))
+    # A conflict is not a failed attempt of the newly requested pair.
+    # Preserve both choices, with the durable journal's real pair first.
+    saved = getattr(exc, "saved_into", None)
+    requested = getattr(exc, "requested_into", None)
+    if saved and requested:
+        s["_cells_retry_merge"] = dict(other=other, keep=saved, rename=False,
+            source_edits={}, error=str(exc), conflict=True,
+            requested=requested, requested_rename=rename,
+            requested_edits=dict(source_edits or {}))
+    else:
+        s["_cells_retry_merge"] = dict(other=other, keep=keep, rename=rename,
+                                       source_edits=dict(source_edits or {}), error=str(exc))
     s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
     s["_cells_merge_selection_ver"] = int(s.get("_cells_merge_selection_ver", 0) or 0) + 1
     s.pop("_cells_catalog", None)
@@ -51746,8 +51756,39 @@ def cells_merge_pending(only=None):
         cells_merge_run(*going)
 
 
+def cells_merge_switch(pending):
+    """Explicit destination switch: restore the old pre-commit plan first."""
+    s = st.session_state
+    other, saved, requested = pending["other"], pending["keep"], pending["requested"]
+    store = cell_store()
+    try:
+        cells_require_merge_store(store)
+        with st.status(f"Checking whether {other} can safely switch to {requested}…", expanded=True) as box:
+            result = store.prepare_merge_redirect(other, saved, requested,
+                rename=pending.get("requested_rename", False),
+                progress=lambda text: box.update(label=text))
+            box.update(label=f"Previous move plan safely cleared; {result['restored']} file/folder moves restored.",
+                       state="complete", expanded=False)
+    except Exception as exc:
+        # Do not turn this into a retry of the wrong pair. Retain both
+        # choices and the detailed verification failure.
+        s["_cells_retry_merge"] = dict(pending, error=str(exc))
+        s["_cells_note"] = f"⚠️ Safe switch paused: {exc}"
+        db_items_stale()
+        s["_db_cards"] = None
+        s.pop("_cells_catalog", None)
+        db_touch()
+        st.rerun()
+        return
+    s.pop("_cells_retry_merge", None)
+    # The old journal is gone only because every original ID was restored.
+    # Normal merge handling now owns any failures of the new operation.
+    cells_merge_run(other, requested, rename=pending.get("requested_rename", False),
+                    source_edits=pending.get("requested_edits"))
+
+
 def cells_merge_report_box():
-    """The exact failed pair can be retried even after filters or rows change."""
+    """Display the actual saved pair, not merely the most recent request."""
     if not is_admin():
         return
     s = st.session_state
@@ -51757,13 +51798,26 @@ def cells_merge_report_box():
     with st.container(border=True):
         st.warning(f"Unfinished operation: {pending['other']} → {pending['keep']}")
         st.caption(pending.get("error", ""))
-        st.caption("Retry the same pair once OneDrive is available. The saved move plan prevents overwriting existing files. Do not edit or delete either cell while finishing.")
-        b1, b2 = st.columns(2)
-        if b1.button("Resume merge / rename", key="cellsb_mergefinish", type="primary", **STRETCH):
-            cells_merge_run(pending["other"], pending["keep"],
-                            rename=pending.get("rename", False),
-                            source_edits=pending.get("source_edits"))
-        if b2.button("Hide reminder", key="cellsb_mergehide", **STRETCH):
+        if pending.get("conflict"):
+            requested = pending["requested"]
+            st.info(f"Requested destination: {requested}. This differs from the saved destination {pending['keep']}.")
+            st.caption("Switching checks the saved item IDs and restores only the previous merge's own file moves before starting the new pair. It stops if database changes have already begun, a file is missing, or a name is occupied. Do not resume the original pair if it is the wrong biological cell.")
+            if st.button(f"Verify and switch to {requested}", key="cellsb_mergeswitch", type="primary", **STRETCH):
+                cells_merge_switch(pending)
+            import hashlib
+            token = hashlib.sha256(json.dumps([pending["other"], pending["keep"], requested]).encode()).hexdigest()[:16]
+            confirm_old = st.checkbox(f"Actually keep the original destination {pending['keep']}",
+                                      key=f"cellsb_resume_old_confirm_{token}")
+            if st.button(f"Resume original merge into {pending['keep']}", key="cellsb_mergefinish",
+                         disabled=not confirm_old, **STRETCH):
+                cells_merge_run(pending["other"], pending["keep"])
+        else:
+            st.caption("Retry the same pair once OneDrive is available. The saved move plan prevents overwriting existing files. Do not edit or delete either cell while finishing.")
+            if st.button("Resume merge / rename", key="cellsb_mergefinish", type="primary", **STRETCH):
+                cells_merge_run(pending["other"], pending["keep"],
+                                rename=pending.get("rename", False),
+                                source_edits=pending.get("source_edits"))
+        if st.button("Hide reminder", key="cellsb_mergehide", **STRETCH):
             s.pop("_cells_retry_merge", None)
             st.rerun()
 

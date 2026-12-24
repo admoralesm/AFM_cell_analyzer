@@ -240,7 +240,7 @@ def explain(error_text, account="personal", tenant=None):
 # Files above this go up in chunks; Graph rejects a simple PUT beyond ~4 MB
 # and a compression video is comfortably larger.
 # what app.py checks to know this file is the one it was written for
-STORE_VERSION = 11
+STORE_VERSION = 12
 
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 # what one plain PUT can carry (Graph's limit), tried when a chunked
@@ -251,6 +251,16 @@ CHUNK = 5 * 1024 * 1024          # must be a multiple of 320 KiB
 
 class OneDriveError(RuntimeError):
     """Raised with a message meant to be shown to the user as-is."""
+
+
+class PendingMergeConflict(OneDriveError):
+    """The requested pair differs from the durable recovery journal."""
+    def __init__(self, cell, saved_into, requested_into):
+        self.cell = str(cell)
+        self.saved_into = str(saved_into)
+        self.requested_into = str(requested_into)
+        super().__init__(f"{self.cell} has an unfinished merge into {self.saved_into}, not {self.requested_into}. "
+                         "Choose the saved pair or explicitly verify and switch the destination.")
 
 
 class _NoTokenElsewhere(urllib.request.HTTPRedirectHandler):
@@ -1764,6 +1774,209 @@ class OneDriveStore:
                 return False
         return True
 
+    def _merge_validate_plan(self, plan, source, target):
+        if (plan.get("source") != source or plan.get("target") != target
+                or not isinstance(plan.get("moves"), list)):
+            raise OneDriveError("Invalid saved merge plan. No files were moved.")
+        seen_source, seen_target, seen_ids = set(), set(), set()
+        for move in plan["moves"]:
+            if not isinstance(move, dict):
+                raise OneDriveError("Invalid saved move entry.")
+            a, b = move.get("source"), move.get("target")
+            if not (isinstance(a, str) and isinstance(b, str)
+                    and a.startswith(source + "/") and b.startswith(target + "/")
+                    and all(p not in (".", "..", "") for p in a.split("/") + b.split("/"))):
+                raise OneDriveError("Invalid saved merge paths. No files were moved.")
+            ident = move.get("id")
+            if (a.casefold() in seen_source or b.casefold() in seen_target
+                    or (ident and str(ident) in seen_ids)):
+                raise OneDriveError("The saved merge contains duplicate move identities.")
+            seen_source.add(a.casefold()); seen_target.add(b.casefold())
+            if ident:
+                seen_ids.add(str(ident))
+
+    def _merge_retarget_locations(self, plan):
+        """Verify EVERY planned item by ID before reversing any move."""
+        parents, listings = {}, {}
+        result = []
+        def get_parent(path, expected=None):
+            if path not in parents:
+                info = self._merge_exists(path)
+                if not info or "file" in info or not info.get("id"):
+                    raise OneDriveError(f"Cannot verify former or destination folder {path}.")
+                parents[path] = str(info["id"])
+            ident = parents[path]
+            if expected and str(expected) != ident:
+                raise OneDriveError(f"Folder {path} changed since the saved merge began.")
+            return ident
+        for move in plan["moves"]:
+            src, dst, ident = move["source"], move["target"], move.get("id")
+            if not ident:
+                raise OneDriveError(f"The saved plan does not identify {src} by a permanent ID. A safe redirect cannot be verified.")
+            old_parent, old_name = src.rsplit("/", 1)
+            new_parent, new_name = dst.rsplit("/", 1)
+            old_id = get_parent(old_parent, move.get("source_parent_id"))
+            new_id = get_parent(new_parent, move.get("target_parent_id"))
+            info = _request("GET", self._merge_id_url(ident), token=self.token())
+            if ("folder" in info) != bool(move.get("folder")):
+                raise OneDriveError(f"Item type changed for {src}; the old plan is retained.")
+            at_source = self._merge_location(info, old_id, old_name, ident)
+            at_target = self._merge_location(info, new_id, new_name, ident)
+            if not (at_source or at_target):
+                raise OneDriveError(f"The saved item {src} is in neither of its planned locations. No redirect was attempted.")
+            if at_target:
+                if old_id not in listings:
+                    listings[old_id] = self._merge_children_id(old_id)
+                if any(str(e.get("name", "")).casefold() == old_name.casefold()
+                       for e in listings[old_id]):
+                    raise OneDriveError(f"The original location {src} is occupied. No file will be overwritten.")
+            result.append((move, at_source, old_id, new_id))
+        return result
+
+    def _merge_legacy_can_redirect(self, plan, locations):
+        """v10/v11 had no phase marker. Permit rollback only with positive
+        evidence the previous operation did not pass the file-move stage.
+        An all-moved (or empty) legacy plan is deliberately not guessed.
+        """
+        if not locations or not any(at_source for _, at_source, _, _ in locations):
+            raise OneDriveError(
+                "This older saved merge has no remaining planned item at its source. "
+                "Its database updates may already have started. A safe redirect cannot be proven; "
+                "leave both cells and the recovery plan intact.")
+        source, target = plan["source"], plan["target"]
+        # The old target card is a pre-move snapshot. Reject any change
+        # rather than risk undoing another user's metadata edit.
+        current = self._merge_card(plan["into"], self.load_cells_index(), target)
+        snapshot = plan.get("card")
+        if not isinstance(snapshot, dict) or json.dumps(current, sort_keys=True, default=str) != json.dumps(snapshot, sort_keys=True, default=str):
+            raise OneDriveError("The previous destination's cell card has changed. Cannot prove an uncommitted merge; the old plan is retained.")
+        moved = [m for m, at_source, _, _ in locations if not at_source]
+        def under_moved(path):
+            p = str(path or "").casefold()
+            return any(p == m["target"].casefold() or p.startswith(m["target"].casefold() + "/")
+                       for m in moved)
+        # The analysis index must not have rows transferred under moved
+        # analysis folders. Other analyses of the old target are untouched.
+        for row in self.load_items_index().to_dict("records"):
+            if under_moved(row.get("onedrive_path")) and self._merge_key(row.get("cell", "")) != self._merge_key(plan["cell"]):
+                raise OneDriveError("The old analysis index already points at moved files. Cannot safely redirect this older merge.")
+        # Check the moved analysis record(s) themselves for an already
+        # rewritten identity. Only standard analysis containers need scans.
+        buckets, _ = self._merge_buckets()
+        for m in moved:
+            rel = m["target"][len(target)+1:].split("/")
+            if not rel or rel[0].casefold() not in buckets or not m.get("folder"):
+                continue
+            if len(rel) == 1:
+                folders = [(f"{m['target']}/{e['name']}", e.get("id"))
+                           for e in self._merge_children(m["target"], m.get("id")) if "folder" in e]
+            else:
+                folders = [(m["target"], m.get("id"))]
+            for folder, ident in folders:
+                rec = self._merge_read_json(f"{folder}/item.json", ident)
+                if rec is not None and self._merge_key(rec.get("cell", "")) != self._merge_key(plan["cell"]):
+                    raise OneDriveError("The previous merge may already have rewritten an analysis record. No redirect was attempted.")
+        # Legacy fit records can have moved independently of their curves.
+        for m in moved:
+            if m["source"] == source + "/record.json":
+                rec = self._merge_read_json(m["target"])
+                if rec is not None and self._merge_key(rec.get("cell_id", "")) != self._merge_key(plan["cell"]):
+                    raise OneDriveError("The previous merge already rewrote a fitted record. No redirect was attempted.")
+                base = m["target"].rsplit("/", 1)[0].casefold()
+                for row in self.load_index().to_dict("records"):
+                    if str(row.get("onedrive_path") or "").casefold() == base and self._merge_key(row.get("cell_id", "")) != self._merge_key(plan["cell"]):
+                        raise OneDriveError("The previous fitted index already references the moved fit. No redirect was attempted.")
+
+    def prepare_merge_redirect(self, cell, saved_into, requested_into, *, rename=False, progress=None):
+        """Cancel only a verified pre-commit journal, reversing its exact IDs.
+        This method does not merge into the requested destination. Callers
+        explicitly start that separate merge only after successful recovery.
+        """
+        if AFM_ACCESS_CONTROL:
+            from afm_permissions import require_admin
+            require_admin()
+        def say(message):
+            if progress:
+                progress(message)
+        cell, saved_into, requested_into = (str(x or "").strip() for x in (cell, saved_into, requested_into))
+        if not all((cell, saved_into, requested_into)) or len({self._merge_key(x) for x in (cell, saved_into, requested_into)}) != 3:
+            raise OneDriveError("Choose three distinct IDs: source, saved destination and new destination.")
+        with _ITEMS_WRITE_LOCK:
+            MANAGER.invalidate()
+            root = self.cells_folder()
+            source, target, requested = (f"{root}/{safe_name(x)}" for x in (cell, saved_into, requested_into))
+            source_info, target_info = self._merge_exists(source), self._merge_exists(target)
+            if not source_info or not target_info or "file" in source_info or "file" in target_info:
+                raise OneDriveError("Both the original source and saved destination must still be available.")
+            source_id = source_info.get("id")
+            if not source_id or not target_info.get("id"):
+                raise OneDriveError("The original folder IDs could not be verified.")
+            journal = f"{source}/{self.MERGE_PLAN}"
+            plan = self._merge_read_json(journal, source_id)
+            if not plan:
+                raise OneDriveError("The old recovery plan is missing. Refresh the library and inspect both previous cells before starting another merge.")
+            self._merge_validate_plan(plan, source, target)
+            if (plan.get("cell") != cell or plan.get("into") != saved_into
+                    or plan.get("source_id") != source_id or plan.get("target_id") != target_info.get("id")):
+                raise OneDriveError("The saved journal or its original folder IDs changed. No redirect was attempted.")
+            phase = plan.get("phase")
+            if phase not in (None, "moving", "restoring"):
+                raise OneDriveError("The saved merge has already entered the database-commit stage. It cannot be redirected safely by moving files alone. Keep the recovery plan and both original cells intact.")
+            # Validate the desired operation before touching the old plan.
+            new_info = self._merge_exists(requested)
+            cards = self.load_cells_index()
+            if new_info and "file" in new_info:
+                raise OneDriveError("A file blocks the requested destination.")
+            if rename and (new_info is not None or ("cell" in cards and self._merge_key(requested_into) in set(cards["cell"].astype(str).map(self._merge_key)))):
+                raise OneDriveError(f"{requested_into} already exists; select Merge rather than Rename.")
+            if not rename and not new_info:
+                raise OneDriveError(f"{requested_into} is no longer available as a destination.")
+            if new_info and self._merge_read_json(f"{requested}/{self.MERGE_PLAN}", new_info.get("id")) is not None:
+                raise OneDriveError(f"{requested_into} has a pending merge of its own.")
+            say("Verifying all items in the previous merge")
+            locations = self._merge_retarget_locations(plan)
+            if phase is None:
+                self._merge_legacy_can_redirect(plan, locations)
+            # Mark the verified pre-commit rollback BEFORE its first move.
+            # If a response is lost, a retry checks the same permanent IDs.
+            plan["phase"] = "restoring"
+            self.upload(source, self.MERGE_PLAN, json.dumps(plan, indent=2, default=str))
+            restored = 0
+            for move, at_source, old_id, new_id in reversed(locations):
+                if at_source:
+                    continue
+                say(f"Restoring {move['source'].rsplit('/', 1)[-1]} to {cell}")
+                reverse = dict(move, source=move["target"], target=move["source"],
+                               source_parent_id=new_id, target_parent_id=old_id)
+                self._merge_apply_move(reverse)
+                restored += 1
+            # Revalidate every permanent ID at its original location; never
+            # clear a journal on an ambiguous response or a name-only match.
+            if any(not at_source for _, at_source, _, _ in self._merge_retarget_locations(plan)):
+                raise OneDriveError("Not every item was restored. The original journal is retained; retry the safe switch.")
+            say("Verifying and clearing the old recovery journal")
+            latest = self._merge_read_json(journal, source_id)
+            if latest != plan:
+                raise OneDriveError("The recovery journal changed during restoration. It was not cleared.")
+            entry = next((e for e in self._merge_children_id(source_id)
+                          if e.get("name", "").casefold() == self.MERGE_PLAN.casefold()), None)
+            if not entry or not entry.get("id") or "folder" in entry:
+                raise OneDriveError("Cannot identify the old recovery journal. No data was deleted.")
+            url = self._merge_id_url(entry["id"])
+            headers = {"If-Match": entry["eTag"]} if entry.get("eTag") else None
+            try:
+                _request("DELETE", url, token=self.token(), headers=headers, tries=0)
+            except OneDriveError as exc:
+                if not _missing(exc):
+                    raise
+            if self._merge_read_json(journal, source_id) is not None:
+                raise OneDriveError("The old journal is still present. Retry the safe switch; the files are restored.")
+            MANAGER.invalidate()
+            self.forget_folder(source)
+            self.forget_folder(target)
+            return {"restored": restored, "planned": len(locations), "source": cell,
+                    "previous_destination": saved_into, "requested_destination": requested_into}
+
     def merge_cells(self, cell, into, progress=None, *, rename=False,
                     require_existing=False, source_edits=None):
         """Resumable merge or rename; never recycle before all indexes commit."""
@@ -1787,22 +2000,32 @@ class OneDriveStore:
                 self.forget_folder(source)
                 self.forget_folder(target)
                 cards = self.load_cells_index()
-                source_info, target_info = self._merge_exists(source), self._merge_exists(target)
+                source_info = self._merge_exists(source)
                 def stable_folder_id(info):
                     # Older servers may omit parentReference (and child IDs).
                     return info.get("id") if info and (info.get("parentReference") or {}).get("id") else None
-                source_id, target_id = stable_folder_id(source_info), stable_folder_id(target_info)
+                source_id = stable_folder_id(source_info)
                 plan = self._merge_read_json(f"{source}/{self.MERGE_PLAN}", source_id) if source_info is not None else None
                 if plan:
-                    if plan.get("source") != source or plan.get("target") != target:
-                        raise OneDriveError("This cell has an unfinished merge into " + str(plan.get("into")) +
-                                            ". Resume that same pair first.")
+                    saved_into = str(plan.get("into") or "").strip()
+                    if not saved_into or plan.get("source") != source or plan.get("target") != f"{root}/{safe_name(saved_into)}":
+                        raise OneDriveError("The source recovery journal is invalid. Leave the files and journal in place.")
+                    if plan["target"] != target:
+                        raise PendingMergeConflict(cell, saved_into, into)
+                target_info = self._merge_exists(target)
+                target_id = stable_folder_id(target_info)
+                if plan:
                     if target_info is None or (plan.get("target_id") and target_info.get("id") != plan["target_id"]):
                         raise OneDriveError("The destination folder changed since the merge started.")
                     if plan.get("source_id") and source_info.get("id") != plan["source_id"]:
                         raise OneDriveError("The source folder changed since the merge started.")
                     moves, archive = plan["moves"], plan.get("archive")
                     old, card = plan["old"], plan["card"]
+                    if plan.get("phase") == "restoring":
+                        # Explicitly choosing the original pair reverses the
+                        # rollback decision; no database writes occurred.
+                        plan["phase"] = "moving"
+                        self.upload(source, self.MERGE_PLAN, json.dumps(plan, indent=2, default=str))
                     say("resuming the previous merge plan")
                 else:
                     if source_info is None:
@@ -1832,14 +2055,9 @@ class OneDriveStore:
                     moves, archive = self._merge_plan(source, target, cell, source_id, target_id)
                     plan = {"source": source, "target": target, "cell": cell, "into": into,
                             "source_id": source_info.get("id"), "target_id": target_info.get("id"),
-                            "moves": moves, "archive": archive, "old": old, "card": card}
+                            "moves": moves, "archive": archive, "old": old, "card": card, "phase": "moving"}
                     self.upload(source, self.MERGE_PLAN, json.dumps(plan, indent=2, default=str))
-                # Validate paths before processing a persisted plan.
-                for move in moves:
-                    if not (move["source"].startswith(source+"/") and move["target"].startswith(target+"/")
-                            and all(p not in (".", "..", "") for p in
-                                    move["source"].split("/") + move["target"].split("/"))):
-                        raise OneDriveError("Invalid saved merge plan. No files were moved.")
+                self._merge_validate_plan(plan, source, target)
                 step = "moving files and analysis folders"
                 say(step)
                 moved = 0
@@ -1853,6 +2071,12 @@ class OneDriveStore:
                 say(step)
                 if not self._merge_empty(source, folder_id=source_id):
                     raise OneDriveError("New or unplanned files remain in the source. No folder was recycled; inspect the source before retrying.")
+                # Persist the commit boundary BEFORE any metadata/index
+                # changes. A redirect may only undo pre-commit moves.
+                step = "marking the database commit boundary"
+                if plan.get("phase") != "committing":
+                    plan["phase"] = "committing"
+                    self.upload(source, self.MERGE_PLAN, json.dumps(plan, indent=2, default=str))
                 step = "updating saved analysis records and links"
                 say(step)
                 records, n = self._merge_records(cell, into, source, target, moves, target_id)
@@ -1943,6 +2167,11 @@ class OneDriveStore:
                         "relisted": relisted, "folder": safe_name(cell), "card": card,
                         "items_frame": items, "cards_frame": cards, "fitted_frame": fitted,
                         "fit_archive": archive}
+            except PendingMergeConflict:
+                self.forget_folder(source)
+                self.forget_folder(target)
+                MANAGER.invalidate()
+                raise
             except Exception as exc:
                 self.forget_folder(source)
                 self.forget_folder(target)
