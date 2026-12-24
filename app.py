@@ -11918,10 +11918,70 @@ OD_COLUMNS = {"ITEMS_FIRST": ("name", ["of_item", "of_name", "tag",
               "CELL_FIELDS": ("cell", ["name"])}
 
 
+def od_teach_410(mod):
+    """
+    An older onedrive_store.py taught that 410 Gone means "not there".
+
+    Graph answers 404 for something that never existed and 410 for
+    something deleted — a folder in the recycle bin, an item moved out
+    from under a path. A store from before this was understood reads
+    only the 404, so merging a pair whose folder had already gone in an
+    earlier attempt stopped with "OneDrive said 410: Access to the
+    target resource is no longer available" instead of carrying on.
+
+    The fix belongs in onedrive_store.py and is there in version 9.
+    This is for when the copy running is older: rather than leaving the
+    merge broken until two files happen to be uploaded together, it is
+    mended from here, in two parts, because the old copy tests for
+    absence in two ways.
+
+    _missing, which most of the store asks, is replaced outright. The
+    few places with the test written out by hand — ensure_folder is the
+    one that matters — look for "404" in the message, so a 410 answer
+    has that added to it, with a plain English reason. Nothing else
+    about the error changes and no other answer is touched.
+
+    Does nothing once the store understands 410 by itself, so it undoes
+    itself the moment the newer file is uploaded.
+    """
+    try:
+        gone = mod.OneDriveError("OneDrive said 410: Access to the target "
+                                 "resource is no longer available.")
+        if mod._missing(gone):
+            return False                     # already understands it
+    except Exception:
+        return False
+
+    def _missing(exc):
+        text = str(exc).lower()
+        return ("404" in text or "410" in text or "not found" in text
+                or "itemnotfound" in text or "no longer available" in text)
+
+    first = mod._request
+
+    def _request(method, url, *args, **kwargs):
+        try:
+            return first(method, url, *args, **kwargs)
+        except mod.OneDriveError as exc:
+            text = str(exc)
+            if "410" in text and "404" not in text:
+                raise mod.OneDriveError(
+                    f"{text} (404: it has been deleted)") from exc
+            raise
+
+    if not getattr(first, "_afm_410", False):
+        _request._afm_410 = True
+        mod._request = _request
+    mod._missing = _missing
+    return True
+
+
 def od_teach_store(cls):
     """An older onedrive_store.py given what this app.py needs: the few
     methods added since, and the columns they write. -> what is still
     missing (nothing, normally)."""
+    if onedrive_store is not None:
+        od_teach_410(onedrive_store)
     od_teach_pictures(cls)
     for name, how in OD_TEACH.items():
         if not hasattr(cls, name):
@@ -12056,7 +12116,7 @@ def od_old_store_note(where="", icon="⬆️"):
     have, want = od_store_version()
     st.warning(
         f"The onedrive_store.py running (version {have}) cannot "
-        + (f"{where}" if where else "do everything this app.py does")
+        + (f"do {where}" if where else "do everything this app.py does")
         + f": it is missing {', '.join(gap)}. Upload the version {want} "
         "onedrive_store.py in GitHub, in the same folder and on the same "
         "branch as app.py, then reboot the app (⋮ at the top right → "
