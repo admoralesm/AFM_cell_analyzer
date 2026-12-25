@@ -16609,14 +16609,33 @@ def afm_mac_selected():
     return st.session_state.get("_afm_processor") == "Mac worker"
 
 
+AFM_CELL_TRACKING_UPDATE = (
+    "Update app.py, remote_processing.py and outline_tracking.py in both GitHub and the Mac app folder. "
+    "Reboot the Streamlit app and restart Start_AFM_Worker.command."
+)
+
+
+def afm_cell_tracking_relay_ready():
+    return (rp is not None
+            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 1
+            and "outline" in getattr(rp, "SUPPORTED_TASKS", ()))
+
+
 def afm_submit_mac(kind, path, signature, settings):
+    if kind == "outline" and not afm_cell_tracking_relay_ready():
+        raise RuntimeError("The website has an older Cell Tracking request manager. " + AFM_CELL_TRACKING_UPDATE)
     if rp is None:
         raise RuntimeError("Upload remote_processing.py beside app.py and reboot.")
     store = cell_store()
     if store is None:
         raise RuntimeError("Connect OneDrive before using the Mac worker.")
     origin = rp.origin_for(path, st.session_state.get("_afm_video_origin"))
-    return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
+    try:
+        return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
+    except ValueError as exc:
+        if kind == "outline" and "Unknown processing task" in str(exc):
+            raise RuntimeError("The website has an older Cell Tracking request manager. " + AFM_CELL_TRACKING_UPDATE) from exc
+        raise
 
 
 def afm_recovered_source_matches(job, path):
@@ -16857,7 +16876,7 @@ def auto_panel(path, details, run_slot=None):
             st.error(str(exc))
     job = st.session_state.get("_background_auto_job")
     if getattr(job, "kind", None) == "outline":
-        st.info("A whole-cell outline job is in progress. Open Cell outline tracking to collect it.")
+        st.info("Cell Tracking is in progress. Open Cell Tracking to view its results.")
         return
     if job is not None:
         status, done, total, elapsed, eta, error = job.snapshot()
@@ -17030,15 +17049,15 @@ def outline_results_panel(res):
         st.caption(f"Source cell: {origin['cell']} · {origin.get('name','video')}. Verify the destination before saving.")
         if "otkeep_cell" not in s:
             s["otkeep_cell"]=origin["cell"]
-    db_data_box("otkeep_","ot_save",f"Video analysis · Whole cell outline · {stem}",
-                "Whole-cell outline shortening",summary,
+    db_data_box("otkeep_","ot_save",f"Video analysis · Cell Tracking · {stem}",
+                "Cell Tracking",summary,
                 record={"method":res["method"],"video":stem,"scale_um_per_px":scale,
                         "sphere_diameter_um":res["probe_diameter_um"],
                         "measured_frames":int(ok.sum()),"estimated_frames":int(estimated.sum()),
                         "reference_frame":int(res["frames"][first]) if first>=0 else None},
                 extra_files={"timeseries.csv":csv,"outline_samples.npz":outlines},
                 said="Whole-cell outline measurements. Estimated lengths are not direct measurements; the saved length_pct is the signed length change for Force and motion.",
-                button_text="Save outline analysis to cell")
+                button_text="Save Cell Tracking")
 
 
 def outline_tracking_panel(path, details):
@@ -17047,9 +17066,12 @@ def outline_tracking_panel(path, details):
     try:
         import outline_tracking as ot
     except Exception as exc:
-        st.error(f"Whole-cell outline tracking is unavailable: {exc}. Upload outline_tracking.py beside app.py.")
+        st.error(f"Cell Tracking is unavailable: {exc}. Upload outline_tracking.py beside app.py.")
         return
-    st.markdown("### Whole-cell outline tracking")
+    st.markdown("### Cell Tracking")
+    relay_ready = not afm_mac_selected() or afm_cell_tracking_relay_ready()
+    if not relay_ready:
+        st.warning("Cell Tracking requires an updated request manager. " + AFM_CELL_TRACKING_UPDATE)
     st.caption("Select the relaxed cell's entire boundary, including the part beneath the sphere where known. The contour follows the cell as an object; no four fiducial points are needed.")
     outline=s.get("au_outline") or []
     circle=sphere_circle()
@@ -17063,7 +17085,7 @@ def outline_tracking_panel(path, details):
     b1,b2=st.columns(2)
     b1.button("1 · Select / edit cell outline",key="ot_define",on_click=edit_outline,**STRETCH)
     b2.button("2 · Mark probe sphere",key="ot_calibrate",on_click=edit_sphere,**STRETCH)
-    st.caption(f"Reference frame: {start} · " + (f"{len(outline)} outline vertices" if valid_outline else "No whole-cell outline selected"))
+    st.caption(f"Reference frame: {start} · " + (f"{len(outline)} outline vertices" if valid_outline else "No cell outline selected"))
     if s.get("vs_mode") != MENU_PROBE:
         st.number_input("Sphere diameter (µm)",0.1,1000.0,step=1.0,key="sp_um")
     d=float(s.get("sp_um",30.0) or 30.0)
@@ -17085,8 +17107,8 @@ def outline_tracking_panel(path, details):
     signature=repr((ot.METHOD,path,video_signature(),start,end,outline,circle,d))
     job=s.get("_background_auto_job")
     busy=job is not None or s.get("_background_tracking_job") is not None
-    if st.button("▶️ Start whole-cell tracking",key="ot_run",type="primary",
-                 disabled=busy or not valid_outline or not circle_on_reference or end<=start,**STRETCH):
+    if st.button("▶️ Start Cell Tracking",key="ot_run",type="primary",
+                 disabled=busy or not relay_ready or not valid_outline or not circle_on_reference or end<=start,**STRETCH):
         try:
             settings=dict(start_frame=start,end_frame=end,cell_outline=outline,
                           probe_circle=circle,probe_diameter_um=d)
@@ -17098,10 +17120,10 @@ def outline_tracking_panel(path, details):
             s["_background_auto_job"]=new_job
             st.rerun()
         except Exception as exc:
-            st.error(f"Could not start outline tracking: {exc}")
+            st.error(f"Could not start Cell Tracking: {exc}")
     if job is not None and getattr(job,"kind",None)=="outline":
         state,done,total,elapsed,eta,error=job.snapshot()
-        st.caption(f"Whole-cell outline · {state} · {_duration(elapsed)} elapsed")
+        st.caption(f"Cell Tracking · {state} · {_duration(elapsed)} elapsed")
         if total:
             st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} frames")
         if error:
@@ -17118,11 +17140,11 @@ def outline_tracking_panel(path, details):
                 except Exception:
                     pass
             if job.signature!=signature and not (recovered or same_source):
-                st.warning("Return to the original video, outline, sphere and frame range to collect this job.")
+                st.warning("Return to the original video, outline, sphere and frame range to view these results.")
             else:
                 if (same_source or recovered) and job.signature!=signature:
                     st.info("This is the exact original OneDrive video. The returned result uses the settings from the queued job, not the current controls.")
-            if (job.signature==signature or recovered or same_source) and st.button("Collect completed outline analysis",key="ot_collect",type="primary",**STRETCH):
+            if (job.signature==signature or recovered or same_source) and st.button("View Tracking Results",key="ot_collect",type="primary",**STRETCH):
                 try:
                     res=job.result
                     if not isinstance(res,dict) or res.get("method")!=ot.METHOD or "preview_xy" not in res:
@@ -17136,7 +17158,7 @@ def outline_tracking_panel(path, details):
                     s.pop("_background_auto_job",None)
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not collect the outline analysis: {exc}. Retry when OneDrive is available.")
+                    st.error(f"Could not load tracking results: {exc}. Retry when OneDrive is available.")
     elif busy:
         st.info("Another video analysis is running. Collect or cancel it before starting this analysis.")
     res=s.get("ot_result")
@@ -27509,13 +27531,17 @@ def _afm_processor_panel():
             default = "server"
         s["_afm_processor"] = "Mac worker" if default == "mac" else "This app server"
     st.radio("Video processing location", ["Mac worker", "This app server"],
-             key="_afm_processor", help="Mac worker sends whole-cell outline tracking and other automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
+             key="_afm_processor", help="Mac worker sends Cell Tracking and other automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
     if afm_mac_selected():
+        if not afm_cell_tracking_relay_ready():
+            st.warning("Cell Tracking requires an updated request manager. " + AFM_CELL_TRACKING_UPDATE)
         st.caption("Mac must be awake and running Start_AFM_Worker.command. Open videos from the cell's OneDrive files.")
         if st.button("Check Mac worker", key="afm_check_mac_worker"):
             try:
                 if rp is None or cell_store() is None:
                     raise RuntimeError("Reconnect OneDrive and upload remote_processing.py.")
+                if not afm_cell_tracking_relay_ready():
+                    raise RuntimeError("Cell Tracking request manager is outdated. " + AFM_CELL_TRACKING_UPDATE)
                 s["_afm_worker_status"] = rp.Relay(cell_store()).heartbeat()
             except Exception as exc:
                 s["_afm_worker_status"] = f"Cannot check worker: {exc}"
@@ -27556,8 +27582,8 @@ def _analysis_manager_panel():
         st.error(error)
     if status in ("Completed", "Failed", "Cancelled"):
         if status == "Completed":
-            st.caption("Return to the original video and choose its analysis method (Cell outline tracking, Automatic analysis, or Four markers) to collect and save the result.")
-            if st.button("Refresh page to collect result", key="_manager_refresh_result"):
+            st.caption("Return to the original video and choose its analysis method (Cell Tracking, Automatic analysis, or Four markers) to view and save the result.")
+            if st.button("Refresh page to view results", key="_manager_refresh_result"):
                 st.rerun()
         if st.button("Discard job", key="_manager_discard"):
             st.session_state.pop(key, None)
@@ -31845,7 +31871,7 @@ with tab_motion:
     else:
         with st.popover("ℹ️ What this tab does"):
             st.markdown(
-                "Whole-cell outline tracking follows the selected object, measures "
+                "Cell Tracking follows the selected object, measures "
                 "longitudinal shortening and speed, and separates measured from "
                 "estimated lengths when the sphere hides the cell. The previous "
                 "automatic analysis and four-fiducial tools are still available.")
@@ -31894,12 +31920,12 @@ with tab_motion:
                     f"{ct.format_time(details['duration'])}")
 
         if not motion_ok or not details:
-            st.button("▶️ Start whole-cell tracking", key="ot_no_video", disabled=True, **STRETCH)
+            st.button("▶️ Start Cell Tracking", key="ot_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
             video_facts_panel(motion_path)
             task=st.radio("Video task", ["outline","legacy_auto","legacy_markers","clip"],
-                          format_func=lambda v: {"outline":"Cell outline tracking","legacy_auto":"Automatic analysis (legacy)",
+                          format_func=lambda v: {"outline":"Cell Tracking","legacy_auto":"Automatic analysis (legacy)",
                             "legacy_markers":"Four markers (legacy)","clip":"Clip video"}[v],
                           horizontal=True,key="afm_video_task")
             last = int(details["frame_count"]) - 1

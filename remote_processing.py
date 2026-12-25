@@ -24,6 +24,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
+CELL_TRACKING_RELAY_VERSION = 1
+SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline"))
+CELL_TRACKING_UPDATE = (
+    "Update app.py, remote_processing.py and outline_tracking.py in both GitHub and the Mac app folder. "
+    "Reboot the Streamlit app and restart Start_AFM_Worker.command, then check the Mac worker."
+)
 POLL_SECONDS = 20
 HEARTBEAT_SECONDS = 60
 MAX_INPUT = 500 * 1024 * 1024
@@ -133,10 +139,26 @@ class Relay:
         with analysis_write():
             self.store.upload(parent, name, _json_bytes(value))
 
+    def verify_cell_tracking_worker(self, engine):
+        """Fail before publishing any task if the known worker cannot run it."""
+        data = self.read(self.root + "/worker.json")
+        if not isinstance(data, dict):
+            raise RuntimeError("Mac worker has not connected. Start Start_AFM_Worker.command, then check the Mac worker.")
+        if data.get("protocol") != PROTOCOL or data.get("engine") != engine:
+            raise RuntimeError("Mac worker and website have different Cell Tracking versions. " + CELL_TRACKING_UPDATE)
+        # A matching offline worker can still take a queued request when awake.
+        return True
+
     def submit(self, kind, source, settings, label, signature):
         _source_valid(source)
-        if kind not in ("tracking", "automatic", "outline"):
+        if kind not in SUPPORTED_TASKS:
             raise ValueError("Unknown processing task.")
+        try:
+            engine = engine_version()
+        except FileNotFoundError as exc:
+            raise RuntimeError("A matching analysis file is missing. " + CELL_TRACKING_UPDATE) from exc
+        if kind == "outline":
+            self.verify_cell_tracking_worker(engine)
         self.ensure()
         if len(self.store._children(self.inbox)) >= MAX_PENDING:
             raise RuntimeError("The Mac processing queue is full. Wait for existing jobs.")
@@ -144,7 +166,7 @@ class Relay:
         job = self.job_path(ident)
         with analysis_write():
             self.store.ensure_folder(ident, self.jobs)
-        request = {"protocol": PROTOCOL, "id": ident, "engine": engine_version(),
+        request = {"protocol": PROTOCOL, "id": ident, "engine": engine,
                    "kind": kind, "source": source, "settings": _plain(settings),
                    "label": str(label)[:240], "created": time.time()}
         encoded = _json_bytes(request)
@@ -162,7 +184,7 @@ class Relay:
         if request.get("engine") != engine_version():
             raise ValueError("This job used a different analysis version. Keep the original application version to collect it.")
         _source_valid(request.get("source"))
-        if request.get("kind") not in ("tracking", "automatic", "outline"):
+        if request.get("kind") not in SUPPORTED_TASKS:
             raise ValueError("Unknown job type.")
         return RemoteJob(self, ident, None, request["label"], request["kind"], request=request)
 
@@ -172,11 +194,11 @@ class Relay:
             return "Mac worker has not connected yet."
         try:
             age = max(0.0, time.time() - float(data["at"]))
+            if data.get("engine") != engine_version() or data.get("protocol") != PROTOCOL:
+                return "Mac worker version differs. " + CELL_TRACKING_UPDATE
             if age > 180 or data.get("state") == "Stopped":
                 return "Mac worker is offline or asleep. Queued jobs will wait."
-            if data.get("engine") != engine_version() or data.get("protocol") != PROTOCOL:
-                return "Mac worker version differs. Update both copies together."
-            return "Mac worker online · " + str(data.get("state", "Ready"))
+            return "Mac worker online · " + str(data.get("state", "Ready")) + " · Cell Tracking enabled"
         except (KeyError, TypeError, ValueError):
             return "Mac worker sent invalid status."
 
