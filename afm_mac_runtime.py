@@ -16,7 +16,26 @@ import tempfile
 import threading
 import time
 
-MODES={"balanced":1,"performance":1,"overnight":1}
+MODES={"balanced":1,"performance":1,"turbo":1,"overnight":1}
+POLICY_PRESETS={
+    "balanced":(1,128), "performance":(6,512),
+    "turbo":(8,1024), "overnight":(6,512),
+}
+MAX_CALC_WORKERS=8
+MAX_FRAME_BUFFER_MIB=1536
+
+def validate_policy(mode,workers,buffer_mib):
+    """Strict, bounded values; a web setting never becomes a shell argument."""
+    if mode not in POLICY_PRESETS:
+        raise ValueError("Unknown Mac processing mode.")
+    if type(workers) is not int or not 1<=workers<=MAX_CALC_WORKERS:
+        raise ValueError("Calculation workers must be an integer from 1 to 8.")
+    if type(buffer_mib) is not int or not 128<=buffer_mib<=MAX_FRAME_BUFFER_MIB:
+        raise ValueError("Frame buffer must be 128–1536 MiB.")
+    if mode=="balanced":
+        return mode,1,128
+    return mode,workers,buffer_mib
+
 MIB=1024*1024
 
 class SerializedStore:
@@ -35,9 +54,11 @@ class SerializedStore:
 class Resources:
     def __init__(self,mode="balanced"):
         if mode not in MODES:
-            raise ValueError("AFM_WORKER_MODE must be balanced, performance, or overnight.")
-        self.mode=mode
-        self.limit=MODES[mode]
+            raise ValueError("Unknown AFM_WORKER_MODE.")
+        self.mode=self.launcher_mode=mode
+        self.limit=1
+        self.requested_workers,self.requested_buffer_mib=POLICY_PRESETS[mode]
+        self.config_revision=None
         self._lock=threading.RLock()
         self._last_wall=time.monotonic()
         self._last_cpu=time.process_time()
@@ -54,7 +75,7 @@ class Resources:
         with self._lock:
             now=time.monotonic()
             if now-self._sample_at<30:
-                return dict(self._cached)
+                return self._with_capacity()
             cpu=time.process_time()
             usage=max(0.,100*(cpu-self._last_cpu)/max(.001,now-self._last_wall))
             self._last_cpu,self._last_wall=cpu,now
@@ -100,36 +121,68 @@ class Resources:
                 raw=self._command(["ps","-o","rss=","-p",str(owner)])
                 if raw.isdigit():
                     rss=int(raw)/1024
-            self._cached=dict(mode=self.mode,configured_slots=self.limit,logical_cores=os.cpu_count(),
+            self._cached=dict(mode=self.mode,configured_slots=1,logical_cores=os.cpu_count(),
                               cpu_pct=round(usage,1),cpu_total_pct=round(min(100.,usage/max(1,os.cpu_count() or 1)),1),
-                              fft_threads_per_job=self.parallelism(),rss_mib=round(rss,1) if rss is not None else None,
+                              rss_mib=round(rss,1) if rss is not None else None,
                               memory_mib=round(ram,1) if ram is not None else None,free_memory_pct=free)
             self._sample_at=now
-            return dict(self._cached)
-    def parallelism(self):
-        """Independent FFTs per video, budgeted across configured job slots."""
-        if self.mode=="balanced":
-            return 1
+            return self._with_capacity()
+
+    def configure(self, policy):
+        """Apply only between videos; immutable active-job settings."""
+        with self._lock:
+            if policy is None or policy.get("mode")=="launcher":
+                mode=self.launcher_mode
+                workers,buffer_mib=POLICY_PRESETS[mode]
+                revision=policy.get("revision") if policy else None
+            else:
+                mode,workers,buffer_mib=validate_policy(policy["mode"],policy["workers"],policy["buffer_mib"])
+                revision=policy["revision"]
+            before=(self.mode,self.requested_workers,self.requested_buffer_mib,self.config_revision)
+            after=(mode,workers,buffer_mib,revision)
+            self.mode,self.requested_workers,self.requested_buffer_mib,self.config_revision=after
+            return before!=after
+
+    def _capacity(self):
+        workers=max(1,min(self.requested_workers,MAX_CALC_WORKERS,(os.cpu_count() or 2)-1))
+        buffer=self.requested_buffer_mib
         free=self._cached.get("free_memory_pct")
-        capacity=max(1,min(6,(os.cpu_count() or 2)//self.limit-2))
-        if free is not None and free < 20:
-            return min(2,capacity)
-        return capacity
+        ram=self._cached.get("memory_mib")
+        rss=self._cached.get("rss_mib")
+        # A buffer is not a total process-RAM limit. The Mac retains headroom.
+        reason=""
+        if self.mode=="balanced":
+            return 1,128,"Balanced mode"
+        if ram is not None:
+            buffer=min(buffer,max(128,int(ram*.08)//128*128))
+        if free is None:
+            workers=min(6,workers);buffer=min(384,buffer)
+            reason="Memory pressure unavailable; conservative limit"
+        elif free<20 or (ram and rss and rss>ram*.65):
+            workers=min(2,workers);buffer=min(128,buffer)
+            reason="High memory pressure; reduced capacity"
+        elif free<35:
+            workers=min(4,workers);buffer=min(384,buffer)
+            reason="Moderate memory pressure; reduced capacity"
+        return workers,buffer,reason
+
+    def _with_capacity(self):
+        workers,buffer,reason=self._capacity()
+        return dict(self._cached, mode=self.mode,config_revision=self.config_revision,
+                    requested_workers=self.requested_workers,requested_buffer_mib=self.requested_buffer_mib,
+                    fft_threads_per_job=workers,frame_buffer_mib=buffer,capacity_note=reason)
+
+    def parallelism(self):
+        with self._lock:
+            return self._capacity()[0]
+
+    def frame_buffer_mib(self):
+        with self._lock:
+            return self._capacity()[1]
 
     def slots(self, sample=None):
-        """Conservative Mac admission control. Never cancel running jobs."""
-        s=self.snapshot() if sample is None else sample
-        if self.limit==1:
-            return 1
-        ram,free,rss=s.get("memory_mib"),s.get("free_memory_pct"),s.get("rss_mib")
-        # Unknown pressure must not admit extra jobs on a 16 GB laptop.
-        if ram is None or free is None or rss is None or free<25 or rss>ram*.50:
-            return 1
-        if ram<12000:
-            return 1
-        if self.limit==3 and (free<40 or rss>ram*.35 or ram<15500):
-            return 2
-        return self.limit
+        """One video at a time in every capacity mode."""
+        return 1
 
 class VideoCache:
     """Private, process-lifetime cache of already verified immutable bytes."""

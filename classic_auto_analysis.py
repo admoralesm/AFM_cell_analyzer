@@ -55,24 +55,24 @@ VERSION = "1.9.7"
 # frame transforms to overlap. Batch limits include input BGR and both output
 # arrays plus transient work space; never buffer the entire video.
 FRAME_BATCH_BUDGET = 384 * 1024 * 1024
-FRAME_BATCH_MAX = 96
+FRAME_BATCH_MAX = 192
 
 
-def _frame_batch_size(height, width, parallelism):
+def _frame_batch_size(height, width, parallelism, budget_bytes=FRAME_BATCH_BUDGET):
     if parallelism <= 1:
         return 1
     # 12 bytes/pixel is conservative for uint8 BGR, float32 normalized
     # images, the half-size image, and temporary conversion arrays.
     return max(1, min(FRAME_BATCH_MAX,
-                      FRAME_BATCH_BUDGET // max(1, 12 * height * width)))
+                      int(budget_bytes) // max(1, 12 * height * width)))
 
 
-def _prepared_batches(cap, count, height, width, pool, preprocess):
+def _prepared_batches(cap, count, height, width, pool, preprocess, budget_bytes=FRAME_BATCH_BUDGET):
     """Decode once, in chronological order, on the capture-owning thread.
     Queue a bounded batch of independent normalizations while decoding.
     The consumer gets exactly the captured timestamp for every frame.
     """
-    size = _frame_batch_size(height, width, 2 if pool else 1)
+    size = _frame_batch_size(height, width, 2 if pool else 1,budget_bytes)
     for base in range(0, count, size):
         pending = []
         for i in range(base, min(count, base + size)):
@@ -284,7 +284,7 @@ def _parallel_sarcomere_rows(raw,pmax,w,min_run,nfft,lo,hi,parallelism):
     from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import get_context
     from collections import deque
-    workers = max(1,min(6,int(parallelism)))
+    workers = max(1,min(8,int(parallelism)))
     if workers == 1 or len(raw) < 12000:
         return _sarcomere_chunk(raw,pmax,w,min_run,nfft,lo,hi)
     sl = np.full(len(raw),np.nan)
@@ -962,7 +962,7 @@ class AutoCellAnalysis:
             return AutoCellAnalysis._local_shifts_block(P, ref, centers, hw, maxs)
         # Keep a bounded number of independent 4096-row blocks in flight.
         from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(6, int(parallelism)))
+        workers = max(1, min(8, int(parallelism)))
         shifts = np.empty((n,len(centers)),float)
         scores = np.empty_like(shifts)
         starts = range(0,n,4096)
@@ -1290,7 +1290,7 @@ class AutoCellAnalysis:
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
                 cell_outline=None, probe_hint=None, shortening_callback=None,
-                parallelism=1) -> Optional[dict]:
+                parallelism=1, frame_buffer_mib=384) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1470,7 +1470,7 @@ class AutoCellAnalysis:
             dark_frac = float(Config.AUTO_PROBE_DARK_FRAC)
             conf = float(Config.AUTO_CELL_MATCH_CONF)
             n_done = 0
-            workers = max(1, min(6, int(parallelism)))
+            workers = max(1, min(8, int(parallelism)))
 
             def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
@@ -1528,18 +1528,31 @@ class AutoCellAnalysis:
 
             from concurrent.futures import ThreadPoolExecutor
             from contextlib import nullcontext
-            with (ThreadPoolExecutor(max_workers=workers,
+            # While the current batch is tracked, decode/normalize the next
+            # batch on the ORIGINAL capture-owning thread. Both tracking
+            # state chains complete in chronological order, then join.
+            # Two simultaneously resident batches share the memory budget.
+            budget=max(128,min(1536,int(frame_buffer_mib)))*1024**2
+            parallel=workers>1
+            with (ThreadPoolExecutor(max_workers=max(1,workers-2),
                                       thread_name_prefix="afm-frame")
-                  if workers > 1 else nullcontext(None)) as pool:
-                for batch in _prepared_batches(cap,n_total,h,w,pool,preprocess):
-                    # Track the cell and sphere concurrently, never split a
-                    # stateful tracker into independently initialized chunks.
-                    probe_work = pool.submit(follow_probe,batch) if pool else None
-                    follow_cells(batch)
-                    if probe_work is not None:
-                        probe_work.result()
-                    else:
+                  if parallel else nullcontext(None)) as prep_pool, (
+                  ThreadPoolExecutor(max_workers=2,thread_name_prefix="afm-motion")
+                  if parallel else nullcontext(None)) as tracker_pool:
+                batches=iter(_prepared_batches(cap,n_total,h,w,prep_pool,preprocess,
+                                               budget//2 if parallel else budget))
+                batch=next(batches,None)
+                while batch is not None:
+                    if tracker_pool is None:
+                        follow_cells(batch)
                         follow_probe(batch)
+                        upcoming=None
+                    else:
+                        cell_work=tracker_pool.submit(follow_cells,batch)
+                        probe_work=tracker_pool.submit(follow_probe,batch)
+                        upcoming=next(batches,None)
+                        cell_work.result()
+                        probe_work.result()
                     for i, _stamp, _frame in batch:
                         if probe is not None and np.isfinite(pxs[i]):
                             dmin = float(np.min(np.hypot(
@@ -1551,9 +1564,9 @@ class AutoCellAnalysis:
                                 i % 10 == 0 or i == n_total - 1):
                             if progress_callback(i + 1, n_total):
                                 return None
-                    # Release the processed video images before decoding
-                    # the next batch; retain only scalar/strip measurements.
+                    # Normalized arrays are released after the batch.
                     del batch
+                    batch=upcoming if parallel else next(batches,None)
 
             if n_done < 3:
                 raise RuntimeError("Too few readable frames in the range.")

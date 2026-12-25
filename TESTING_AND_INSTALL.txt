@@ -1,81 +1,89 @@
-AFM SINGLE-VIDEO M5 PERFORMANCE UPDATE — December 25, 2026
-Version 7 · Engine fingerprint e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053
+AFM CELL ANALYZER — Cell Tracking, saved runs and Mac capacity update (v8)
+Target: performance-optimization branch, existing v6 or v7 deployment.
+Relay version 8. Expected engine: 914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a
 
-INSTALL (only five changed Python files)
-This update is intended for the verified version-6 GitHub performance-optimization
-branch (commit efce6ef, engine 4f053b224115). Let current analysis finish or
-cancel it explicitly; stop the Mac worker with Ctrl-C.
-1. Extract this ZIP. Upload the FIVE .py files TOGETHER into the GitHub
-   performance-optimization branch root, replacing their existing names.
-   Do not upload this TXT or your private secrets. No other files need changing
-   when the verified version-6 files are already present.
-2. Reboot the Streamlit test app.
-3. Update the Mac's downloaded GitHub checkout explicitly:
-
+INSTALL
+1. Let the active Mac analysis finish and save any result you want to keep.
+   Then press Control-C in the Mac worker Terminal.
+2. Extract this ZIP. Upload the six .py files directly into the GitHub
+   performance-optimization branch root (beside app.py), replacing existing
+   names and adding video_run_history.py. This text file is instructions only.
+   Keep all other files, the existing requirements and all existing Secrets.
+   Do not upload .streamlit/secrets.toml or private data.
+3. Commit all six files together and reboot the Streamlit app.
+4. On your Mac:
    cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
    git -C .afm-github-code fetch origin performance-optimization
    git -C .afm-github-code reset --hard FETCH_HEAD
-   (
-   cd .afm-github-code
-   ../.afm-py314/bin/python -c 'import remote_processing as r; print("Version:", r.CELL_TRACKING_RELAY_VERSION); print("Engine:", r.engine_version()[:12])'
-   )
-
-   Expected: Version: 7, Engine: e7785a293bd5.
-   The reset only replaces tracked code in the downloaded .afm-github-code
-   checkout; do not use it on a checkout containing your own uncommitted edits.
-4. Only when the version and engine match, start the worker:
-
+   (cd .afm-github-code && ../.afm-py314/bin/python -c 'import remote_processing as r; print("Version:", r.CELL_TRACKING_RELAY_VERSION); print("Engine:", r.engine_version()[:12])')
+   Expected: Version: 8; Engine: 914f536cbed5.
    AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
+   Leave Terminal open. The hidden checkout is only the GitHub code copy;
+   reset --hard discards any local tracked edits in that checkout.
+5. On the website, Analysis Manager -> Mac worker -> Check Mac worker.
+   Confirm "Mac worker online" and matching Deployment version 8.
 
-   Leave Terminal open. In the website, press Check Mac worker.
-5. Use the original November Automatic Cell Tracking mode. Start with a short
-   range, then compare with a known result before processing a long video.
-   Version-6 queued/completed results can still be collected. Do not delete
-   existing saved results.
+USE
+- Video task: Cell Tracking. Open a video already in the cell's OneDrive
+  files. Mark the cell outline and probe sphere if needed, confirm the
+  probe diameter (30 micrometres is the editable starting value) and time
+  range. Start Cell Tracking. The prior November 25 engine follows a cell
+  reference contour and end-motion profiles, not a newly segmented full
+  contour at each frame. It produces shortening, speed, sarcomere and
+  probe-motion outputs; Clip video remains a separate non-tracking task.
+  Recovery options for previously queued tracking jobs appear only when
+  those jobs exist. No new Quick/Detailed jobs are needed.
+- Once the shortening graph appears and the job finishes, click Load
+  full-resolution results and save options. Expand Save this analysis run,
+  give it a name and notes, and save a full version. Researcher saves
+  create new analysis folders; repeated names do not replace older runs.
+- Saved analyses for this video (in Cell Tracking) lists exact source-file
+  matches. Saved video analyses and comparison (in the cell workspace)
+  also lists legacy analyses. Select a saved run, optionally a second,
+  and Load saved results to compare their traces, settings and summary
+  measurements. Open full-resolution run in Cell Tracking restores data,
+  event edits and speed smoothing without tracking again. Older CSV-only
+  analyses can show their trace but do not have recoverable raw arrays or
+  exact video/settings provenance. Save versioned runs for new work.
+- As administrator, select a run and click Publish measurements to Cells
+  list. Reference length, mean local baseline (relaxed) and peak
+  (contracted) length, mean shortening in length units, and contraction
+  amplitude (% of reference length) populate the main Cells list.
+  Missing contractions return no amplitude, not artificial zero. Earlier
+  records are kept, and existing values are picked using the catalog's
+  newest-per-measurement logic. Check the outline/calibration and quality
+  before publishing. Pixel values remain labelled px when no calibration
+  is available. Cell shortening is not identical to direct sarcomere
+  shortening; sarcomere estimates are a separate output.
+- To change capacity, unlock Admin, select Mac worker in Analysis Manager,
+  expand Mac processing capacity, Load / refresh Mac settings, choose
+  Maximum single-video capacity (Turbo), 8 calculation workers and
+  1024 MiB working-buffer budget, Apply Mac settings. Check Mac worker
+  again when idle. Settings apply between videos; no need to restart the
+  Mac for future adjustments. The frame budget is not total RAM usage.
+  The worker keeps one job active and reduces admitted capacity when
+  memory pressure is high or unknown. macOS unified memory also serves
+  other apps. More RAM in use is not itself a speed or accuracy metric.
+- Existing results/AFM/experiment/navigation/admin features are retained
+  in the app; no database migration or deletion is performed.
 
-WHAT CHANGED
-- Still one video at a time; performance mode now budgets up to six calculation
-  workers on a Mac with at least eight logical cores, subject to memory pressure.
-- Decode the original source in order, preserving original frame timestamps and
-  damaged/repeated-frame handling. Bounded batches use up to 96 frames and a
-  384 MiB estimated frame working-buffer budget (individual huge frames may
-  exceed the estimate). Independent per-frame normalization and resize can run
-  concurrently with decoding. Cell and probe state chains are processed in
-  order, concurrently with each other. Neither is restarted between batches.
-- Independent end-window matching has a six-thread cap. When there are 12,000
-  or more profiles and performance mode is selected, the original per-frame
-  sarcomere spectral calculation runs in up to six spawn-safe CPU processes.
-  Bounded chunks and cached identical window/frequency indices reduce overhead.
-  A process-creation failure emits a warning and uses the identical sequential
-  method instead. No sampling reduction, no inferred extra precision.
-- OpenCV's internal worker count is one to limit nested oversubscription.
-- Worker CPU and RAM estimates include live calculation subprocesses. The
-  memory figure may count shared pages more than once; child CPU percentages
-  are OS estimates, not exact instantaneous measurements. CPU load will vary
-  by stage. Disk/network, decoding, and sequential motion states can still
-  limit throughput; using all installed RAM is not beneficial and can cause
-  swapping. Performance mode backs down if reported free memory is low.
-- Shortening preview still appears when the original length measurements are
-  ready; later calculations remain on the Mac. UI now distinguishes this
-  phase. OneDrive request cadence, cell metadata, administrator permissions,
-  researcher analysis saves, sphere calibration/visibility checks, original
-  plots/exports and all other functions remain as before. No GPU changes.
-
-TESTS
-- 35 automated tests passed including the existing 29 tests plus six added
-  tests for mocked chronological frame capture and exact v6 result equivalence,
-  incomplete video/missing probe handling, cancellation, bounded batches,
-  one-job capacity, v6 recovery, and real multiprocess numerical equivalence.
-- Two synthetic 16,000-profile tests of the full sarcomere spectral stage with
-  six processes: 4.061 vs 1.620 s (2.51x) and 4.154 vs 1.248 s (3.33x), exact
-  outputs including missing values. This is a Linux test of one calculation
-  stage, not an M5 or entire-video speed claim.
-- OpenCV and Streamlit are unavailable in the test environment. Capture and
-  image operations in the frame test were simulated; actual OpenCV decoding,
-  real microscope footage, live OneDrive/Streamlit, macOS process spawn and
-  Apple M5 performance have not been tested end-to-end. Validate a short
-  real video with a known contraction and a probe leaving/re-entering view.
-- If unexpected results occur with the frame changes, stop the worker and
-  set AFM_WORKER_MODE=balanced when launching: frame processing uses one
-  calculation worker (same method). Revert to the prior version-6 package if
-  necessary, keeping both website and worker in sync. Saved cell data unchanged.
+TESTING AND LIMITATIONS
+- All 48 automated tests passed. The suite covers modeled capture, old versus new numeric arrays
+  with parallel batches and clipped/missing sphere, cancellation, speed
+  and sarcomere calculations, source fingerprint, relay mismatch/recovery,
+  saved result archive and CSV export, comparison filtering, run settings,
+  administrator access, memory-pressure limits, and catalog publication.
+- In synthetic tests the full numerical output was unchanged, and the
+  spectral stage used several subprocesses (4.813 s vs 1.457 s, 3.30x in the synthetic benchmark). A Linux test is not a
+  measurement of real MacBook M5 performance; no end-to-end acceleration
+  factor is guaranteed. Larger buffers do not change frame sampling or
+  numerical precision.
+- Real Mac, real experimental videos, OpenCV video decoding, live
+  Streamlit UI, and live authenticated OneDrive weren't available in
+  the test environment. The tests used simulated capture and storage.
+  First run a short video range and inspect the trace and outline,
+  compare saved runs and check the published units; then use a full video.
+- A full result archive must fit the existing 128 MiB safe archive limit.
+  Save/reload uses OneDrive and explicit export/restore may take time.
+  Original desktop CSV/report retains its original speed smoothing;
+  the new timeseries.csv and saved run summary use the chosen smoothing.

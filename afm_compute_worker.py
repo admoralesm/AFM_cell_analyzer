@@ -54,6 +54,29 @@ class Worker:
         self.cache = cache or VideoCache()
         self.stop_event = threading.Event()
         self.active_jobs=0
+        self._settings_checked=-1e9
+
+    def refresh_settings(self,force=False):
+        # Configuration is read at most once/minute while idle and once
+        # immediately before a new job. Never change a running analysis.
+        if self.active_jobs:
+            return False
+        now=time.monotonic()
+        if not force and now-self._settings_checked<rp.SETTINGS_POLL_SECONDS:
+            return False
+        self._settings_checked=now
+        try:
+            policy=self.relay.worker_settings()
+            changed=self.resources.configure(policy)
+            if changed:
+                info=self.resources.snapshot()
+                log(f"Mac capacity: {self.resources.mode.title()} · "
+                    f"{info['fft_threads_per_job']} calculation workers · "
+                    f"{info['frame_buffer_mib']} MiB frame budget (next video).")
+            return changed
+        except Exception as exc:
+            log(f"Capacity settings unchanged: {type(exc).__name__}: {str(exc)[:150]}")
+            return False
 
     def heartbeat(self, state, force=False):
         with self._heartbeat_lock:
@@ -113,6 +136,7 @@ class Worker:
         download_s=None
         compute_s=None
         returning_started=None
+        job_capacity=None
 
         def observe_preview(*args):
             nonlocal latest_preview, last_preview
@@ -168,6 +192,8 @@ class Worker:
                 data["return_s"]=round(now-returning_started,1)
             if state in ("Downloading","Processing","Returning result") or final:
                 resources=self.resource_status()
+                if job_capacity is not None:
+                    resources.update(job_capacity)
                 data["resources"]=resources
                 if rate is not None:
                     data["frames_per_s"]=round(rate,2)
@@ -277,6 +303,8 @@ class Worker:
                         raise WorkerStopped()
                     cancelled=check_cancel()
                     if not cancelled:
+                        sample=self.resource_status()
+                        job_capacity={k:sample[k] for k in ("fft_threads_per_job","frame_buffer_mib","capacity_note","mode","config_revision") if k in sample}
                         status("Processing")
                         options={}
                         if request["kind"]=="outline":
@@ -287,11 +315,13 @@ class Worker:
                                 options["quick_fps"]=float(request.get("quick_fps",20.))
                             if request.get("live_preview") is True:
                                 options["preview"]=observe_preview
-                        parallelism=(self.resources.parallelism() if hasattr(self.resources,"parallelism") else 1)
+                        parallelism=int(job_capacity.get("fft_threads_per_job",1))
                         if request["kind"] in ("outline","classic_automatic") and parallelism>1:
                             options["parallelism"]=parallelism
                         if request["kind"]=="classic_automatic":
                             options["shortening_callback"]=observe_shortening
+                            if parallelism>1:
+                                options["frame_buffer_mib"]=int(job_capacity.get("frame_buffer_mib",384))
                         from scipy import fft
                         compute_started=time.monotonic()
                         monitor=threading.Thread(target=monitor_progress,name="afm-status-"+ident[:8],daemon=True)
@@ -370,6 +400,7 @@ class Worker:
 
     def run(self, once=False):
         self.relay.ensure()
+        self.refresh_settings(force=True)
         log(f"Mac processing server connected. {self.resources.mode.title()} mode; up to {self.resources.limit} job(s). Leave this Terminal open.")
         if once:
             self.heartbeat("Ready",force=True)
@@ -392,7 +423,8 @@ class Worker:
                             log(f"Queue task paused: {type(exc).__name__}: {exc}")
                 self.active_jobs=len(active)
                 try:
-                    self.heartbeat("Ready" if not active else "Processing")
+                    changed=self.refresh_settings() if not active else False
+                    self.heartbeat("Ready" if not active else "Processing",force=changed)
                     pending=self.relay.pending()
                     ids={e["name"].removesuffix(".json") for e in pending}
                     for key in list(metadata):
@@ -414,6 +446,9 @@ class Worker:
                         if any((metadata.get(k) or {}).get("tracking_mode")=="quick" for k in active) or any(
                             (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick" for e in ready):
                             ready=[e for e in ready if (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick"]
+                        if ready and not active and time.monotonic()-self._settings_checked>2:
+                            if self.refresh_settings(force=True):
+                                self.heartbeat("Ready",force=True)
                         for entry in ready:
                             if len(active)>=slots:
                                 break

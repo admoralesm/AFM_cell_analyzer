@@ -22,15 +22,15 @@ import zipfile
 import numpy as np
 
 import onedrive_store as od
-from afm_permissions import analysis_write
+from afm_permissions import analysis_write, require_admin
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 7
+CELL_TRACKING_RELAY_VERSION = 8
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (
@@ -44,6 +44,8 @@ PREVIEW_MAX_JSON = 56 * 1024
 CLASSIC_PREVIEW_MAX_POINTS = 1600
 CLASSIC_PREVIEW_MAX_JSON = 96 * 1024
 HEARTBEAT_SECONDS = 60
+SETTINGS_POLL_SECONDS = 60
+WORKER_SETTINGS_NAME = "worker_settings.json"
 MAX_INPUT = 500 * 1024 * 1024
 MAX_RESULT = 128 * 1024 * 1024
 MAX_PENDING = 20
@@ -54,7 +56,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -148,8 +150,45 @@ class Relay:
 
     def write(self, path, value):
         parent, name = path.rsplit("/", 1)
+        if path == self.root + "/" + WORKER_SETTINGS_NAME:
+            raise PermissionError("Mac capacity must be changed through the administrator settings.")
         with analysis_write():
             self.store.upload(parent, name, _json_bytes(value))
+
+    def worker_settings(self):
+        """One small, private settings document; worker can read it without UI auth."""
+        data=self.read(self.root + "/" + WORKER_SETTINGS_NAME)
+        if data is None:
+            return None
+        if (not isinstance(data,dict) or set(data)!={"schema","revision","mode","workers","buffer_mib"}
+                or type(data["schema"]) is not int or data["schema"]!=1
+                or not ID_RE.fullmatch(str(data["revision"]))):
+            raise ValueError("Invalid Mac capacity document.")
+        if data["mode"]=="launcher":
+            if data["workers"] is not None or data["buffer_mib"] is not None:
+                raise ValueError("Invalid launcher defaults.")
+        else:
+            from afm_mac_runtime import validate_policy
+            mode,workers,buffer_mib=validate_policy(data["mode"],data["workers"],data["buffer_mib"])
+            data=dict(data,mode=mode,workers=workers,buffer_mib=buffer_mib)
+        return data
+
+    def save_worker_settings(self,mode,workers=None,buffer_mib=None):
+        # Never use the researcher analysis-write context for this setting.
+        require_admin()
+        if mode=="launcher":
+            workers=buffer_mib=None
+        else:
+            from afm_mac_runtime import validate_policy
+            mode,workers,buffer_mib=validate_policy(mode,workers,buffer_mib)
+        data=dict(schema=1,revision=uuid.uuid4().hex,mode=mode,workers=workers,buffer_mib=buffer_mib)
+        self.store.ensure_path(self.root)
+        self.store.upload(self.root,WORKER_SETTINGS_NAME,_json_bytes(data))
+        return data
+
+    def worker_info(self):
+        data=self.read(self.root + "/worker.json")
+        return data if isinstance(data,dict) else {}
 
     def verify_cell_tracking_worker(self, engine):
         """Fail before publishing any task if the known worker cannot run it."""
@@ -223,8 +262,9 @@ class Relay:
             raise ValueError("Unknown job type.")
         return RemoteJob(self, ident, None, request["label"], request["kind"], request=request)
 
-    def heartbeat(self):
-        data = self.read(self.root + "/worker.json")
+    def heartbeat(self,data=None):
+        if data is None:
+            data = self.worker_info()
         if not data:
             return "Mac worker has not connected yet."
         try:
@@ -235,7 +275,7 @@ class Relay:
                 return "Mac worker is offline or asleep. Queued jobs will wait."
             result="Mac worker online · " + str(data.get("state", "Ready")) + " · Cell Tracking enabled"
             resources=data.get("resources")
-            if isinstance(resources,dict) and resources.get("mode") in ("balanced","performance","overnight"):
+            if isinstance(resources,dict) and resources.get("mode") in ("balanced","performance","turbo","overnight"):
                 result += f" · {resources['mode'].title()} · {resources.get('configured_slots',1)} maximum job(s)"
             return result
         except (KeyError, TypeError, ValueError):
@@ -530,7 +570,7 @@ def make_live_preview(frame, got, frames, statuses, lengths, baseline, fps, sphe
     return item
 
 
-def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, parallelism=1, shortening_callback=None):
+def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, parallelism=1, shortening_callback=None, frame_buffer_mib=384):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
     if kind == "outline":
@@ -557,6 +597,7 @@ def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, 
             options["shortening_callback"] = shortening_callback
         if parallelism > 1:
             options["parallelism"] = parallelism
+            options["frame_buffer_mib"] = frame_buffer_mib
         return AutoCellAnalysis.analyze(video_path, progress_callback=progress, **settings, **options)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis

@@ -839,10 +839,10 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 7
+AFM_EXPECTED_RELAY_VERSION = 8
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
-                    "classic_auto_analysis.py", "classic_cell_tracking.py")
+                    "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -11599,6 +11599,7 @@ CELL_VALUES = {
     "relaxed": ("Relaxed", "{:.1f}"),
     "contracted": ("Contracted", "{:.1f}"),
     "shortening": ("Shortening", "{:.2f}"),
+    "shortening_pct": ("Shortening (%)", "{:.2f}"),
     "width": ("Width", "{:.1f}"),
     "area": ("Area", "{:.0f}"),
 }
@@ -17015,6 +17016,264 @@ def classic_video_engine():
     return classic_auto_analysis
 
 
+def classic_save_run_panel(res, path):
+    """Explicit new immutable run, including exact raw arrays and original CSVs."""
+    import uuid
+    import video_run_history as history
+    s=st.session_state
+    provenance=res.get("_afm_run_provenance") or {}
+    source=provenance.get("source")
+    try:
+        current=rp.origin_for(path,s.get("_afm_video_origin"))
+    except Exception:
+        current=None
+    if not isinstance(source,dict) or source!=current:
+        st.caption("To save a full versioned run, open its original video from the cell's OneDrive files. Older CSV-only results can still be saved in details.")
+        return
+    with st.expander("Save this analysis run",expanded=False):
+        st.caption(f"Source: {source['cell']} · {source['name']}. Each save creates a new run; previous runs are not overwritten.")
+        with st.form("classic_run_save_form"):
+            title=st.text_input("Run name",value="Cell Tracking")
+            notes=st.text_area("Notes / what changed",height=80)
+            save=st.form_submit_button("Save full analysis to cell",type="primary")
+        if save:
+            try:
+                if not title.strip():
+                    raise ValueError("Enter a run name.")
+                A=classic_video_engine().AutoCellAnalysis
+                removed,added=auto_edits(res)
+                edited,_=A.edit_events(res,removed,added)
+                smooth=int(s.get("au_smooth",5))
+                record=history.make_record(edited,source,provenance.get("settings"),
+                            provenance.get("engine"),{"removed":removed,"added":added},smooth,
+                            provenance.get("mode"))
+                record["run_notes"]=notes
+                record["video_run"]["capacity"]={k:v for k,v in (provenance.get("capacity") or {}).items()
+                    if k in ("fft_threads_per_job","frame_buffer_mib","config_revision","mode")}
+                sp=A.speed_series(edited,smooth)
+                history.add_output_metrics(record,edited,sp)
+                raw={k:v for k,v in res.items() if k not in ("video_path","_afm_run_provenance")}
+                try:
+                    archive=rp.pack_result({"raw":raw,"meta":record["video_run"]})
+                except ValueError:
+                    if "_afm_speed_cache" not in raw:raise
+                    raw.pop("_afm_speed_cache")
+                    archive=rp.pack_result({"raw":raw,"meta":record["video_run"]})
+                preview=classic_video_engine().make_shortening_preview(edited["t"],edited["length_pct"])
+                pct=np.asarray(edited["length_pct"],float)
+                ref=float(edited["cell"]["length_px"])
+                trace=pd.DataFrame({"t_s":np.asarray(edited["t"],float),"length_pct":pct,
+                         "shortening_pct":-pct,"measurable":np.isfinite(pct).astype(int),
+                         "length_px":ref*(1+pct/100.),
+                         "shortening_rate_pct_s":-np.asarray(sp["rate_pct"],float),
+                         "shortening_speed":-np.asarray(sp["rate_u"],float),
+                         "sarcomere_length":np.asarray(sp["sl_u"],float)})
+                if record["results"]["video_length_unit"]=="µm":
+                    trace["length_um"]=trace["length_px"]*float(edited["um_per_px"])
+                csvs=classic_auto_files(edited,"video_run")
+                files={"full_result.zip":archive,"shortening_preview.json":rp._json_bytes(preview),
+                       "settings.json":rp._json_bytes(record["video_run"]),"timeseries.csv":trace.to_csv(index=False)}
+                for name,data in csvs.items():
+                    suffix=name.rsplit("_",1)[-1]
+                    files["classic_timeseries.csv" if suffix=="timeseries.csv" else suffix]=data
+                table=pd.DataFrame([{"Measurement":label,"Value":record["results"].get("video_"+field),
+                        "Unit":"%" if key=="shortening_pct" else record["results"]["video_length_unit"]}
+                        for key,(label,field) in history.METRICS.items()])
+                files.update(db_test_files(record,notes or "Full saved Cell Tracking run.",table))
+                # UUID prevents an admin fast double-save or a same-name run from replacing any analysis.
+                ident=f"video run {uuid.uuid4().hex}"
+                saved=db_save_item("data",lambda n,nt:(record,files),source["cell"],
+                        "Video analysis · "+title.strip(),notes,str(s.get("db_analyst") or ""),item_id=ident)
+                s["_classic_last_saved"]=(source["cell"],str(saved.get("item_id") or ident))
+                st.success("Saved a new analysis run, including full results, settings, trace and original CSVs.")
+            except Exception as exc:
+                st.error(f"Could not save the full run: {exc}")
+        if is_admin() and s.get("_classic_last_saved",("",))[0]==source["cell"]:
+            st.caption("Choose the saved run in Saved video analyses and publish its measurements to the Cells table.")
+
+
+def classic_publish_run(cell,item):
+    """Explicit owner-only publication through the existing measurement index."""
+    require_admin()
+    import uuid
+    import video_run_history as history
+    store=cell_store()
+    if store is None:
+        raise RuntimeError("Connect OneDrive first.")
+    record=store.load_item(cell,"data",item)
+    if record is None:
+        raise ValueError("Saved run no longer exists.")
+    values=history.catalog_measurements(record,cell)
+    note=("Published from saved Cell Tracking run "+str(record.get("name") or item)
+          +". Reference length from the contour; relaxed/contracted lengths are paired baseline/peak means. "
+          "Percent shortening is the original event amplitude relative to reference length. "
+          "Missing measurements do not replace earlier catalog values.")
+    facts={"of_item":str(item),"of_name":str(record.get("name") or item),
+           "source":str(record.get("source") or ""),"what":"Published video measurements",
+           "results":values,"video_run_source":record.get("video_run")}
+    frame=pd.DataFrame([{"Measurement":history.METRICS[k][0],"Value":values["value_"+k],
+                  "Unit":values["unit_"+k]} for k in history.METRICS if "value_"+k in values])
+    db_save_item("value",lambda n,nt:(facts,db_test_files(facts,note,frame)),cell,
+             "Published Cell Tracking measurements",note,str(st.session_state.get("db_analyst") or ""),
+             item_id=f"video measurements {uuid.uuid4().hex}")
+
+
+def classic_run_rows(mine, source=None):
+    if mine is None or mine.empty or not {"kind","item_id","name"}<=set(mine.columns):
+        return []
+    data=mine[mine["kind"].astype(str)=="data"]
+    schema=pd.to_numeric(data.get("video_run_schema",pd.Series(index=data.index,dtype=float)),errors="coerce")
+    versioned=schema.eq(1)
+    legacy=data["name"].astype(str).str.contains("Video analysis",case=False,na=False)
+    if source is not None:
+        # Legacy rows did not record an exact source hash. Don't guess which video they belong to.
+        hashes=data.get("video_source_hash",pd.Series(index=data.index,dtype=str)).astype(str)
+        data=data[versioned & hashes.eq(str(source["sha256"]))]
+    else:
+        data=data[versioned | legacy]
+    if "saved_at" in data:
+        data=data.sort_values("saved_at",ascending=False)
+    return data.to_dict("records")
+
+
+def classic_restore_run(cell,item,path,source):
+    """Load saved full arrays; never run tracking or trust a saved file path."""
+    s=st.session_state
+    store=cell_store()
+    bundle=rp.unpack_result(cells_item_file(store,cell,"data",item,"full_result.zip"))
+    meta=bundle.get("meta");raw=bundle.get("raw")
+    if not isinstance(meta,dict) or not isinstance(raw,dict) or "length_pct" not in raw:
+        raise ValueError("Saved full result is incomplete.")
+    original=meta.get("source") or {}
+    if original.get("sha256")!=source.get("sha256") or original.get("size")!=source.get("size"):
+        raise ValueError("Open the exact original video before loading this result.")
+    raw["video_path"]=path
+    raw["_afm_run_provenance"]={"source":source,"settings":meta.get("settings"),"engine":meta.get("engine"),
+                                "mode":meta.get("mode"),"capacity":meta.get("capacity")}
+    edits=meta.get("edits") or {}
+    s["au_ev_edits"]={"sig":auto_edit_sig(raw),"removed":list(edits.get("removed") or []),
+                      "added":list(edits.get("added") or [])}
+    s.pop("_au_ev_hist",None)
+    s["classic_au_result"]=raw
+    s["classic_au_signature"]="Saved run "+str(item)
+    s["_classic_loaded_run"]=str(item)
+    s["au_smooth"]=int(meta.get("speed_smoothing_frames") or 5)
+    for key in ("classic_show_details","classic_inspect","classic_export","classic_summary","classic_method","classic_send","classic_full_plot"):
+        s.pop(key,None)
+
+
+def classic_history_panel(cell,mine,scope,source=None,path=None):
+    """Index-only history, load up to two small previews on explicit request."""
+    rows=classic_run_rows(mine,source)
+    if not rows:
+        st.caption("No saved Cell Tracking runs for this video." if source else "No saved video analyses.")
+        return
+    recs={str(r["item_id"]):r for r in rows}
+    def clean(v):
+        return "" if v is None or str(v) in ("nan","None","<NA>") else v
+    def versioned(r):
+        return str(r.get("video_run_schema")) in ("1","1.0")
+    display=[]
+    for r in rows:
+        unit=clean(r.get("video_length_unit"))
+        display.append({"Run":r.get("name"),"Video":clean(r.get("video_source_name")) or "Legacy / unknown",
+            "Saved":clean(r.get("saved_at")),"By":clean(r.get("analysed_by")),"Mode":clean(r.get("video_mode")),
+            "Start frame":clean(r.get("video_start_frame")),"End frame":clean(r.get("video_end_frame")),
+            "Reference length":clean(r.get("video_reference_length")),"Unit":unit,
+            "Relaxed length":clean(r.get("video_relaxed_length")),"Contracted length":clean(r.get("video_contracted_length")),
+            "Shortening (length)":clean(r.get("video_shortening_length")),
+            "Mean shortening (%)":clean(r.get("video_shortening_pct")),"Contractions":clean(r.get("video_contractions")),
+            "Mean peak shortening speed (unit/s)":clean(r.get("video_peak_speed")),
+            "Median sarcomere length":clean(r.get("video_sarcomere_median")),
+            "Valid frames":clean(r.get("video_valid_frames")),"Speed smoothing (frames)":clean(r.get("video_smoothing_frames")),
+            "Scale (µm/px)":clean(r.get("video_scale_um_per_px")),"Sphere (µm)":clean(r.get("video_probe_diameter_um")),
+            "Outline points":clean(r.get("video_outline_vertices")),"Event edits":clean(r.get("video_edits_count")),
+            "Settings ID":str(clean(r.get("video_settings_hash")))[:10],"Engine":str(clean(r.get("video_engine")))[:12]})
+    st.dataframe(pd.DataFrame(display),hide_index=True,height=min(280,70+35*len(display)),**STRETCH)
+    item=st.selectbox("Saved analysis",list(recs),format_func=lambda i:str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],
+                      key=f"{scope}_selected")
+    choices=[i for i in recs if i!=item]
+    other=st.selectbox("Compare with (optional)",["",*choices],format_func=lambda i:"None" if not i else str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],key=f"{scope}_compare")
+    selected=[item]+([other] if other else [])
+    if other:
+        a,b=recs[item],recs[other]
+        ah,bh=clean(a.get("video_source_hash")),clean(b.get("video_source_hash"))
+        if ah and bh and ah!=bh:
+            st.warning("These runs use different video files; compare only with the experimental context in mind.")
+        sa,sb=clean(a.get("video_settings_hash")),clean(b.get("video_settings_hash"))
+        if sa and sb:
+            st.caption("Analysis settings/edits differ." if sa!=sb else "Analysis settings/edits match." )
+        if clean(a.get("video_engine"))!=clean(b.get("video_engine")):
+            st.caption("Processing engine versions differ.")
+    s=st.session_state
+    cachekey=(cell,tuple(selected))
+    if st.button("Load saved results" if not other else "Load and compare saved results",key=f"{scope}_load",type="primary"):
+        try:
+            traces=[];details=[]
+            for i in selected:
+                r=recs[i]
+                if versioned(r):
+                    data=json.loads(cells_item_file(cell_store(),cell,"data",i,"shortening_preview.json").decode("utf-8"))
+                    meta=json.loads(cells_item_file(cell_store(),cell,"data",i,"settings.json").decode("utf-8"))
+                    traces.append((i,data["time_s"],data["shortening_pct"],"%"))
+                    details.append((i,meta))
+                else:
+                    t,y,unit=fm_cell_trace(cell,i)
+                    if unit!="%":
+                        raise ValueError("Legacy trace is not a percentage-length trace. Open it in the existing workspace.")
+                    pv=classic_video_engine().make_shortening_preview(t,y)
+                    traces.append((i,pv["time_s"],pv["shortening_pct"],"%"))
+            # Store only one small comparison per view; never fetch original video or full arrays here.
+            s["_classic_history_preview"]=(cachekey,traces,details)
+        except Exception as exc:
+            st.error(f"Could not read saved results: {exc}")
+    loaded=s.get("_classic_history_preview")
+    if loaded and loaded[0]==cachekey:
+        fig=go.Figure()
+        for i,t,y,unit in loaded[1]:
+            fig.add_trace(go.Scatter(x=t,y=y,name=str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],
+                           mode="lines",connectgaps=False))
+        fig.update_layout(height=350,xaxis_title="Time (s)",yaxis_title="Cell shortening (%)",hovermode="x unified")
+        st.plotly_chart(fig,key=f"{scope}_chart",**STRETCH)
+        if loaded[2]:
+            with st.expander("Exact saved settings and event edits"):
+                for i,meta in loaded[2]:
+                    st.markdown(str(recs[i].get("name") or i))
+                    st.json(meta,expanded=False)
+    if path and source and versioned(recs[item]):
+        if st.button("Open full-resolution run in Cell Tracking",key=f"{scope}_restore",
+                     disabled=s.get("_background_auto_job") is not None):
+            try:
+                classic_restore_run(cell,item,path,source)
+                st.success("Saved result loaded. No tracking was rerun.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not restore full result: {exc}")
+    if is_admin() and versioned(recs[item]):
+        st.caption("Publish the selected run's available reference length, paired contraction lengths and mean shortening to the main Cells list. Earlier measurement records are retained.")
+        if st.button("Publish measurements to Cells list",key=f"{scope}_publish"):
+            try:
+                classic_publish_run(cell,item)
+                st.success("Published the measurements from this run to the cell catalog.")
+            except Exception as exc:
+                st.error(f"Could not publish measurements: {exc}")
+    elif versioned(recs[item]):
+        st.caption("Administrator mode is required to choose the measurements shown in the main Cells list.")
+
+
+def classic_current_video_history(path):
+    try:
+        source=rp.origin_for(path,st.session_state.get("_afm_video_origin"))
+    except Exception:
+        return
+    if st.toggle("Saved analyses for this video",key="classic_current_history",value=False):
+        if st.button("Refresh saved runs",key="classic_refresh_history"):
+            db_items(refresh=True)
+        items=db_items()
+        mine=items[items["cell"].astype(str)==str(source["cell"])] if items is not None and "cell" in items else pd.DataFrame()
+        classic_history_panel(source["cell"],mine,"classic_video_history",source=source,path=path)
+
+
 def classic_keep_box(res, sp, files, stem):
     # Save the original scientific exports and a compatible signed trace.
     if not st.toggle("Prepare analysis for saving to cell", key="classic_save_toggle", value=False):
@@ -17049,7 +17308,7 @@ def classic_keep_box(res, sp, files, stem):
     if origin.get("cell"):
         st.caption(f"Source cell: {origin['cell']} · {origin.get('name','video')}. Verify the destination before saving.")
         st.session_state.setdefault("classic_keep_cell", origin["cell"])
-    db_data_box("classic_keep_", "classic_save", f"Video analysis · Automatic · {stem}",
+    db_data_box("classic_keep_", "classic_save", f"Video analysis · Cell Tracking (CSV only) · {stem}",
                 "Automatic video analysis", summary, extra_files=keep,
                 record={"method":"November 25, 2026 · AutoCellAnalysis 1.9.7",
                         "video":stem,"contractions":int(res.get("n_events",0)),
@@ -17290,7 +17549,7 @@ def classic_auto_details_panel(res):
     """What the automatic analysis found, and the files to take away."""
     A = classic_video_engine().AutoCellAnalysis
     good = np.isfinite(np.asarray(res["length_pct"], dtype=float))
-    st.caption(f"November 25 automatic analysis · {int(good.sum()):,} / {good.size:,} valid length measurements")
+    st.caption(f"Cell Tracking · {int(good.sum()):,} / {good.size:,} valid length measurements")
     if not good.any():
         st.error("No valid cell length was measured. Check the reference outline and probe circle, then try a short range before processing the full video.")
     # contractions taken out or added by hand: everything below, from the
@@ -17537,6 +17796,12 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
             for toggle in ("classic_show_details","classic_inspect","classic_export",
                            "classic_summary","classic_method","classic_send","classic_save_toggle","classic_full_plot"):
                 st.session_state.pop(toggle,None)
+            origin=getattr(job,"source",None)
+            res["_afm_run_provenance"]={"source":origin,"settings":getattr(job,"settings",None),
+                    "engine":getattr(job,"_state",{}).get("engine") or rp.engine_version() if rp is not None else "local",
+                    "mode":getattr(job,"_state",{}).get("resources",{}).get("mode") or "server",
+                    "capacity":getattr(job,"_state",{}).get("resources",{})}
+            st.session_state.pop("_classic_loaded_run",None)
             st.session_state["classic_au_result"] = res
             st.session_state["classic_au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
             st.session_state.pop("_background_auto_job", None)
@@ -17552,12 +17817,12 @@ def classic_auto_panel(path, details, run_slot=None):
             raise RuntimeError(aa.CV2_ERROR or "OpenCV unavailable")
     except Exception as exc:
         if run_slot is not None:
-            run_slot.button("Run Automatic Analysis", key="au_unavailable", disabled=True, **STRETCH)
+            run_slot.button("Start Cell Tracking", key="au_unavailable", disabled=True, **STRETCH)
         st.error("The automatic analysis needs **classic_auto_analysis.py** and **classic_cell_tracking.py** beside "
                  "app.py" + (f" ({exc})."),
                  icon="🚫")
         return
-    st.caption("Restored November 25 automatic tracking · all decoded frames, no Quick/Detailed pair.")
+    st.caption("Cell Tracking · outline-based measurements on all decoded frames.")
     st.caption(
         "Nothing to pick: the probe tip and the cell are found by "
         "themselves, the scale comes from the probe tip, and every "
@@ -17567,6 +17832,7 @@ def classic_auto_panel(path, details, run_slot=None):
     last = int(details["frame_count"]) - 1
     fps = float(details["fps"])
 
+    classic_current_video_history(path)
     st.markdown("**Range to analyse**")
     st.session_state["au_start"] = int(clamp_int(
         st.session_state.get("au_start", 0), 0, last))
@@ -17721,7 +17987,7 @@ def classic_auto_panel(path, details, run_slot=None):
     launch = run_slot if run_slot is not None else st
     launch.caption("Processing on the Mac via OneDrive" if afm_mac_selected()
                    else "Processing on this Streamlit server")
-    if launch.button("▶️ Run Automatic Analysis", key="au_go",
+    if launch.button("▶️ Start Cell Tracking", key="au_go",
                      type="primary", disabled=job is not None or st.session_state.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values()), **STRETCH):
         try:
             settings = dict(start_frame=int(start), end_frame=int(end),
@@ -17732,6 +17998,11 @@ def classic_auto_panel(path, details, run_slot=None):
             else:
                 new_job = AnalysisJob(aa.AutoCellAnalysis.analyze, path, signature, settings, os.path.basename(path))
                 new_job.kind = "classic_automatic"
+                new_job.settings = settings
+                try:
+                    new_job.source=rp.origin_for(path,st.session_state.get("_afm_video_origin"))
+                except Exception:
+                    new_job.source=None
             st.session_state["_background_auto_job"] = new_job
             st.rerun()
         except Exception as exc:
@@ -17750,12 +18021,18 @@ def classic_auto_panel(path, details, run_slot=None):
 
     res = st.session_state.get("classic_au_result")
     if res is not None:
-        if st.session_state.get("classic_au_signature") != signature:
+        if res.get("video_path") != path:
+            st.caption("The previous result belongs to another opened video. Load a saved run for this video or start Cell Tracking.")
+            return
+        if st.session_state.get("_classic_loaded_run"):
+            st.caption("Viewing a saved analysis run with its original measurements. Start Cell Tracking to create a new run.")
+        elif st.session_state.get("classic_au_signature") != signature:
             st.warning("The range or a setting has changed since this was "
                        "analysed. What is below is the previous reading; "
                        "press **▶️ Run the automatic analysis** to redo it.",
                        icon="⚠️")
         classic_auto_results_panel(res)
+        classic_save_run_panel(res,path)
 
 
 
@@ -18051,7 +18328,9 @@ def afm_progress_graph(job, snapshot, key):
         if resources.get("free_memory_pct") is not None:
             parts.append(f"Memory pressure free {resources['free_memory_pct']}%")
         if resources.get("fft_threads_per_job") is not None:
-            parts.append(f"{resources['fft_threads_per_job']} configured calculation workers/job")
+            parts.append(f"{resources['fft_threads_per_job']} calculation workers/job")
+        if resources.get("frame_buffer_mib") is not None:
+            parts.append(f"{resources['frame_buffer_mib']} MiB frame working-buffer budget")
         if resources.get("mode"):
             parts.append(f"{str(resources['mode']).title()} · {resources.get('active_jobs',0)} active / {resources.get('admitted_slots',1)} admitted")
         if parts:
@@ -28684,6 +28963,78 @@ def onedrive_instructions():
 
 # ================================================================ sidebar ==
 
+def _afm_capacity_panel():
+    """Owner-only settings form. Read storage only on deliberate refresh/save."""
+    s=st.session_state
+    info=s.get("_afm_worker_info") or {}
+    live=info.get("resources") or {}
+    if live:
+        st.caption(f"Mac: {str(live.get('mode','unknown')).title()} · "
+                   f"{live.get('fft_threads_per_job','?')} available calculation workers for next video · "
+                   f"{live.get('frame_buffer_mib','?')} MiB frame budget · one video")
+        if live.get("capacity_note"):
+            st.caption(live["capacity_note"])
+    st.caption("Buffer budget is not reserved RAM. More memory is useful only when it reduces waiting; the Mac automatically caps capacity under memory pressure.")
+    if not is_admin():
+        admin_needed("Changing Mac processing capacity")
+        return
+    if not afm_cell_tracking_relay_ready():
+        st.warning("Update and reboot both copies before changing capacity.")
+        return
+    if st.button("Load / refresh Mac settings",key="afm_capacity_load"):
+        try:
+            store=cell_store()
+            if store is None:raise RuntimeError("Connect OneDrive first.")
+            setting=rp.Relay(store).worker_settings()
+            s["_afm_capacity_loaded"]={"value":setting,"generation":int(s.get("_afm_capacity_generation",0))+1}
+            s["_afm_capacity_generation"]=s["_afm_capacity_loaded"]["generation"]
+        except Exception as exc:
+            st.error(f"Could not load Mac settings: {exc}")
+    loaded=s.get("_afm_capacity_loaded")
+    if not loaded:
+        return
+    value=loaded.get("value") or {}
+    gen=loaded["generation"]
+    mode0=value.get("mode","launcher")
+    modes=["launcher","balanced","performance","turbo","overnight"]
+    labels={"launcher":"Use Mac launcher default","balanced":"Balanced","performance":"Performance",
+            "turbo":"Maximum single-video capacity","overnight":"Overnight (legacy)"}
+    if mode0 not in modes:mode0="launcher"
+    mode=st.radio("Processing mode",modes,index=modes.index(mode0),format_func=lambda x:labels[x],
+                  key=f"afm_capacity_mode_{gen}")
+    from afm_mac_runtime import POLICY_PRESETS
+    if mode not in ("launcher","balanced"):
+        defaults=POLICY_PRESETS[mode]
+        w0=value.get("workers") if mode==mode0 else defaults[0]
+        b0=value.get("buffer_mib") if mode==mode0 else defaults[1]
+        workers=st.slider("Maximum CPU calculation workers",1,8,int(w0 or defaults[0]),
+                          key=f"afm_capacity_workers_{gen}_{mode}")
+        buffer=st.select_slider("Frame working-buffer budget (MiB)",options=[128,256,384,512,768,1024,1280,1536],
+                    value=min([128,256,384,512,768,1024,1280,1536],key=lambda x:abs(x-int(b0 or defaults[1]))),
+                    key=f"afm_capacity_buffer_{gen}_{mode}")
+    else:
+        workers,buffer=(1,128) if mode=="balanced" else (None,None)
+    with st.form(f"afm_capacity_form_{gen}"):
+        st.caption("Saved settings apply when the Mac is idle or before its next video. An active video is not interrupted.")
+        save=st.form_submit_button("Apply Mac settings",type="primary")
+    if save:
+        try:
+            require_admin()
+            store=cell_store()
+            if store is None:raise RuntimeError("Connect OneDrive first.")
+            new=rp.Relay(store).save_worker_settings(mode,workers,buffer)
+            s["_afm_capacity_loaded"]={"value":new,"generation":gen}
+            st.success("Settings saved. Check Mac worker after it finishes any active video.")
+        except Exception as exc:
+            st.error(f"Could not save settings: {exc}")
+    saved=(s.get("_afm_capacity_loaded") or {}).get("value") or {}
+    if saved.get("revision"):
+        if live.get("config_revision")==saved["revision"]:
+            st.success("Mac has acknowledged these settings.")
+        else:
+            st.info("Awaiting Mac acknowledgement. Press Check Mac worker when it is idle (usually within one minute).")
+
+
 def _afm_processor_panel():
     st.markdown("### Analysis Manager")
     s = st.session_state
@@ -28707,7 +29058,10 @@ def _afm_processor_panel():
                 if store is None:
                     raise RuntimeError("Reconnect OneDrive before checking the Mac worker.")
                 s["_afm_website_engine"]=rp.engine_version()[:12]
-                s["_afm_worker_status"] = rp.Relay(store).heartbeat()
+                relay=rp.Relay(store)
+                info=relay.worker_info()
+                s["_afm_worker_info"]=info
+                s["_afm_worker_status"] = relay.heartbeat(info)
             except Exception as exc:
                 s["_afm_worker_status"] = f"Cannot check worker: {exc}"
         if s.get("_afm_worker_status"):
@@ -28728,9 +29082,7 @@ def _afm_processor_panel():
                 else:
                     st.caption("Click Check Mac worker to display the website engine fingerprint.")
         with st.expander("Mac processing capacity"):
-            st.caption("All modes process one video at a time. The original November calculation is not altered to increase CPU use. Experimental jobs are still recoverable.")
-            st.code("AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command",language="bash")
-            st.caption("Change mode by stopping and restarting the Mac worker only after active jobs finish.")
+            _afm_capacity_panel()
 
 
 def _afm_live_tracking_panel(job):
@@ -33202,7 +33554,7 @@ with tab_motion:
     else:
         with st.popover("ℹ️ What this tab does"):
             st.markdown(
-                "Automatic cell tracking restores the November 25 calculation: "
+                "Cell Tracking follows the entire cell outline: "
                 "the cell is detected as an outline, followed through the recording, "
                 "and its length change, shortening speed and visible sarcomere pattern are reported.")
 
@@ -33254,9 +33606,17 @@ with tab_motion:
             st.info("Upload a video to begin.", icon="🎬")
         else:
             video_facts_panel(motion_path)
-            task=st.radio("Video task", ["classic","legacy_markers","clip","legacy_auto","outline"],
-                          format_func=lambda v: {"classic":"Automatic cell tracking (Nov 25)","outline":"Experimental outline (previous jobs)",
-                            "legacy_auto":"Later automatic analysis","legacy_markers":"Four markers","clip":"Clip video"}[v],
+            tasks=["classic","clip"]
+            old_auto=st.session_state.get("_background_auto_job")
+            if getattr(old_auto,"kind",None)=="automatic":tasks.append("legacy_auto")
+            if st.session_state.get("_background_tracking_job") is not None:tasks.append("legacy_markers")
+            if afm_outline_queue():tasks.append("outline")
+            if st.session_state.get("afm_video_task_v5") not in tasks:
+                st.session_state["afm_video_task_v5"]="classic"
+            task=st.radio("Video task",tasks,
+                          format_func=lambda v: {"classic":"Cell Tracking","clip":"Clip video",
+                          "outline":"Recover older outline job","legacy_auto":"Recover older automatic job",
+                          "legacy_markers":"Recover older marker job"}[v],
                           horizontal=True,key="afm_video_task_v5")
             last = int(details["frame_count"]) - 1
             fps = float(details["fps"])
@@ -51460,7 +51820,7 @@ CELL_SEX_OPTIONS = ("", "Male", "Female", "Mixed", "Unknown", "Not applicable")
 
 CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Cantilever", "k (N/m)",
                       "Experiment", "Preview", "Cell source", "Cell type",
-                      *(c for c in CELL_BIOLOGY_FIELDS if c != "Cell source"), "Condition", "Type of Loading", "Relaxed", "Contracted", "Width", "Area",
+                      *(c for c in CELL_BIOLOGY_FIELDS if c != "Cell source"), "Condition", "Type of Loading", "Length", "Relaxed", "Contracted", "Shortening", "Shortening (%)", "Width", "Area",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
 
@@ -52324,6 +52684,7 @@ CELLS_MEASUREMENT_HEADERS = {
     "Relaxed": "Relaxed length (µm / px)",
     "Contracted": "Contracted length (µm / px)",
     "Shortening": "Shortening (µm / px)",
+    "Shortening (%)": "Shortening (% of reference length)",
     "Width": "Width (µm / px)",
     "Area": "Area (µm² / px²)",
     "Cell type": "Type",
@@ -55339,6 +55700,8 @@ def cells_one(store, items):
         cells_at_a_glance(store, cell, card, mine)
         if st.toggle("Load saved video contraction profile", value=True, key=f"afm_video_preview_{cell}"):
             cells_video_overview(cell, mine)
+        if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
+            classic_history_panel(cell,mine,f"cell_history_{cell}")
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
