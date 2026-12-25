@@ -75,11 +75,33 @@ class Resources:
                     ram=os.sysconf("SC_PHYS_PAGES")*os.sysconf("SC_PAGE_SIZE")/MIB
                 except (OSError,ValueError,AttributeError):
                     pass
-            raw=self._command(["ps","-o","rss=","-p",str(os.getpid())])
-            if raw.isdigit():
-                rss=int(raw)/1024
+            # Account for live spectral subprocesses as well as the parent.
+            # Child %CPU is an OS estimate, while the parent is sampled from
+            # its cumulative CPU time. Shared pages can be counted twice.
+            raw=self._command(["ps","-axo","pid=,ppid=,%cpu=,rss="])
+            rows={}
+            for line in raw.splitlines():
+                try:
+                    pid,ppid,pcpu,prss=line.split()
+                    rows[int(pid)]=(int(ppid),float(pcpu),int(prss))
+                except (ValueError,TypeError):
+                    pass
+            owner=os.getpid()
+            family={owner}
+            while True:
+                enlarged=family | {pid for pid,row in rows.items() if row[0] in family}
+                if enlarged==family:
+                    break
+                family=enlarged
+            if owner in rows:
+                rss=sum(rows[pid][2] for pid in family if pid in rows)/1024
+                usage+=sum(rows[pid][1] for pid in family if pid!=owner and pid in rows)
+            else:
+                raw=self._command(["ps","-o","rss=","-p",str(owner)])
+                if raw.isdigit():
+                    rss=int(raw)/1024
             self._cached=dict(mode=self.mode,configured_slots=self.limit,logical_cores=os.cpu_count(),
-                              cpu_pct=round(usage,1),cpu_total_pct=round(usage/max(1,os.cpu_count() or 1),1),
+                              cpu_pct=round(usage,1),cpu_total_pct=round(min(100.,usage/max(1,os.cpu_count() or 1)),1),
                               fft_threads_per_job=self.parallelism(),rss_mib=round(rss,1) if rss is not None else None,
                               memory_mib=round(ram,1) if ram is not None else None,free_memory_pct=free)
             self._sample_at=now
@@ -88,7 +110,11 @@ class Resources:
         """Independent FFTs per video, budgeted across configured job slots."""
         if self.mode=="balanced":
             return 1
-        return max(1,min(3,(os.cpu_count() or 2)//self.limit-1))
+        free=self._cached.get("free_memory_pct")
+        capacity=max(1,min(6,(os.cpu_count() or 2)//self.limit-2))
+        if free is not None and free < 20:
+            return min(2,capacity)
+        return capacity
 
     def slots(self, sample=None):
         """Conservative Mac admission control. Never cancel running jobs."""

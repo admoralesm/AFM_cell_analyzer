@@ -447,7 +447,7 @@ def main():
         worker = Worker(rp.Relay(connect(args.secrets)),mode=args.mode)
         try:
             import cv2
-            cv2.setNumThreads(2 if args.mode!="balanced" else 1)
+            cv2.setNumThreads(1)  # Avoid oversubscription with our frame/FFT workers.
         except Exception:
             pass
         try:

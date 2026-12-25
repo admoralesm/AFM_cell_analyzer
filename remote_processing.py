@@ -25,12 +25,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 6
+CELL_TRACKING_RELAY_VERSION = 7
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (

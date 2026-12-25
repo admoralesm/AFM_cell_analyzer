@@ -839,7 +839,7 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 6
+AFM_EXPECTED_RELAY_VERSION = 7
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py")
@@ -18032,6 +18032,8 @@ def afm_progress_graph(job, snapshot, key):
         st.caption("Reading the original video from OneDrive or the local cache.")
     elif state=="Returning result":
         st.caption("Measurements finished. Packaging and returning the result.")
+    elif state=="Processing" and raw.get("shortening_preview"):
+        st.caption("Cell shortening is ready. Completing the additional measurements on the Mac.")
     elif state=="Processing" and total and done>=total:
         st.caption("Frame reading complete. Calculating the final measurements on the Mac.")
     if total or resources:
@@ -18041,15 +18043,15 @@ def afm_progress_graph(job, snapshot, key):
         cpu=resources.get("cpu_total_pct")
         if cpu is None and resources.get("cpu_pct") is not None and resources.get("logical_cores"):
             cpu=resources["cpu_pct"]/max(1,resources["logical_cores"])
-        c3.metric("Mac CPU · worker",f"{float(cpu):.1f}%" if cpu is not None else "—",help="Worker process CPU as a share of all logical cores; not overall Mac CPU.")
+        c3.metric("Mac CPU · worker",f"{float(cpu):.1f}%" if cpu is not None else "—",help="Estimated CPU used by the worker and its calculation subprocesses, as a share of all logical cores.")
         parts=[]
         if resources.get("rss_mib") is not None:
             ram=resources.get("memory_mib")
-            parts.append(f"Worker RAM {resources['rss_mib']/1024:.2f} GB"+(f" / {ram/1024:.1f} GB installed" if ram else ""))
+            parts.append(f"Worker family RAM (est.) {resources['rss_mib']/1024:.2f} GB"+(f" / {ram/1024:.1f} GB installed" if ram else ""))
         if resources.get("free_memory_pct") is not None:
             parts.append(f"Memory pressure free {resources['free_memory_pct']}%")
         if resources.get("fft_threads_per_job") is not None:
-            parts.append(f"{resources['fft_threads_per_job']} configured calculation threads/job")
+            parts.append(f"{resources['fft_threads_per_job']} configured calculation workers/job")
         if resources.get("mode"):
             parts.append(f"{str(resources['mode']).title()} · {resources.get('active_jobs',0)} active / {resources.get('admitted_slots',1)} admitted")
         if parts:

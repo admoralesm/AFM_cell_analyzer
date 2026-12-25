@@ -51,6 +51,46 @@ from classic_cell_tracking import FPS_FIX, RobustCapture  # noqa: F401  (re-expo
 
 VERSION = "1.9.7"
 
+# Keep the entire original measurement pipeline, but allow several independent
+# frame transforms to overlap. Batch limits include input BGR and both output
+# arrays plus transient work space; never buffer the entire video.
+FRAME_BATCH_BUDGET = 384 * 1024 * 1024
+FRAME_BATCH_MAX = 96
+
+
+def _frame_batch_size(height, width, parallelism):
+    if parallelism <= 1:
+        return 1
+    # 12 bytes/pixel is conservative for uint8 BGR, float32 normalized
+    # images, the half-size image, and temporary conversion arrays.
+    return max(1, min(FRAME_BATCH_MAX,
+                      FRAME_BATCH_BUDGET // max(1, 12 * height * width)))
+
+
+def _prepared_batches(cap, count, height, width, pool, preprocess):
+    """Decode once, in chronological order, on the capture-owning thread.
+    Queue a bounded batch of independent normalizations while decoding.
+    The consumer gets exactly the captured timestamp for every frame.
+    """
+    size = _frame_batch_size(height, width, 2 if pool else 1)
+    for base in range(0, count, size):
+        pending = []
+        for i in range(base, min(count, base + size)):
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            timestamp = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if pool is None:
+                pending.append((i, timestamp, preprocess(frame)))
+            else:
+                pending.append((i, timestamp, pool.submit(preprocess, frame)))
+        if not pending:
+            break
+        yield [(i, stamp, future.result() if pool else future)
+               for i, stamp, future in pending]
+        if len(pending) < min(size, count - base):
+            break
+
 
 class Config:
     """The desktop app's settings that the analysis reads."""
@@ -141,6 +181,141 @@ class Signal:
 
 
 # --------------------------------------------- the desktop class, as is ---
+
+def _sarcomere_functions(pmax, w, min_run, nfft):
+    """The original per-profile math, shared by parent and subprocesses."""
+    C = Config
+    f = np.fft.rfftfreq(nfft)
+    from functools import lru_cache
+
+    @lru_cache(maxsize=32)
+    def hann(n):
+        return np.hanning(n)
+
+    @lru_cache(maxsize=4)
+    def band(f_lo, f_hi):
+        sel = np.nonzero((f >= f_lo) & (f <= f_hi))[0]
+        wide = np.nonzero((f >= 0.5 * f_lo) & (f <= min(0.5, 1.5 * f_hi)))[0]
+        return sel, wide
+
+    def clean_runs(row):
+        """Stretches of the profile NOT covered by the probe: darker
+        than AUTO_SL_DARK_FRAC x the cell's usual brightness counts as
+        covered (judged on the profile smoothed over ~3 sarcomeres, so
+        texture and striations do not count), grown 3 px for the
+        shadow's soft edge. -> list of (start, end)."""
+        ks = int(max(5, round(3 * pmax))) | 1
+        sm = np.convolve(np.pad(row, ks // 2, mode="edge"),
+                         np.ones(ks) / ks, mode="valid")
+        ref_lvl = float(np.percentile(sm, 75))
+        bad = ~(sm >= float(C.AUTO_SL_DARK_FRAC) * ref_lvl)
+        if not bad.any():
+            return [(0, row.shape[0])]
+        bad = np.convolve(bad.astype(float), np.ones(7), "same") > 0
+        runs, i0 = [], None
+        for i_, g_ in enumerate(np.r_[~bad, False]):
+            if g_ and i0 is None:
+                i0 = i_
+            elif not g_ and i0 is not None:
+                runs.append((i0, i_))
+                i0 = None
+        return runs
+
+    def prep(row):
+        """every clear stretch long enough, detrended and Hann
+        windowed -> list of 1-D arrays (empty = nothing usable)"""
+        segs = []
+        for r0, r1 in clean_runs(row):
+            if r1 - r0 < min_run:
+                continue
+            x = row[r0:r1]
+            h = w // 2
+            xp = np.pad(x, (h, h), mode="reflect")
+            cs = np.cumsum(np.r_[0.0, xp])
+            x = x - (cs[w:] - cs[:-w]) / float(w)
+            segs.append(x * hann(x.shape[0]))
+        return segs
+
+    def power_of(segs):
+        """summed power spectrum of all clear stretches"""
+        pw = None
+        for x in segs:
+            p_ = np.abs(np.fft.rfft(x, n=nfft)) ** 2
+            pw = p_ if pw is None else pw + p_
+        return pw
+
+    def peak(pw, f_lo, f_hi):
+        """-> (period px, snr) of the strongest peak in [f_lo, f_hi]."""
+        sel, wide = band(f_lo, f_hi)
+        if sel.size < 3:
+            return float("nan"), 0.0
+        j = sel[int(np.argmax(pw[sel]))]
+        if j <= 0 or j >= f.size - 1:
+            return float("nan"), 0.0
+        y0, y1, y2 = (math.log(pw[j - 1] + 1e-30),
+                      math.log(pw[j] + 1e-30),
+                      math.log(pw[j + 1] + 1e-30))
+        den = y0 - 2 * y1 + y2
+        d = 0.5 * (y0 - y2) / den if abs(den) > 1e-12 else 0.0
+        fp = f[j] + float(np.clip(d, -0.5, 0.5)) * (f[1] - f[0])
+        noise = float(np.median(pw[wide])) if wide.size else 0.0
+        snr = float(pw[j] / noise) if noise > 0 else 0.0
+        return (1.0 / fp if fp > 0 else float("nan")), snr
+
+    return prep, power_of, peak
+
+
+def _sarcomere_chunk(raw, pmax, w, min_run, nfft, lo, hi):
+    """Each row is independent after the *same* reference band is found."""
+    prep, power_of, peak = _sarcomere_functions(pmax,w,min_run,nfft)
+    sl = np.full(len(raw), np.nan)
+    snr = np.zeros(len(raw))
+    for i, row in enumerate(raw):
+        x = prep(row)
+        if x:
+            sl[i], snr[i] = peak(power_of(x),lo,hi)
+    return sl, snr
+
+
+def _parallel_sarcomere_rows(raw,pmax,w,min_run,nfft,lo,hi,parallelism):
+    """Run independent spectral batches in spawn-safe CPU processes.
+    One video, a bounded number of small input arrays in flight.
+    """
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    from collections import deque
+    workers = max(1,min(6,int(parallelism)))
+    if workers == 1 or len(raw) < 12000:
+        return _sarcomere_chunk(raw,pmax,w,min_run,nfft,lo,hi)
+    sl = np.full(len(raw),np.nan)
+    snr = np.zeros(len(raw))
+    # Up to 4 MiB per block, with at most two blocks per process.
+    batch = max(1,min(1024,4*1024**2//max(1,raw.shape[1]*raw.dtype.itemsize)))
+    starts = iter(range(0,len(raw),batch))
+    try:
+        with ProcessPoolExecutor(max_workers=workers,mp_context=get_context("spawn")) as pool:
+            pending = deque()
+            def submit_next():
+                i = next(starts,None)
+                if i is not None:
+                    pending.append((i,pool.submit(_sarcomere_chunk,raw[i:i+batch],
+                                                  pmax,w,min_run,nfft,lo,hi)))
+            for _ in range(2*workers):
+                submit_next()
+            while pending:
+                i,future = pending.popleft()
+                a,b = future.result()
+                sl[i:i+len(a)],snr[i:i+len(b)] = a,b
+                submit_next()
+        return sl,snr
+    except Exception as exc:
+        # Unsupported process creation or a crashed child must not discard
+        # an otherwise valid video. Recompute the identical measurements.
+        import warnings
+        warnings.warn(f"Parallel sarcomere calculation unavailable ({type(exc).__name__}); "
+                      "using the identical single-process calculation.", RuntimeWarning)
+        return _sarcomere_chunk(raw,pmax,w,min_run,nfft,lo,hi)
+
 
 class AutoCellAnalysis:
     """v1.8 — automatic analysis of a 10x clip. Nothing is picked by hand.
@@ -787,7 +962,7 @@ class AutoCellAnalysis:
             return AutoCellAnalysis._local_shifts_block(P, ref, centers, hw, maxs)
         # Keep a bounded number of independent 4096-row blocks in flight.
         from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(4, int(parallelism)))
+        workers = max(1, min(6, int(parallelism)))
         shifts = np.empty((n,len(centers)),float)
         scores = np.empty_like(shifts)
         starts = range(0,n,4096)
@@ -1295,66 +1470,90 @@ class AutoCellAnalysis:
             dark_frac = float(Config.AUTO_PROBE_DARK_FRAC)
             conf = float(Config.AUTO_CELL_MATCH_CONF)
             n_done = 0
-            for i in range(n_total):
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    break
-                t_ms[i] = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-                frames_idx[i] = start_frame + i
+            workers = max(1, min(6, int(parallelism)))
+
+            def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
-
-                # -- cell position (rigid shift vs the reference) --
-                ndx, ndy, sc, nf = follow_cell(
-                    nrm, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
-                if nf == 0:
-                    ndx, ndy, sc, nf = follow_cell(
-                        nrm, ldx, ldy, int(Config.AUTO_CELL_RECOVER_PAD))
-                if nf > 0:
-                    ldx, ldy = ndx, ndy
-                cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
-                prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
-
-                # -- probe tip --
                 small = cv2.resize(nrm, (w // 2, h // 2),
                                    interpolation=cv2.INTER_AREA)
-                if prev_small is not None:
-                    chg[i] = float(np.mean(np.abs(small - prev_small)))
-                prev_small = small
-                pmask = small < dark_frac
-                if probe is not None:
-                    m = None
-                    radius = float(probe["radius"])
-                    if np.isfinite([pcx,pcy]).all():
-                        m = A._measure_probe(nrm, tracking_probe, pcx, pcy)
-                    if not A.probe_measurement_visible(m,radius,nrm.shape):
-                        m = None
-                        if i % 5 == 0:
-                            p2 = A.find_probe(nrm)
-                            if A.probe_recovery_candidate(p2,radius):
-                                candidate = dict(p2,radius=radius)
-                                found = A._measure_probe(nrm,candidate,*p2["center"])
-                                if A.probe_measurement_visible(found,radius,nrm.shape):
-                                    m,tracking_probe = found,candidate
-                        # Never display the last known center as an observation.
-                        # Keep the last position only as a search seed.
-                    if m is not None:
-                        pcx, pcy = m[0], m[1]
-                        pxs[i], pys[i], psharp[i] = m
-                        dmin = float(np.min(np.hypot(
-                            cont[:, 0] + cdx[i] - pcx,
-                            cont[:, 1] + cdy[i] - pcy)))
-                        gap[i] = dmin - float(probe["radius"])
-                yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),
-                             0, pmask.shape[0] - 1)
-                xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),
-                             0, pmask.shape[1] - 1)
-                overlap[i] = float(pmask[yy, xx].mean())
+                return nrm, small
 
-                n_done = i + 1
-                if progress_callback is not None and (
-                        i % 10 == 0 or i == n_total - 1):
-                    if progress_callback(i + 1, n_total):
-                        return None
+            def follow_cells(batch):
+                nonlocal ldx, ldy
+                # This state chain is strictly chronological, as before.
+                for i, stamp, (nrm, small) in batch:
+                    t_ms[i] = stamp
+                    frames_idx[i] = start_frame + i
+                    ndx, ndy, sc, nf = follow_cell(
+                        nrm, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
+                    if nf == 0:
+                        ndx, ndy, sc, nf = follow_cell(
+                            nrm, ldx, ldy, int(Config.AUTO_CELL_RECOVER_PAD))
+                    if nf > 0:
+                        ldx, ldy = ndx, ndy
+                    cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
+                    prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
+                    pmask = small < dark_frac
+                    yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),
+                                 0, pmask.shape[0] - 1)
+                    xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),
+                                 0, pmask.shape[1] - 1)
+                    overlap[i] = float(pmask[yy, xx].mean())
+
+            def follow_probe(batch):
+                nonlocal prev_small, pcx, pcy, tracking_probe
+                # Independent state chain: neither the probe search nor
+                # repeat-frame detection depends on the cell's position.
+                for i, stamp, (nrm, small) in batch:
+                    if prev_small is not None:
+                        chg[i] = float(np.mean(np.abs(small - prev_small)))
+                    prev_small = small
+                    if probe is not None:
+                        m = None
+                        radius = float(probe["radius"])
+                        if np.isfinite([pcx,pcy]).all():
+                            m = A._measure_probe(nrm, tracking_probe, pcx, pcy)
+                        if not A.probe_measurement_visible(m,radius,nrm.shape):
+                            m = None
+                            if i % 5 == 0:
+                                p2 = A.find_probe(nrm)
+                                if A.probe_recovery_candidate(p2,radius):
+                                    candidate = dict(p2,radius=radius)
+                                    found = A._measure_probe(nrm,candidate,*p2["center"])
+                                    if A.probe_measurement_visible(found,radius,nrm.shape):
+                                        m,tracking_probe = found,candidate
+                        if m is not None:
+                            pcx, pcy = m[0], m[1]
+                            pxs[i], pys[i], psharp[i] = m
+
+            from concurrent.futures import ThreadPoolExecutor
+            from contextlib import nullcontext
+            with (ThreadPoolExecutor(max_workers=workers,
+                                      thread_name_prefix="afm-frame")
+                  if workers > 1 else nullcontext(None)) as pool:
+                for batch in _prepared_batches(cap,n_total,h,w,pool,preprocess):
+                    # Track the cell and sphere concurrently, never split a
+                    # stateful tracker into independently initialized chunks.
+                    probe_work = pool.submit(follow_probe,batch) if pool else None
+                    follow_cells(batch)
+                    if probe_work is not None:
+                        probe_work.result()
+                    else:
+                        follow_probe(batch)
+                    for i, _stamp, _frame in batch:
+                        if probe is not None and np.isfinite(pxs[i]):
+                            dmin = float(np.min(np.hypot(
+                                cont[:, 0] + cdx[i] - pxs[i],
+                                cont[:, 1] + cdy[i] - pys[i])))
+                            gap[i] = dmin - float(probe["radius"])
+                        n_done = i + 1
+                        if progress_callback is not None and (
+                                i % 10 == 0 or i == n_total - 1):
+                            if progress_callback(i + 1, n_total):
+                                return None
+                    # Release the processed video images before decoding
+                    # the next batch; retain only scalar/strip measurements.
+                    del batch
 
             if n_done < 3:
                 raise RuntimeError("Too few readable frames in the range.")
@@ -1475,7 +1674,7 @@ class AutoCellAnalysis:
             ev = A.detect_events(t, length_pct)
             # v1.9: sarcomere length from the striations, every frame
             try:
-                slr = A.sarcomere_lengths(prof, geo, L, um, n_ref)
+                slr = A.sarcomere_lengths(prof, geo, L, um, n_ref, parallelism=parallelism)
             except Exception as _e:
                 slr = {"sl_px": np.full(n_done, np.nan), "sl_um": None,
                        "sl_snr": np.zeros(n_done), "sl_found": False,
@@ -1811,7 +2010,7 @@ class AutoCellAnalysis:
 
     @staticmethod
     def sarcomere_lengths(prof: np.ndarray, geo: dict, length_px: float,
-                          um_per_px: Optional[float], n_ref: int) -> dict:
+                          um_per_px: Optional[float], n_ref: int, parallelism=1) -> dict:
         """v1.9: sarcomere length on every frame from the striation pattern.
 
         prof[i] is the cell's brightness along its long axis on frame i
@@ -1853,73 +2052,8 @@ class AutoCellAnalysis:
         raw = prof[:, a:b].astype(np.float64)
         w = AutoCellAnalysis._odd(max(5.0, 2.5 * pmax))
         min_run = int(max(16, 5 * pmax))
-        def clean_runs(row):
-            """Stretches of the profile NOT covered by the probe: darker
-            than AUTO_SL_DARK_FRAC x the cell's usual brightness counts as
-            covered (judged on the profile smoothed over ~3 sarcomeres, so
-            texture and striations do not count), grown 3 px for the
-            shadow's soft edge. -> list of (start, end)."""
-            ks = int(max(5, round(3 * pmax))) | 1
-            sm = np.convolve(np.pad(row, ks // 2, mode="edge"),
-                             np.ones(ks) / ks, mode="valid")
-            ref_lvl = float(np.percentile(sm, 75))
-            bad = ~(sm >= float(C.AUTO_SL_DARK_FRAC) * ref_lvl)
-            if not bad.any():
-                return [(0, row.shape[0])]
-            bad = np.convolve(bad.astype(float), np.ones(7), "same") > 0
-            runs, i0 = [], None
-            for i_, g_ in enumerate(np.r_[~bad, False]):
-                if g_ and i0 is None:
-                    i0 = i_
-                elif not g_ and i0 is not None:
-                    runs.append((i0, i_))
-                    i0 = None
-            return runs
-
-        def prep(row):
-            """every clear stretch long enough, detrended and Hann
-            windowed -> list of 1-D arrays (empty = nothing usable)"""
-            segs = []
-            for r0, r1 in clean_runs(row):
-                if r1 - r0 < min_run:
-                    continue
-                x = row[r0:r1]
-                h = w // 2
-                xp = np.pad(x, (h, h), mode="reflect")
-                cs = np.cumsum(np.r_[0.0, xp])
-                x = x - (cs[w:] - cs[:-w]) / float(w)
-                segs.append(x * np.hanning(x.shape[0]))
-            return segs
-
         nfft = 1 << int(math.ceil(math.log2(max(64, 32 * raw.shape[1]))))
-        f = np.fft.rfftfreq(nfft)
-
-        def power_of(segs):
-            """summed power spectrum of all clear stretches"""
-            pw = None
-            for x in segs:
-                p_ = np.abs(np.fft.rfft(x, n=nfft)) ** 2
-                pw = p_ if pw is None else pw + p_
-            return pw
-
-        def peak(pw, f_lo, f_hi):
-            """-> (period px, snr) of the strongest peak in [f_lo, f_hi]."""
-            sel = np.nonzero((f >= f_lo) & (f <= f_hi))[0]
-            if sel.size < 3:
-                return float("nan"), 0.0
-            j = sel[int(np.argmax(pw[sel]))]
-            if j <= 0 or j >= f.size - 1:
-                return float("nan"), 0.0
-            y0, y1, y2 = (math.log(pw[j - 1] + 1e-30),
-                          math.log(pw[j] + 1e-30),
-                          math.log(pw[j + 1] + 1e-30))
-            den = y0 - 2 * y1 + y2
-            d = 0.5 * (y0 - y2) / den if abs(den) > 1e-12 else 0.0
-            fp = f[j] + float(np.clip(d, -0.5, 0.5)) * (f[1] - f[0])
-            wide = np.nonzero((f >= 0.5 * f_lo) & (f <= min(0.5, 1.5 * f_hi)))[0]
-            noise = float(np.median(pw[wide])) if wide.size else 0.0
-            snr = float(pw[j] / noise) if noise > 0 else 0.0
-            return (1.0 / fp if fp > 0 else float("nan")), snr
+        prep, power_of, peak = _sarcomere_functions(pmax,w,min_run,nfft)
 
         nr = int(max(1, min(n, n_ref)))
         acc, cnt = None, 0
@@ -1943,15 +2077,8 @@ class AutoCellAnalysis:
             out["sl_snr_ref"] = snr_ref
             return out
         lo, hi = 1.0 / (1.25 * p_ref), 1.0 / max(nyq, 0.75 * p_ref)
-        sl = np.full(n, np.nan)
-        snr = np.zeros(n)
-        for i in range(n):
-            x = prep(raw[i])
-            if not x:
-                continue
-            p, q = peak(power_of(x), lo, hi)
-            snr[i] = q
-            sl[i] = p
+        sl, snr = _parallel_sarcomere_rows(
+            raw,pmax,w,min_run,nfft,lo,hi,parallelism)
         sl[~(snr >= float(C.AUTO_SL_MIN_SNR))] = np.nan
         # single-frame spikes (noise picked a neighbouring peak): a value
         # more than AUTO_SL_SPIKE_FRAC of the resting period away from the
