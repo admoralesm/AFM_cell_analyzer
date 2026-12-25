@@ -1424,11 +1424,12 @@ DEFAULTS = {
     "vz_zoom": 1.0,
     # The probe sphere: its real diameter, and whether the automatic
     # analysis takes it as the probe tip (desktop v1.9.7).
-    "sp_um": 40.0,
+    "sp_um": 30.0,
     "au_use_sphere": True,
     # The automatic analysis (v1.9.7) on the same video.
     "au_start": 0,
     "au_end": 0,
+    "afm_video_task": "outline",
     "au_probe_um": 40.0,
     "au_hint": True,
     "au_smooth": 5,
@@ -1792,6 +1793,7 @@ NEW_CELL_CLEARS = (
     "video_path", "video_info", "video_track",
     "video_name", "video_link", "eps_percent_fix",
     "video_saved_frame", "video_saved_frame_index", "pw_boundary_search",
+    "ot_result", "ot_signature", "ot_video", "_ot_exports",
     "_pw_auto_found", "pw_placements", "pw_selected", "pw_reach_note",
     # The way of fitting is a property of the cell type, not of the cell
     # before this one: a C2C12 starts on the carried-forward fit.
@@ -9016,7 +9018,8 @@ def curve_folder_stepper():
 # Where each reading is kept. Tracking is slow enough that it must survive a
 # rerun, and stale enough after a change of markers that it must be thrown
 # away on purpose rather than left to look current.
-MOTION_KEYS = ("mt_result", "mt_signature", "au_result", "au_signature")
+MOTION_KEYS = ("mt_result", "mt_signature", "au_result", "au_signature",
+               "ot_result", "ot_signature", "ot_video", "_ot_exports")
 
 
 def clamp_int(value, low, high):
@@ -9419,7 +9422,9 @@ def motion_use_file(destination, name):
                   "_au_scale_auto", "vw_frame", "_afm_outline_frame",
                   "_afm_outline_video", "_mt_points_frame", "_mt_points_video",
                   "mt_seed_source", "mt_manual_coordinates", "mt_roi_x", "mt_roi_y",
-                  "mt_found", "mt_find_note"):
+                  "mt_found", "mt_find_note", "ot_end", "ot_preview",
+                  "ot_export", "_sp_manual_next", "_sp_click", "_sp_note",
+                  "sp_r_adj", "au_outline_src", "otkeep_cell"):
         st.session_state.pop(stale, None)
     for index in range(4):
         st.session_state.pop(f"mt_x{index}", None)
@@ -10368,12 +10373,56 @@ def stage_edit(frame_no, row, held):
     return edit
 
 
+def outline_paint_view(image, box, scale, res, frame_no):
+    """Draw a true frame-specific outline sample, not four fiducials."""
+    cv = ct.cv2
+    image = image.copy()
+    frames = np.asarray(res.get("preview_frames", []), dtype=int)
+    ii = int(np.searchsorted(frames, int(frame_no)))
+    if ii >= len(frames) or frames[ii] != int(frame_no):
+        return image
+    pts = np.asarray(res["preview_xy"][ii], dtype=float)
+    valid = np.flatnonzero(np.isfinite(pts).all(axis=1))
+    hidden = np.asarray(res["preview_hidden"][ii], bool)
+    for run in np.split(valid,np.flatnonzero(np.diff(valid)!=1)+1):
+        if len(run)<3:
+            continue
+        view_pts = np.rint(to_view(pts[run], box, scale)).astype(int)
+        for j in range(len(view_pts)):
+            k = (j + 1) % len(view_pts)
+            inferred = bool(hidden[run[j]] or hidden[run[k]])
+            if inferred and j % 4 >= 2:
+                continue
+            color = (0, 160, 255) if inferred else (75, 225, 90)
+            cv.line(image, tuple(view_pts[j]), tuple(view_pts[k]), color, 2, cv.LINE_AA)
+    row = int(frame_no) - int(res["start_frame"])
+    if 0 <= row < len(res["frames"]):
+        ends = np.asarray(res["ends_xy"][row], dtype=float)
+        if np.isfinite(ends).all():
+            a, b = np.rint(to_view(ends, box, scale)).astype(int)
+            cv.line(image, tuple(a), tuple(b), (255, 220, 40), 1, cv.LINE_AA)
+    return image
+
+
 def stage_paint(frame, box, view, scale, frame_no, mode):
     """The frame on show with everything that belongs on it (RGB out)."""
     s = st.session_state
     cv = ct.cv2
     image = view.copy()
+    primary_outline = (s.get("afm_video_task", "outline") == "outline"
+                       and mode not in (STAGE_CORNERS, STAGE_CORRECT))
+    outline_res = s.get("ot_result") if primary_outline else None
+    if s.get("ot_video") != (s.get("video_path"), video_signature()):
+        outline_res = None
     circle = sphere_circle()
+    if outline_res is not None and mode != STAGE_SPHERE:
+        idx = int(frame_no) - int(outline_res["start_frame"])
+        if 0 <= idx < len(outline_res["frames"]):
+            xy = np.asarray(outline_res["probe_xy"][idx], dtype=float)
+            if np.isfinite(xy).all():
+                circle = (float(xy[0]), float(xy[1]), float(outline_res["sphere_radius_px"]))
+            else:
+                circle = None
     if circle and (mode == STAGE_SPHERE or s.get("vs_show_sphere", True)):
         c = to_view([circle[:2]], box, scale)[0]
         image = cv.cvtColor(sphere_paint(image, tuple(c), None,
@@ -10388,10 +10437,18 @@ def stage_paint(frame, box, view, scale, frame_no, mode):
         cv.drawMarker(image, p, (255, 255, 255), cv.MARKER_CROSS, 12, 1,
                       cv.LINE_AA)
     outline = [tuple(p) for p in (s.get("au_outline") or [])]
-    if outline and (mode == STAGE_OUTLINE
-                    or s.get("vs_show_contour", True)):
+    reference_frame = int(s.get("_afm_outline_frame", s.get("au_start", 0)))
+    if outline and (mode == STAGE_OUTLINE or
+                    (s.get("vs_show_contour", True) and
+                     (not primary_outline or int(frame_no) == reference_frame)
+                     and (outline_res is None or mode == STAGE_DETECT))):
         picked = s.get("au_outline_pick") if mode == STAGE_OUTLINE else None
         draw_outline(image, outline, box, scale, picked)
+    if primary_outline:
+        if (outline_res is not None and mode not in (STAGE_OUTLINE, STAGE_DETECT)
+                and s.get("vs_show_contour", True)):
+            image = outline_paint_view(image, box, scale, outline_res, frame_no)
+        return cv.cvtColor(image, cv.COLOR_BGR2RGB)
     microns = motion_microns()
     result, held = stage_result()
     row = stage_row(result, frame_no)
@@ -10631,6 +10688,11 @@ def stage_cell_status():
     contour = s.get("au_outline") or []
     source = {"auto": "auto-detected", "drawn": "drawn"}.get(
         s.get("au_outline_src"), "")
+    if s.get("afm_video_task", "outline") == "outline":
+        st.caption(f"Whole-cell contour: **{len(contour)} vertices**"
+                   + (f", {source}" if contour and source else "")
+                   + (f" · Reference frame {int(s.get('_afm_outline_frame', s.get('au_start', 0)))}" if contour else " · Select the relaxed cell."))
+        return
     st.caption(
         f"Contour **{len(contour)}** vert{'ex' if len(contour) == 1 else 'ices'}"
         + (f", {source}" if contour and source else "")
@@ -10655,8 +10717,9 @@ def stage_detect_cell(path, frame_no, hint=None):
     details = motion_info(path, video_signature())
     fps = float(details["fps"] or ct.DEFAULT_FPS)
     last = int(details["frame_count"]) - 1
-    picks = sorted({min(last, int(frame_no) + int(round(k * fps / 8)))
-                    for k in range(9)})
+    picks = ([int(frame_no)] if s.get("afm_video_task", "outline") == "outline"
+             else sorted({min(last, int(frame_no) + int(round(k * fps / 8)))
+                          for k in range(9)}))
     frames = [motion_frame(path, video_signature(), f) for f in picks]
     norms = [A.norm_gray(f)[0] for f in frames if f is not None]
     if not norms:
@@ -10924,13 +10987,18 @@ def stage_frame_actions(path, frame, frame_no, fps, last, painted):
 
     f = int(frame_no)
     with st.popover("⏱️ Set this frame as…", **STRETCH):
-        st.button("🎯 Tracking reference frame", key="vw_mt_start",
-                  on_click=put, args=("mt_start", f), **STRETCH)
         c1, c2 = st.columns(2)
-        c1.button("🤖 Analysis start", key="vw_au_start", on_click=put,
-                  args=("au_start", f), **STRETCH)
-        c2.button("🤖 Analysis end", key="vw_au_end", on_click=put,
-                  args=("au_end", f), **STRETCH)
+        if s.get("afm_video_task", "outline") == "outline":
+            st.caption("The outline's own frame is the tracking reference. Select a new outline to change it.")
+            c2.button("Outline tracking end", key="vw_ot_end", on_click=put,
+                      args=("ot_end", f), **STRETCH)
+        else:
+            st.button("🎯 Tracking reference frame", key="vw_mt_start",
+                      on_click=put, args=("mt_start", f), **STRETCH)
+            c1.button("🤖 Analysis start", key="vw_au_start", on_click=put,
+                      args=("au_start", f), **STRETCH)
+            c2.button("🤖 Analysis end", key="vw_au_end", on_click=put,
+                      args=("au_end", f), **STRETCH)
         c1.button("✂️ Clip start", key="vw_clip_lo", on_click=clip_edge,
                   args=(0,), **STRETCH)
         c2.button("✂️ Clip end", key="vw_clip_hi", on_click=clip_edge,
@@ -10974,11 +11042,14 @@ def video_stage(path, details):
     fps = float(details["fps"])
     shape = (int(details["height"]), int(details["width"]))
     s["vw_frame"] = clamp_int(s.get("vw_frame", 0), 0, last)
-    if s.get("vs_mode") not in STAGE_MODES:
+    whole = s.get("afm_video_task", "outline") == "outline"
+    modes = [m for m in STAGE_MODES if not (whole and m == MENU_CORRECT)]
+    cell_steps = [m for m in CELL_ACTIONS if not (whole and m == CELL_FIDUCIALS)]
+    if s.get("vs_mode") not in modes:
         s["vs_mode"] = MENU_INSPECT
     if s.get("vs_view") not in VIEW_ACTIONS:
         s["vs_view"] = list(VIEW_ACTIONS)[0]
-    if s.get("vs_cell") not in CELL_ACTIONS:
+    if s.get("vs_cell") not in cell_steps:
         s["vs_cell"] = CELL_DETECT
     if s.get("vs_sph") not in SPH_PLACEMENTS:
         s["vs_sph"] = SPH_AUTO
@@ -10990,19 +11061,17 @@ def video_stage(path, details):
     with side:
         box_mode = st.container(border=True)
         menu = box_mode.radio(
-            "🖱️ **Click function**", STAGE_MODES, key="vs_mode",
-            captions=[STAGE_MENU_HELP[m] for m in STAGE_MODES],
+            "🖱️ **Click function**", modes, key="vs_mode",
+            captions=[("Detect or draw/edit the entire cell boundary." if whole and m == MENU_CELL else STAGE_MENU_HELP[m]) for m in modes],
             help="Everything is marked on this one image: choose what "
                  "the next click does.")
         if menu == MENU_VIEW:
             box_mode.radio("Action", list(VIEW_ACTIONS), key="vs_view",
                            horizontal=True)
         elif menu == MENU_CELL:
-            box_mode.radio("Step", list(CELL_ACTIONS), key="vs_cell",
-                           help="① finds the cell's boundary by itself; ② "
-                                "draws or corrects that boundary by hand; ③ "
-                                "places the four fiducial points the "
-                                "tracking follows.")
+            box_mode.radio("Step", cell_steps, key="vs_cell",
+                           help=("Detect the whole cell or draw/edit its boundary."
+                                 if whole else "Detect or draw a cell boundary, or place four fiducial points for legacy tracking."))
         elif menu == MENU_PROBE:
             box_mode.radio("Placement", SPH_PLACEMENTS, key="vs_sph",
                            horizontal=True,
@@ -11032,7 +11101,7 @@ def video_stage(path, details):
             elif mode == STAGE_MOVE:
                 st.caption("Each click re-centres the field of view on "
                            "that point at the same magnification.")
-        placed = motion_markers()
+        placed = [] if whole else motion_markers()
         stage_zoom_row(shape, centre=(tuple(np.mean(np.asarray(placed),
                                                     axis=0))
                                       if placed else None))
@@ -11061,7 +11130,7 @@ def video_stage(path, details):
                 clicked = video_panel.stage_image_click(painted, box, int(frame_no),
                                                         mode, video_signature())
             except Exception as exc:
-                st.warning(f"Image selection unavailable: {exc}. Update video_panel.py AND cell_roi/index.html beside this app.py. Until then, use the rectangular search area in Automatic tracking.")
+                st.warning(f"Image selection unavailable: {exc}. Update video_panel.py AND cell_roi/index.html beside this app.py. After updating both files, select the cell outline and sphere again.")
                 st.image(painted, **STRETCH)
         else:
             st.image(painted, **STRETCH)
@@ -11079,8 +11148,9 @@ def video_stage(path, details):
                         value=None if "vs_show_sphere" in s else True)
             st.checkbox("Cell boundary contour", key="vs_show_contour",
                         value=None if "vs_show_contour" in s else True)
-            st.checkbox("Fiducial trajectories", key="mt_trails")
-            st.checkbox("Tracking regions (ROI rings)", key="mt_rings")
+            if not whole:
+                st.checkbox("Fiducial trajectories", key="mt_trails")
+                st.checkbox("Tracking regions (ROI rings)", key="mt_rings")
         stage_frame_actions(path, frame, int(frame_no), fps, last, painted)
 
 
@@ -13629,17 +13699,11 @@ def video_from_cell(cell, name, folder):
         destination = os.path.join(video_dir, f"afm_video_{onedrive_store.safe_name(name)}")
         with open(destination, "wb") as f:
             f.write(data)
-        s["video_path"], s["video_name"] = destination, name
+        motion_use_file(destination, name)
         if rp is not None:
             s["_afm_video_origin"] = rp.file_origin(destination, cell, name, folder, data=data)
         else:
             s.pop("_afm_video_origin", None)
-        s["video_track"] = None
-        s["video_saved_frame"] = s["video_saved_frame_index"] = None
-        try:
-            s["video_info"] = va.probe(destination)
-        except Exception:
-            s["video_info"] = None
         s["db_cell"] = str(cell)
         s["_app_toast"] = f"🎬 {name} of {cell}, open here."
         app_open_tab("🎬 Video: clip and analyze")
@@ -14455,7 +14519,7 @@ def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
             continue
         dashed = bool(trace.line.dash) and trace.line.dash != "solid"
         trace.line.width = line_w * (0.7 if dashed else 1.0)
-        if s.get("vq_connect"):
+        if s.get("vq_connect") and not _ignored.get("preserve_gaps"):
             trace.connectgaps = True
     fig.update_xaxes(linewidth=axis_w, tickwidth=axis_w)
     fig.update_yaxes(linewidth=axis_w, tickwidth=axis_w)
@@ -16792,6 +16856,9 @@ def auto_panel(path, details, run_slot=None):
         except Exception as exc:
             st.error(str(exc))
     job = st.session_state.get("_background_auto_job")
+    if getattr(job, "kind", None) == "outline":
+        st.info("A whole-cell outline job is in progress. Open Cell outline tracking to collect it.")
+        return
     if job is not None:
         status, done, total, elapsed, eta, error = job.snapshot()
         st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
@@ -16837,6 +16904,246 @@ def auto_panel(path, details, run_slot=None):
                        icon="⚠️")
         auto_results_panel(res)
 
+
+
+
+def outline_results_panel(res):
+    """Primary research plots; measured motion and model estimates separate."""
+    s = st.session_state
+    status = np.asarray(res["status"], dtype=int)
+    ok, estimated = status == 1, status == 2
+    scale = float(res["um_per_px"])
+    lengths = np.asarray(res["length_px"], dtype=float)*scale
+    t = np.asarray(res["t"], dtype=float)
+    shortening = np.asarray(res["shortening_pct"], dtype=float)
+    est = np.asarray(res["estimated_shortening_pct"], dtype=float)
+    first = int(res["reference_index"])
+    cols = st.columns(4)
+    cols[0].metric("Reference length (µm)", f"{res['reference_length_px']*scale:.2f}" if first>=0 else "—")
+    cols[1].metric("Peak shortening (%)", f"{np.nanmax(shortening):.2f}" if np.isfinite(shortening).any() else "—")
+    cols[2].metric("Measured frames", f"{100*ok.mean():.1f}%")
+    cols[3].metric("Estimated frames", f"{100*estimated.mean():.1f}%")
+    st.caption(f"Sphere: {res['probe_diameter_um']:g} µm / {2*res['sphere_radius_px']:.2f} px = {scale:.5f} µm/px. "
+               + (f"Normalised to frame {int(res['frames'][first])} (choose a relaxed reference)." if first>=0
+                  else "No directly measured reference length; percentage shortening is unavailable."))
+    if first>0:
+        st.warning("The selected first frame could not be measured reliably. The first directly measured frame is the baseline; verify that it is relaxed before using the percentage values.")
+    st.caption("Whole-cell longitudinal shortening is a proxy for sarcomere shortening; it does not measure individual sarcomere spacing. Orange estimates are excluded from measured shortening and speed.")
+
+    previews = np.asarray(res.get("preview_frames", []), dtype=int)
+    if len(previews):
+        st.markdown("**Review the moving outline**")
+        if s.get("ot_preview") not in previews:
+            s["ot_preview"] = int(previews[0])
+        at = (int(st.select_slider("Preview frame", options=previews.tolist(), key="ot_preview"))
+              if len(previews)>1 else int(previews[0]))
+        shot = motion_frame(s["video_path"], video_signature(), at)
+        if shot is not None:
+            h, w = shot.shape[:2]
+            painted = outline_paint_view(shot, (0,0,w,h), 1., res, at)
+            row = at-int(res["start_frame"])
+            p = np.asarray(res["probe_xy"][row], float)
+            if np.isfinite(p).all():
+                ct.cv2.circle(painted, tuple(np.rint(p).astype(int)),
+                              int(round(res["sphere_radius_px"])), (0,220,255), 2, ct.cv2.LINE_AA)
+            st.image(ct.cv2.cvtColor(painted,ct.cv2.COLOR_BGR2RGB),
+                     caption=({0:"Unavailable — no dependable outline",1:"Measured length",2:"Estimated length — hidden or uncertain endpoint"}[status[row]]
+                              + " · Green: visible boundary; orange dashed: reconstruction; cyan: longitudinal axis; yellow: sphere."), **STRETCH)
+        if len(previews)<len(status):
+            st.caption(f"Showing {len(previews):,} sampled overlays; every readable frame was processed.")
+
+    what=st.radio("Plot", ["Shortening (%)","Cell length (µm)","Shortening speed (µm/s)","Shortening rate (%/s)","Cell displacement (µm)"],
+                  horizontal=True,key="ot_plot")
+    fig=go.Figure()
+    if what=="Shortening (%)":
+        series=[(shortening,"Measured","#1767BB","solid"),(est,"Estimated","#D78824","dash")]
+    elif what=="Cell length (µm)":
+        series=[(np.where(ok,lengths,np.nan),"Measured","#1767BB","solid"),
+                (np.where(estimated,lengths,np.nan),"Estimated","#D78824","dash")]
+    elif what in ("Shortening speed (µm/s)","Shortening rate (%/s)"):
+        from outline_tracking import speed_with_window
+        window=int(st.slider("Speed smoothing (frames; 1 = raw)",1,15,1,step=2,key="ot_speed_smooth"))
+        vel, rate=speed_with_window(t,status,np.asarray(res["length_px"]),scale,res["reference_length_px"],window)
+        series=[(vel if what=="Shortening speed (µm/s)" else rate,
+                 "Measured (raw)" if window==1 else f"Measured ({window}-frame smoothing)","#1767BB","solid")]
+        st.caption("Optional smoothing uses only contiguous directly measured frames. The exported CSV always contains the raw derivative.")
+    else:
+        c=np.asarray(res["center_xy"],float)
+        axes=np.asarray(res["axis_xy"],float)
+        # Displacement relative to the first observable object center.
+        valid=np.isfinite(c).all(axis=1)
+        displacement=np.full(len(c),np.nan)
+        if valid.any():
+            displacement[valid]=np.linalg.norm(c[valid]-c[np.flatnonzero(valid)[0]],axis=1)*scale
+        series=[(np.where(ok,displacement,np.nan),"Measured-length frame","#1767BB","solid"),
+                (np.where(estimated,displacement,np.nan),"Estimated-length frame","#D78824","dash")]
+    for y,label,color,dash in series:
+        fig.add_trace(go.Scatter(x=t,y=np.asarray(y,float),name=label,mode="lines+markers" if dash=="dash" else "lines",
+                                  line=dict(color=color,dash=dash),marker=dict(size=3),connectgaps=False))
+    fig.update_layout(xaxis_title="Video time (s)",yaxis_title=what,template="plotly_white",
+                      height=410,legend=dict(orientation="h",y=1.1),hovermode="x unified")
+    fig.add_hline(y=0,line_color="#C7CED6",line_dash="dot") if "Shortening" in what else None
+    stem=frames_stem(res["start_frame"],res["end_frame"],res["fps"])+"_outline"
+    s["_chart_stats"]=None
+    video_chart(fig,key="whole_outline_"+what,stem=stem,preserve_gaps=True)
+    st.caption("Positive shortening means the cell became shorter. Positive speed means shortening, negative speed means relaxation. Gaps are never interpolated for measurements or differentiated.")
+    if not st.toggle("Prepare CSV and save analysis to cell",key="ot_export",value=False):
+        return
+    if s.get("_ot_exports") is None:
+        # Keep the compatible length-change sign for the Force and motion
+        # workspace; the new researcher-facing trace has positive shortening.
+        table=pd.DataFrame({
+            "frame":res["frames"],"t_s":t,"measurable":ok.astype(int),
+            "quality":np.array(["unavailable","measured","estimated"])[status],
+            "length_pct":-shortening,"shortening_pct":shortening,
+            "estimated_shortening_pct":est,"length_um":np.where(ok,lengths,np.nan),
+            "estimated_length_um":np.where(estimated,lengths,np.nan),
+            "shortening_speed_um_s":res["shortening_speed_um_s"],
+            "shortening_rate_pct_s":res["shortening_rate_pct_s"],
+            "center_x_px":res["center_xy"][:,0],"center_y_px":res["center_xy"][:,1],
+            "width_um":np.where(ok & (res["occluded_fraction"]==0),res["width_px"]*scale,np.nan),
+            "area_um2":np.where(ok & (res["occluded_fraction"]==0),res["area_px"]*scale**2,np.nan),
+            "estimated_width_um":np.where((status>0) & (estimated | (res["occluded_fraction"]>0)),res["width_px"]*scale,np.nan),
+            "estimated_area_um2":np.where((status>0) & (estimated | (res["occluded_fraction"]>0)),res["area_px"]*scale**2,np.nan),
+            "occluded_fraction":res["occluded_fraction"],"outline_match":res["confidence"],
+            "sphere_x_px":res["probe_xy"][:,0],"sphere_y_px":res["probe_xy"][:,1],
+            "sphere_position_observed":res["probe_reliable"].astype(int)})
+        buffer=io.BytesIO()
+        np.savez_compressed(buffer,frames=res["preview_frames"],xy_px=res["preview_xy"],
+                            hidden=res["preview_hidden"],reference_outline=res["reference_outline"])
+        s["_ot_exports"]=(table.to_csv(index=False),buffer.getvalue())
+    csv, outlines=s["_ot_exports"]
+    st.download_button("💾 Download shortening and motion CSV",csv,file_name=stem+"_timeseries.csv",
+                       mime="text/csv",key="ot_csv",**STRETCH)
+    st.download_button("💾 Download sampled outline coordinates",outlines,file_name=stem+"_outlines.npz",
+                       mime="application/octet-stream",key="ot_npz",**STRETCH)
+    summary=pd.DataFrame([
+        ("Reference length",res["reference_length_px"]*scale,"µm"),
+        ("Peak measured shortening",float(np.nanmax(shortening)) if np.isfinite(shortening).any() else None,"%"),
+        ("Measured frames",int(ok.sum()),"frames"),
+        ("Estimated frames",int(estimated.sum()),"frames"),
+        ("Unavailable frames",int((status==0).sum()),"frames"),
+        ("Sphere diameter",res["probe_diameter_um"],"µm"),
+        ("Spatial calibration",scale,"µm/px")],columns=["What","Value","Unit"])
+    origin=s.get("_afm_video_origin") or {}
+    if origin.get("cell"):
+        st.caption(f"Source cell: {origin['cell']} · {origin.get('name','video')}. Verify the destination before saving.")
+        if "otkeep_cell" not in s:
+            s["otkeep_cell"]=origin["cell"]
+    db_data_box("otkeep_","ot_save",f"Video analysis · Whole cell outline · {stem}",
+                "Whole-cell outline shortening",summary,
+                record={"method":res["method"],"video":stem,"scale_um_per_px":scale,
+                        "sphere_diameter_um":res["probe_diameter_um"],
+                        "measured_frames":int(ok.sum()),"estimated_frames":int(estimated.sum()),
+                        "reference_frame":int(res["frames"][first]) if first>=0 else None},
+                extra_files={"timeseries.csv":csv,"outline_samples.npz":outlines},
+                said="Whole-cell outline measurements. Estimated lengths are not direct measurements; the saved length_pct is the signed length change for Force and motion.",
+                button_text="Save outline analysis to cell")
+
+
+def outline_tracking_panel(path, details):
+    """One selected cell, one sphere calibration, one background job."""
+    s=st.session_state
+    try:
+        import outline_tracking as ot
+    except Exception as exc:
+        st.error(f"Whole-cell outline tracking is unavailable: {exc}. Upload outline_tracking.py beside app.py.")
+        return
+    st.markdown("### Whole-cell outline tracking")
+    st.caption("Select the relaxed cell's entire boundary, including the part beneath the sphere where known. The contour follows the cell as an object; no four fiducial points are needed.")
+    outline=s.get("au_outline") or []
+    circle=sphere_circle()
+    last=int(details["frame_count"])-1
+    valid_outline=(len(outline)>=3 and s.get("_afm_outline_video",(path,video_signature()))==(path,video_signature()))
+    start=int(clamp_int(s.get("_afm_outline_frame",s.get("vw_frame",0)) if valid_outline else s.get("vw_frame",0),0,last))
+    def edit_outline():
+        s.update({"vs_mode":MENU_CELL,"vs_cell":CELL_DETECT,"vw_frame":start})
+    def edit_sphere():
+        s.update({"vs_mode":MENU_PROBE,"vw_frame":start})
+    b1,b2=st.columns(2)
+    b1.button("1 · Select / edit cell outline",key="ot_define",on_click=edit_outline,**STRETCH)
+    b2.button("2 · Mark probe sphere",key="ot_calibrate",on_click=edit_sphere,**STRETCH)
+    st.caption(f"Reference frame: {start} · " + (f"{len(outline)} outline vertices" if valid_outline else "No whole-cell outline selected"))
+    if s.get("vs_mode") != MENU_PROBE:
+        st.number_input("Sphere diameter (µm)",0.1,1000.0,step=1.0,key="sp_um")
+    d=float(s.get("sp_um",30.0) or 30.0)
+    circle_on_reference=(circle is not None and int(s.get("sp_frame",start))==start
+                         and not (s.get("vs_sph")==SPH_MANUAL and s.get("_sp_manual_next")=="edge"))
+    if circle_on_reference:
+        st.success(f"Sphere diameter {d:g} µm · fitted diameter {2*circle[2]:.1f} px · {d/(2*circle[2]):.5f} µm/px")
+        st.caption("30 µm is the default for your 100× videos. Adjust the sphere diameter to the known value under Scale calibration.")
+    else:
+        st.info("Mark or re-mark the sphere on the same reference frame as the cell outline. Verify its circle and physical diameter.")
+    stored_end=s.get("ot_end",last)
+    end=int(clamp_int(stored_end,start,last))
+    if s.get("ot_end")!=end:
+        s["ot_end"]=end
+    if last>start:
+        end=int(st.slider("Track through frame",start,last,key="ot_end"))
+    st.caption(f"{end-start+1:,} frames · {(end-start)/float(details['fps']):.2f} s · " +
+               ("Mac worker via OneDrive" if afm_mac_selected() else "Streamlit server"))
+    signature=repr((ot.METHOD,path,video_signature(),start,end,outline,circle,d))
+    job=s.get("_background_auto_job")
+    busy=job is not None or s.get("_background_tracking_job") is not None
+    if st.button("▶️ Start whole-cell tracking",key="ot_run",type="primary",
+                 disabled=busy or not valid_outline or not circle_on_reference or end<=start,**STRETCH):
+        try:
+            settings=dict(start_frame=start,end_frame=end,cell_outline=outline,
+                          probe_circle=circle,probe_diameter_um=d)
+            if afm_mac_selected():
+                new_job=afm_submit_mac("outline",path,signature,settings)
+            else:
+                new_job=AnalysisJob(ot.analyze,path,signature,settings,os.path.basename(path))
+                new_job.kind="outline"
+            s["_background_auto_job"]=new_job
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not start outline tracking: {exc}")
+    if job is not None and getattr(job,"kind",None)=="outline":
+        state,done,total,elapsed,eta,error=job.snapshot()
+        st.caption(f"Whole-cell outline · {state} · {_duration(elapsed)} elapsed")
+        if total:
+            st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} frames")
+        if error:
+            st.warning(error)
+        if state in ("Failed","Cancelled"):
+            if st.button("Clear job and retry",key="ot_retry"):
+                s.pop("_background_auto_job",None);st.rerun()
+        elif state=="Completed":
+            recovered=afm_recovered_source_matches(job,path)
+            same_source=False
+            if rp is not None and getattr(job,"source",None) is not None:
+                try:
+                    same_source=job.source==rp.origin_for(path,s.get("_afm_video_origin"))
+                except Exception:
+                    pass
+            if job.signature!=signature and not (recovered or same_source):
+                st.warning("Return to the original video, outline, sphere and frame range to collect this job.")
+            else:
+                if (same_source or recovered) and job.signature!=signature:
+                    st.info("This is the exact original OneDrive video. The returned result uses the settings from the queued job, not the current controls.")
+            if (job.signature==signature or recovered or same_source) and st.button("Collect completed outline analysis",key="ot_collect",type="primary",**STRETCH):
+                try:
+                    res=job.result
+                    if not isinstance(res,dict) or res.get("method")!=ot.METHOD or "preview_xy" not in res:
+                        raise ValueError("The worker did not return a valid outline result.")
+                    s["ot_result"]=res
+                    s["ot_signature"]=(signature if job.signature==signature else "Original queued settings")
+                    s["ot_video"]=(path,video_signature())
+                    s.pop("_ot_exports",None)
+                    s.pop("ot_preview",None)
+                    s.pop("otkeep_cell",None)
+                    s.pop("_background_auto_job",None)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not collect the outline analysis: {exc}. Retry when OneDrive is available.")
+    elif busy:
+        st.info("Another video analysis is running. Collect or cancel it before starting this analysis.")
+    res=s.get("ot_result")
+    if res is not None and s.get("ot_video")==(path,video_signature()):
+        if s.get("ot_signature")!=signature:
+            st.warning("These are previous settings. Re-run after changing the outline, reference, scale or frame range.")
+        outline_results_panel(res)
 
 
 def mt_warn_on_probe(frame_bgr, seeds, radius, contrast=1.0):
@@ -27202,7 +27509,7 @@ def _afm_processor_panel():
             default = "server"
         s["_afm_processor"] = "Mac worker" if default == "mac" else "This app server"
     st.radio("Video processing location", ["Mac worker", "This app server"],
-             key="_afm_processor", help="Mac worker sends automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
+             key="_afm_processor", help="Mac worker sends whole-cell outline tracking and other automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
     if afm_mac_selected():
         st.caption("Mac must be awake and running Start_AFM_Worker.command. Open videos from the cell's OneDrive files.")
         if st.button("Check Mac worker", key="afm_check_mac_worker"):
@@ -27249,7 +27556,7 @@ def _analysis_manager_panel():
         st.error(error)
     if status in ("Completed", "Failed", "Cancelled"):
         if status == "Completed":
-            st.caption("Return to the original tracking / analysis panel to collect and save your result.")
+            st.caption("Return to the original video and choose its analysis method (Cell outline tracking, Automatic analysis, or Four markers) to collect and save the result.")
             if st.button("Refresh page to collect result", key="_manager_refresh_result"):
                 st.rerun()
         if st.button("Discard job", key="_manager_discard"):
@@ -31538,17 +31845,10 @@ with tab_motion:
     else:
         with st.popover("ℹ️ What this tab does"):
             st.markdown(
-                "Select the four corners of the cell and follow them through "
-                "the compression, or let the **automatic analysis** find the "
-                "probe and the cell by itself and list every contraction. Each "
-                "corner owns one small circular area, and on every frame that "
-                "area is found again by matching it, to a fraction of a pixel, "
-                "against how it looked on the first frame, so the corner cannot "
-                "creep off the spot that was picked. When the probe hides a "
-                "corner it is carried by the other three until its area is seen "
-                "again. What comes out is how fast each part of the cell moved, "
-                "how far, and what the quadrilateral they make does as the cell "
-                "is squashed.")
+                "Whole-cell outline tracking follows the selected object, measures "
+                "longitudinal shortening and speed, and separates measured from "
+                "estimated lengths when the sphere hides the cell. The previous "
+                "automatic analysis and four-fiducial tools are still available.")
 
         # ---- 1 · the video -------------------------------------------
         _loaded = st.session_state.get("video_name") or os.path.basename(
@@ -31594,13 +31894,14 @@ with tab_motion:
                     f"{ct.format_time(details['duration'])}")
 
         if not motion_ok or not details:
-            st.button("▶️ Run Automatic Analysis", key="au_no_video", disabled=True, **STRETCH)
-            st.button("▶️ Start Automatic Tracking", key="mt_no_video", disabled=True, **STRETCH)
+            st.button("▶️ Start whole-cell tracking", key="ot_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
-            auto_run_slot = st.container()
-            st.caption("Automatic analysis uses the range and scale settings below. Open Automatic analysis to review them and collect results.")
             video_facts_panel(motion_path)
+            task=st.radio("Video task", ["outline","legacy_auto","legacy_markers","clip"],
+                          format_func=lambda v: {"outline":"Cell outline tracking","legacy_auto":"Automatic analysis (legacy)",
+                            "legacy_markers":"Four markers (legacy)","clip":"Clip video"}[v],
+                          horizontal=True,key="afm_video_task")
             last = int(details["frame_count"]) - 1
             fps = float(details["fps"])
 
@@ -31610,19 +31911,15 @@ with tab_motion:
             video_stage(motion_path, details)
             with st.expander("📈 Plot options (every plot on this tab)"):
                 video_plot_controls()
-            (motion_auto_tab, motion_track_tab, motion_clip_tab) = st.tabs(
-                ["🤖 Automatic analysis", "🎯 Automatic tracking",
-                 "✂️ Clip the video"])
-            with motion_clip_tab:
-                motion_clip_panel(motion_path, details)
-            with motion_auto_tab:
-                auto_panel(motion_path, details, run_slot=auto_run_slot)
-            with motion_track_tab:
-                st.subheader("Automatic tracking · four points on the cell")
-                st.caption(
-                    "Select a cell outline above or a rectangular search area here. "
-                    "Start Automatic Tracking finds the points and measures "
-                    "long-axis shortening (%) and shortening speed.")
+            if task == "outline":
+                outline_tracking_panel(motion_path,details)
+            elif task == "clip":
+                motion_clip_panel(motion_path,details)
+            elif task == "legacy_auto":
+                auto_panel(motion_path,details)
+            else:
+                st.subheader("Legacy four-marker tracking")
+                st.caption("This optional method tracks four fiducial points, not the entire cell boundary.")
                 if video_panel is None:
                     st.error(
                         "video_panel.py did not load, so automatic "
@@ -47326,6 +47623,7 @@ FM_CLOCK = ("Match one beat by hand", "Find it: the best match anywhere",
             "Find it near my value", "Use my value")
 FM_CONDITIONS = ("Before compression", "After compression", "Control",
                  "Other")
+FM_OUTLINE = "This session's whole-cell outline"
 FM_SESSION = "This session's video analysis"
 FM_CELL = "A video analysis kept in a cell"
 FM_FILE = "A file (the video's _timeseries.csv, or any table)"
@@ -47428,7 +47726,10 @@ def fm_motion(left):
     have = isinstance(res, dict) and "length_pct" in res and "t" in res
     cell = str(s.get("db_cell") or "")
     kept = fm_cell_videos(cell) if cell else []
-    choices = ([FM_SESSION] if have else []) \
+    whole=s.get("ot_result")
+    have_outline=(isinstance(whole,dict) and "shortening_pct" in whole
+                  and s.get("ot_video")== (s.get("video_path"),video_signature()))
+    choices = ([FM_OUTLINE] if have_outline else []) + ([FM_SESSION] if have else []) \
         + ([FM_CELL] if kept else []) + [FM_FILE]
     if s.get("fm_src") not in choices:
         s["fm_src"] = choices[0]
@@ -47455,6 +47756,10 @@ def fm_motion(left):
             st.caption(f"From {cells_md(cell)}, saved "
                        f"{str(row.get('saved_at'))[:16].replace('T', ' ')}.")
             return str(s["fm_cellvid"]), t_, m_, u_
+        if s["fm_src"] == FM_OUTLINE:
+            name = str(s.get("video_name") or "Whole-cell outline")
+            st.caption("Directly measured length change from the whole-cell outline. Estimated or unavailable frames remain blank.")
+            return name, np.asarray(whole["t"],float), -np.asarray(whole["shortening_pct"],float), "%"
         if s["fm_src"] == FM_SESSION:
             name = os.path.basename(str(res.get("video_path") or "video"))
             st.caption(f"The length change found on 🎬 Video for {name}.")

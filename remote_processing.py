@@ -36,7 +36,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "remote_processing.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -135,7 +135,7 @@ class Relay:
 
     def submit(self, kind, source, settings, label, signature):
         _source_valid(source)
-        if kind not in ("tracking", "automatic"):
+        if kind not in ("tracking", "automatic", "outline"):
             raise ValueError("Unknown processing task.")
         self.ensure()
         if len(self.store._children(self.inbox)) >= MAX_PENDING:
@@ -162,7 +162,7 @@ class Relay:
         if request.get("engine") != engine_version():
             raise ValueError("This job used a different analysis version. Keep the original application version to collect it.")
         _source_valid(request.get("source"))
-        if request.get("kind") not in ("tracking", "automatic"):
+        if request.get("kind") not in ("tracking", "automatic", "outline"):
             raise ValueError("Unknown job type.")
         return RemoteJob(self, ident, None, request["label"], request["kind"], request=request)
 
@@ -340,6 +340,12 @@ def unpack_result(body):
 def compute(kind, video_path, settings, progress):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
+    if kind == "outline":
+        from outline_tracking import analyze
+        allowed = {"start_frame", "end_frame", "cell_outline", "probe_circle", "probe_diameter_um"}
+        if not isinstance(settings, dict) or set(settings) != allowed:
+            raise ValueError("Invalid whole-cell outline settings.")
+        return analyze(video_path, progress_callback=progress, **settings)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",
