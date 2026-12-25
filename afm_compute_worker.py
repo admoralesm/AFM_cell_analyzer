@@ -7,16 +7,22 @@ for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLI
     os.environ.setdefault(key, "2")
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 from pathlib import Path
-import tempfile
+import threading
 import time
 import tomllib
 
 import onedrive_store as od
 from afm_request_manager import MANAGER
 import remote_processing as rp
+from afm_mac_runtime import MODES, Resources, SerializedStore, VideoCache
+
+
+class WorkerStopped(Exception):
+    pass
 
 
 def connect(secrets_path):
@@ -36,18 +42,37 @@ def log(message):
 
 
 class Worker:
-    def __init__(self, relay):
+    def __init__(self, relay, mode="balanced", resources=None, cache=None):
         self.relay = relay
+        if not isinstance(relay.store, SerializedStore):
+            relay.store = SerializedStore(relay.store)
         self.engine = rp.engine_version()
         self.last_heartbeat = -1e9
+        self._heartbeat_lock = threading.RLock()
+        self.resources = resources or Resources(mode)
+        self.cache = cache or VideoCache()
+        self.stop_event = threading.Event()
+        self.active_jobs=0
 
     def heartbeat(self, state, force=False):
-        now = time.monotonic()
-        if force or now - self.last_heartbeat >= rp.HEARTBEAT_SECONDS:
-            self.relay.write(self.relay.root + "/worker.json",
-                             {"protocol": rp.PROTOCOL, "engine": self.engine,
-                              "at": time.time(), "state": state})
-            self.last_heartbeat = now
+        with self._heartbeat_lock:
+            now = time.monotonic()
+            if force or now-self.last_heartbeat>=rp.HEARTBEAT_SECONDS:
+                if self.active_jobs and state!="Stopped":
+                    state=f"Processing {self.active_jobs} job(s)"
+                self.relay.write(self.relay.root + "/worker.json",
+                                 {"protocol":rp.PROTOCOL,"engine":self.engine,"at":time.time(),
+                                  "state":state,"resources":self.resource_status()})
+                self.last_heartbeat=now
+
+    def resource_status(self):
+        data=self.resources.snapshot()
+        data["active_jobs"]=self.active_jobs
+        data["admitted_slots"]=self.resources.slots(data)
+        return data
+
+    def request_for(self,entry):
+        return self.relay.read(self.relay.inbox + "/" + entry["name"])
 
     def _retry_publish(self, action):
         # Preserve the computed result while OneDrive recovers. Do not
@@ -62,7 +87,7 @@ class Worker:
                 log(f"OneDrive temporarily unavailable while publishing; waiting {wait:.0f}s.")
                 time.sleep(wait)
 
-    def process(self, entry):
+    def process(self, entry, request=None):
         ident = entry["name"].removesuffix(".json")
         job_path = self.relay.job_path(ident)
         status_path = job_path + "/status.json"
@@ -77,6 +102,10 @@ class Worker:
         first_tick = None
         latest_preview = None
         last_preview = -1e9
+        input_started=None
+        download_s=None
+        compute_s=None
+        returning_started=None
 
         def observe_preview(*args):
             nonlocal latest_preview, last_preview
@@ -99,8 +128,18 @@ class Worker:
                 eta = (time.monotonic() - first_tick[0]) * (total - done) / (done - first_tick[1])
             data = {"id": ident, "state": state, "done": done, "total": total,
                     "elapsed": elapsed, "eta": eta, "at": time.time()}
-            if state == "Processing" and latest_preview is not None:
-                data["preview"] = latest_preview
+            if state=="Processing" and latest_preview is not None:
+                data["preview"]=latest_preview
+            if download_s is not None:
+                data["input_s"]=round(download_s,1)
+            if compute_s is not None:
+                data["compute_s"]=round(compute_s,1)
+            if returning_started is not None and final:
+                data["return_s"]=round(time.monotonic()-returning_started,1)
+            if state in ("Downloading","Processing","Returning result"):
+                data["resources"]=self.resource_status()
+                if first_tick and done>first_tick[1]:
+                    data["frames_per_s"]=round((done-first_tick[1])/max(.001,time.monotonic()-first_tick[0]),2)
             if error:
                 data["error"] = str(error)[:700]
             if final:
@@ -114,6 +153,8 @@ class Worker:
 
         def progress(n, n_total):
             nonlocal done, total, cancelled, last_poll, first_tick
+            if self.stop_event.is_set():
+                raise WorkerStopped()
             done, total = int(n), int(n_total)
             now = time.monotonic()
             if first_tick is None:
@@ -131,7 +172,8 @@ class Worker:
             return cancelled
 
         try:
-            request = self.relay.read(self.relay.inbox + "/" + entry["name"])
+            if request is None:
+                request=self.request_for(entry)
             if not request or request.get("id") != ident or request.get("protocol") != rp.PROTOCOL:
                 raise ValueError("Invalid processing request.")
             if request.get("engine") != self.engine:
@@ -140,42 +182,58 @@ class Worker:
             rp._source_valid(source)
             cancelled = check_cancel()
             if not cancelled:
+                input_started=time.monotonic()
                 status("Downloading")
                 self.heartbeat("Downloading")
                 log(f"Job {ident[:8]}: {request['kind']} · {source['cell']} / {source['name']}")
-                try:
-                    raw = self.relay.store.cell_file(source["cell"], source["name"], source["folder"])
-                except od.OneDriveError as exc:
-                    if od._missing(exc):
-                        raise ValueError("The original cell video is unavailable. Open it again from the correct cell and retry.") from exc
-                    raise
-                if len(raw) != source["size"] or hashlib.sha256(raw).hexdigest() != source["sha256"]:
-                    raise ValueError("The OneDrive video no longer matches the reference opened on the website. Reopen it and retry.")
-                with tempfile.TemporaryDirectory(prefix="afm-worker-") as temp:
-                    video = Path(temp) / ("input" + Path(source["name"]).suffix.lower())
-                    video.write_bytes(raw)
-                    del raw
-                    cancelled = check_cancel()
+                def load_video():
+                    try:
+                        return self.relay.store.cell_file(source["cell"],source["name"],source["folder"])
+                    except od.OneDriveError as exc:
+                        if od._missing(exc):
+                            raise ValueError("The original cell video is unavailable. Open it again from the correct cell and retry.") from exc
+                        raise
+                with self.cache.borrow(source,load_video) as video:
+                    download_s=time.monotonic()-input_started
+                    if self.stop_event.is_set():
+                        raise WorkerStopped()
+                    cancelled=check_cancel()
                     if not cancelled:
                         status("Processing")
-                        if request["kind"] == "outline" and request.get("live_preview") is True:
-                            result = rp.compute(request["kind"], str(video), request["settings"], progress, preview=observe_preview)
-                        else:
-                            result = rp.compute(request["kind"], str(video), request["settings"], progress)
-                        cancelled = cancelled or check_cancel()
+                        options={}
+                        if request["kind"]=="outline":
+                            mode=request.get("tracking_mode","detailed")
+                            if mode not in ("quick","detailed"):
+                                raise ValueError("Invalid Cell Tracking mode.")
+                            if mode=="quick":
+                                options["quick_fps"]=float(request.get("quick_fps",20.))
+                            if request.get("live_preview") is True:
+                                options["preview"]=observe_preview
+                        # SciPy's FFT operations are independent within each
+                        # frame. Keep sequential tracker state and bound the
+                        # FFT threads to avoid oversubscribing the laptop.
+                        from scipy import fft
+                        compute_started=time.monotonic()
+                        with fft.set_workers(2 if self.resources.mode=="performance" else 1):
+                            result=rp.compute(request["kind"],str(video),request["settings"],progress,**options)
+                        compute_s=time.monotonic()-compute_started
+                        cancelled=cancelled or check_cancel()
                         if not cancelled:
                             if result is None:
                                 raise RuntimeError("The analysis did not produce a result.")
-                            # The receiving app supplies its own local preview path.
-                            result.pop("video_path", None)
-                            payload = rp.pack_result(result)
+                            result.pop("video_path",None)
+                            returning_started=time.monotonic()
+                            payload=rp.pack_result(result)
                             del result
                             status("Returning result")
-                            self._retry_publish(lambda: self.relay.store.upload(job_path, "result.zip", payload))
-                            done = max(done, total)
+                            self._retry_publish(lambda:self.relay.store.upload(job_path,"result.zip",payload))
+                            done=max(done,total)
                             del payload
             status("Cancelled" if cancelled else "Completed", final=True)
             log(f"Job {ident[:8]}: {'Cancelled' if cancelled else 'Completed'}.")
+        except WorkerStopped:
+            log(f"Job {ident[:8]} paused by worker shutdown. It remains queued for restart from the beginning.")
+            return
         except KeyboardInterrupt:
             # Keep the request so restarting the worker can redo it.
             raise
@@ -188,34 +246,87 @@ class Worker:
             log(f"Job {ident[:8]} failed: {type(exc).__name__}: {exc}")
         self.relay.remove_marker(entry, ident)
 
+    @staticmethod
+    def ready_entries(pending,metadata,active):
+        """Quick jobs first; paired full analysis waits for its Quick marker."""
+        pending_ids={entry["name"].removesuffix(".json") for entry in pending}
+        ready=[]
+        for entry in pending:
+            ident=entry["name"].removesuffix(".json")
+            if ident in active or ident not in metadata:
+                continue
+            request=metadata[ident] or {}
+            dependency=request.get("after_id")
+            if isinstance(dependency,str) and dependency!=ident and dependency in (pending_ids|set(active)):
+                continue
+            priority=0 if request.get("tracking_mode")=="quick" else 1 if request.get("priority") is True else 2
+            ready.append((priority,str(entry.get("createdDateTime","")),entry["name"],entry))
+        return [row[-1] for row in sorted(ready,key=lambda row:row[:3])]
+
     def run(self, once=False):
         self.relay.ensure()
-        log("Mac processing server connected. Leave this Terminal open.")
-        while True:
-            try:
-                self.heartbeat("Ready")
-                pending = self.relay.pending()
-                if pending:
-                    self.process(pending[0])
-                if once:
-                    return
-                if not pending:
-                    time.sleep(rp.POLL_SECONDS)
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:
-                # Never print secrets; Graph exception messages and plain
-                # errors are enough to identify configuration problems.
-                log(f"Queue paused: {type(exc).__name__}: {exc}")
-                if once:
-                    raise
-                time.sleep(max(rp.POLL_SECONDS, MANAGER.remaining()))
+        log(f"Mac processing server connected. {self.resources.mode.title()} mode; up to {self.resources.limit} job(s). Leave this Terminal open.")
+        if once:
+            self.heartbeat("Ready",force=True)
+            pending=self.relay.pending()
+            if pending:
+                self.process(pending[0])
+            return
+        active={}
+        metadata={}
+        pool=ThreadPoolExecutor(max_workers=self.resources.limit,thread_name_prefix="afm-job")
+        try:
+            while not self.stop_event.is_set():
+                for ident,future in list(active.items()):
+                    if future.done():
+                        active.pop(ident)
+                        metadata.pop(ident,None)
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            log(f"Queue task paused: {type(exc).__name__}: {exc}")
+                self.active_jobs=len(active)
+                try:
+                    self.heartbeat("Ready" if not active else "Processing")
+                    pending=self.relay.pending()
+                    ids={e["name"].removesuffix(".json") for e in pending}
+                    for key in list(metadata):
+                        if key not in ids and key not in active:
+                            metadata.pop(key,None)
+                    slots=self.resources.slots()
+                    if len(active)<slots:
+                        # Read each new inbox request at most once. Limit the
+                        # number of new metadata reads per polling interval.
+                        new_count=0
+                        for entry in pending:
+                            ident=entry["name"].removesuffix(".json")
+                            if ident not in metadata and ident not in active:
+                                metadata[ident]=self.request_for(entry)
+                                new_count+=1
+                                if new_count>=4:
+                                    break
+                        for entry in self.ready_entries(pending,metadata,active):
+                            if len(active)>=slots:
+                                break
+                            ident=entry["name"].removesuffix(".json")
+                            self.active_jobs=len(active)+1
+                            active[ident]=pool.submit(self.process,entry,metadata[ident])
+                    self.stop_event.wait(max(rp.POLL_SECONDS,MANAGER.remaining()))
+                except Exception as exc:
+                    log(f"Queue paused: {type(exc).__name__}: {exc}")
+                    self.stop_event.wait(max(rp.POLL_SECONDS,MANAGER.remaining()))
+        finally:
+            self.stop_event.set()
+            pool.shutdown(wait=True,cancel_futures=True)
+            self.active_jobs=0
 
 
 def main():
     parser = argparse.ArgumentParser(description="AFM dedicated Mac processing server")
     parser.add_argument("--secrets", default=".streamlit/secrets.toml")
     parser.add_argument("--once", action="store_true", help="Process one queued job, then stop (testing)")
+    parser.add_argument("--mode", choices=tuple(MODES), default=os.environ.get("AFM_WORKER_MODE","balanced"),
+                        help="Local capacity; override with AFM_WORKER_MODE or --mode.")
     args = parser.parse_args()
     # Do not run two workers from the same installation.
     lock = Path(args.secrets).resolve().parent / ".afm-worker.lock"
@@ -224,7 +335,12 @@ def main():
             fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("A worker is already running from this AFM installation.")
-        worker = Worker(rp.Relay(connect(args.secrets)))
+        worker = Worker(rp.Relay(connect(args.secrets)),mode=args.mode)
+        try:
+            import cv2
+            cv2.setNumThreads(2 if args.mode=="performance" else 1)
+        except Exception:
+            pass
         try:
             worker.run(once=args.once)
         except KeyboardInterrupt:
@@ -234,6 +350,7 @@ def main():
                 worker.heartbeat("Stopped", force=True)
             except Exception:
                 pass
+            worker.cache.close()
 
 
 if __name__ == "__main__":

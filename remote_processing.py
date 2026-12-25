@@ -25,7 +25,7 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 2
+CELL_TRACKING_RELAY_VERSION = 3
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline"))
 CELL_TRACKING_UPDATE = (
     "Upload the complete Cell Tracking update to GitHub. Reboot Streamlit, restart Start_AFM_GitHub_Worker.command on your Mac, then check the worker."
@@ -46,7 +46,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -153,7 +153,7 @@ class Relay:
         # A matching offline worker can still take a queued request when awake.
         return True
 
-    def submit(self, kind, source, settings, label, signature, live_preview=False):
+    def submit(self, kind, source, settings, label, signature, live_preview=False, tracking_mode="detailed", quick_fps=20., after_id=None, priority=False):
         _source_valid(source)
         if kind not in SUPPORTED_TASKS:
             raise ValueError("Unknown processing task.")
@@ -162,7 +162,18 @@ class Relay:
         except FileNotFoundError as exc:
             raise RuntimeError("A matching analysis file is missing. " + CELL_TRACKING_UPDATE) from exc
         if kind == "outline":
+            if tracking_mode not in ("quick","detailed"):
+                raise ValueError("Unknown Cell Tracking mode.")
+            if tracking_mode=="quick" and (not math.isfinite(float(quick_fps)) or not 5<=float(quick_fps)<=60):
+                raise ValueError("Quick analysis rate must be 5–60 frames/s.")
+            if after_id is not None and (tracking_mode!="detailed" or not ID_RE.fullmatch(str(after_id))):
+                raise ValueError("Invalid Quick Analysis dependency.")
             self.verify_cell_tracking_worker(engine)
+            if after_id is not None:
+                earlier=self.read(self.job_path(str(after_id))+"/request.json")
+                if (not isinstance(earlier,dict) or earlier.get("kind")!="outline" or
+                    earlier.get("tracking_mode")!="quick" or earlier.get("source")!=source or earlier.get("engine")!=engine):
+                    raise ValueError("Detailed Analysis dependency is not a matching Quick Analysis job.")
         self.ensure()
         if len(self.store._children(self.inbox)) >= MAX_PENDING:
             raise RuntimeError("The Mac processing queue is full. Wait for existing jobs.")
@@ -173,8 +184,16 @@ class Relay:
         request = {"protocol": PROTOCOL, "id": ident, "engine": engine,
                    "kind": kind, "source": source, "settings": _plain(settings),
                    "label": str(label)[:240], "created": time.time()}
-        if kind == "outline" and live_preview is True:
-            request["live_preview"] = True
+        if kind == "outline":
+            request["tracking_mode"]=tracking_mode
+            if live_preview is True:
+                request["live_preview"]=True
+            if tracking_mode=="quick":
+                request["quick_fps"]=float(quick_fps)
+            if after_id is not None:
+                request["after_id"]=str(after_id)
+            if tracking_mode=="detailed" and priority is True:
+                request["priority"]=True
         encoded = _json_bytes(request)
         if len(encoded) > 256 * 1024:
             raise ValueError("The tracking settings are too large.")
@@ -204,7 +223,11 @@ class Relay:
                 return "Mac worker version differs. " + CELL_TRACKING_UPDATE
             if age > 180 or data.get("state") == "Stopped":
                 return "Mac worker is offline or asleep. Queued jobs will wait."
-            return "Mac worker online · " + str(data.get("state", "Ready")) + " · Cell Tracking enabled"
+            result="Mac worker online · " + str(data.get("state", "Ready")) + " · Cell Tracking enabled"
+            resources=data.get("resources")
+            if isinstance(resources,dict) and resources.get("mode") in ("balanced","performance","overnight"):
+                result += f" · {resources['mode'].title()} · {resources.get('configured_slots',1)} maximum job(s)"
+            return result
         except (KeyError, TypeError, ValueError):
             return "Mac worker sent invalid status."
 
@@ -250,6 +273,10 @@ class RemoteJob:
         self.relay, self.id, self.signature, self.label, self.kind = relay, ident, signature, label, kind
         request = request or {}
         self.source = request.get("source")
+        self.settings = request.get("settings")
+        self.tracking_mode = request.get("tracking_mode","detailed")
+        self.after_id = request.get("after_id")
+        self.quick_fps = request.get("quick_fps")
         self.live_preview = (kind == "outline" and request.get("live_preview") is True)
         self.created = float(request.get("created", time.time()))
         self.cancel = _Cancel(self)
@@ -275,6 +302,10 @@ class RemoteJob:
         elapsed = max(0.0, float(state.get("finished", now)) - self.created)
         return (state["state"], int(state.get("done", 0)), int(state.get("total", 0)),
                 elapsed, state.get("eta"), state.get("error") or self._poll_error)
+
+    def telemetry(self):
+        """Already-polled status only."""
+        return self._state.get("resources",{}),self._state.get("frames_per_s")
 
     def preview(self):
         """Use the existing polled status only; never fetch another file."""
@@ -467,7 +498,7 @@ def make_live_preview(frame, got, frames, statuses, lengths, baseline, fps, sphe
     return item
 
 
-def compute(kind, video_path, settings, progress, preview=None):
+def compute(kind, video_path, settings, progress, preview=None, quick_fps=None):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
     if kind == "outline":
@@ -475,9 +506,12 @@ def compute(kind, video_path, settings, progress, preview=None):
         allowed = {"start_frame", "end_frame", "cell_outline", "probe_circle", "probe_diameter_um"}
         if not isinstance(settings, dict) or set(settings) != allowed:
             raise ValueError("Invalid whole-cell outline settings.")
+        options={}
         if preview is not None:
-            return analyze(video_path, progress_callback=progress, preview_callback=preview, **settings)
-        return analyze(video_path, progress_callback=progress, **settings)
+            options["preview_callback"]=preview
+        if quick_fps is not None:
+            options["quick_fps"]=quick_fps
+        return analyze(video_path, progress_callback=progress, **settings, **options)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",

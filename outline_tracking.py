@@ -11,30 +11,53 @@ import numpy as np
 from scipy import ndimage as ndi, signal
 
 METHOD = "whole_cell_outline_v1"
+QUICK_METHOD = "whole_cell_outline_quick_v1"
 MISSING, MEASURED, ESTIMATED = 0, 1, 2
 PREVIEW_LIMIT = 1800
 PREVIEW_POINTS = 128
 
 
 def _box(mask):
-    y, x = np.nonzero(mask)
+    # Same extrema without building a coordinate array for every cell pixel.
+    x = np.flatnonzero(np.any(mask, axis=0))
+    y = np.flatnonzero(np.any(mask, axis=1))
     if not len(x):
         raise ValueError("The cell outline is empty.")
-    return int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1
+    return int(x[0]), int(y[0]), int(x[-1])+1, int(y[-1])+1
 
 
 def _grow(mask, radius):
     if radius <= 0:
         return mask.copy()
-    return ndi.distance_transform_edt(~mask) <= float(radius) if mask.any() else mask.copy()
+    # The distance to a true pixel outside this bounding box plus radius is
+    # strictly greater than radius. Crop only the EDT workspace, never the
+    # actual segmentation region. Identical Euclidean dilation.
+    if not mask.any():
+        return mask.copy()
+    x0,y0,x1,y1=_box(mask)
+    pad=int(math.ceil(float(radius)))
+    h,w=mask.shape
+    a,b,c,d=max(0,x0-pad),max(0,y0-pad),min(w,x1+pad),min(h,y1+pad)
+    if (a,b,c,d)==(0,0,w,h):
+        return ndi.distance_transform_edt(~mask) <= float(radius)
+    out=np.zeros_like(mask)
+    out[b:d,a:c]=ndi.distance_transform_edt(~mask[b:d,a:c]) <= float(radius)
+    return out
 
 
 def _shift(mask, dy, dx):
     # Unlike np.roll, a cell or probe leaving the image cannot wrap around.
     if int(dy)==0 and int(dx)==0:
         return mask
-    return ndi.shift(mask, (int(dy), int(dx)), order=0, mode="constant",
-                     cval=0, prefilter=False).astype(bool)
+    dy,dx=int(dy),int(dx)
+    h,w=mask.shape
+    out=np.zeros_like(mask,dtype=bool)
+    if abs(dy)>=h or abs(dx)>=w:
+        return out
+    sy,sx=max(0,-dy),max(0,-dx)
+    ey,ex=min(h,h-dy),min(w,w-dx)
+    out[sy+dy:ey+dy,sx+dx:ex+dx]=mask[sy:ey,sx:ex]
+    return out
 
 
 def _mad(x):
@@ -42,10 +65,12 @@ def _mad(x):
     return float(med), float(1.4826 * np.median(np.abs(x - med)))
 
 
-def _features(image, blocked, background):
+def _features(image, blocked, background, intensity_only=False):
     x = np.asarray(image, dtype=np.float32).copy()
     x[blocked] = background
     g = ndi.gaussian_filter(x, .65)
+    if intensity_only:
+        return (g,)
     m = ndi.gaussian_filter(g, 2.)
     v = np.maximum(0., ndi.gaussian_filter(g*g, 2.) - m*m)
     return g, np.sqrt(v)
@@ -201,7 +226,7 @@ class OutlineTracker:
         if outside.sum()<20:
             return self.missing()
         bg=float(np.median(im[outside]))
-        feat=_features(im,occ,bg)[self.feature]
+        feat=_features(im,occ,bg,intensity_only=(self.feature==0))[self.feature]
         b,_noise=_mad(feat[outside])
         level=self.sign*(feat-b)-self.threshold
         fg=(level>=0)&~occ
@@ -366,7 +391,7 @@ def _sample_outline(mask,hidden,cv2):
 
 
 def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
-            probe_diameter_um=30.,progress_callback=None,preview_callback=None):
+            probe_diameter_um=30.,progress_callback=None,preview_callback=None,quick_fps=None):
     """Video adapter: reuse the existing decoder/probe localisation; all
     measurements use the whole-outline tracker above."""
     import cv2
@@ -412,8 +437,14 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         base=np.asarray(probe["mask"],bool)|disk
         base=_grow(base,max(2.,min(6.,.035*r))) # blurred rim is not cell
         tracker=OutlineTracker(ref,mask.astype(bool),base)
-        n=end-start+1
-        frames=np.arange(start,end+1,dtype=np.int64)
+        quick=quick_fps is not None
+        if quick and (not np.isfinite(quick_fps) or not 5<=float(quick_fps)<=60):
+            raise ValueError("Quick analysis rate must be between 5 and 60 frames/s.")
+        frame_step=max(1,int(math.ceil(fps/float(quick_fps)))) if quick else 1
+        frames=np.arange(start,end+1,frame_step,dtype=np.int64)
+        if quick and frames[-1]!=end:
+            frames=np.append(frames,np.int64(end))
+        n=len(frames)
         status=np.zeros(n,np.uint8);lengths=np.full(n,np.nan);widths=lengths.copy()
         areas=lengths.copy();occluded=lengths.copy();confidence=lengths.copy()
         centers=np.full((n,2),np.nan);axes=centers.copy();ends=np.full((n,2,2),np.nan)
@@ -424,7 +455,13 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         live_reference=None
         for i in range(n):
             if i:
-                ok,frame=cap.read()
+                # Keep the robust sequential decoder and physical frame IDs.
+                # Skip segmentation (not necessarily decoding) for intervening
+                # frames in quick mode. Detailed mode still reads all frames.
+                for _ in range(int(frames[i]-frames[i-1])):
+                    ok,frame=cap.read()
+                    if not ok or frame is None:
+                        break
                 if not ok or frame is None:
                     break
             times[i]=float(cap.get(cv2.CAP_PROP_POS_MSEC))/1000.
@@ -496,7 +533,7 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         if not np.isfinite(lengths).any():
             raise ValueError("The cell could not be followed. Choose a sharper relaxed frame and check the cell outline and sphere.")
         metrics=shortening_metrics(t,status,lengths,um)
-        return dict(method=METHOD,video_path=video_path,frames=frames,t=t,fps=fps,
+        result=dict(method=QUICK_METHOD if quick else METHOD,video_path=video_path,frames=frames,t=t,fps=fps,
                     start_frame=start,end_frame=end,time_source=src,status=status,
                     length_px=lengths,width_px=widths,area_px=areas,center_xy=centers,
                     axis_xy=axes,ends_xy=ends,occluded_fraction=occluded,
@@ -505,5 +542,9 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
                     preview_frames=np.asarray(saved_frames),preview_xy=np.asarray(saved_points,dtype=np.float32),
                     preview_hidden=np.asarray(saved_hidden,bool),reference_outline=contour,
                     **metrics)
+        if quick:
+            result.update(preliminary=True,frame_step=frame_step,requested_quick_fps=float(quick_fps),
+                          effective_sample_fps=float(fps/frame_step),source_frame_count=end-start+1)
+        return result
     finally:
         cap.release()

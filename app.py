@@ -869,7 +869,7 @@ def app_new_cell():
 if st.session_state.pop("_app_new_cell", False):
     _kept = {k: st.session_state[k] for k in (
         "onedrive_store", "_od_tried", "ui_compact", "ui_transparent",
-        "db_who") if k in st.session_state}
+        "db_who", "_afm_outline_jobs", "_afm_processor", "_background_auto_job", "_background_tracking_job") if k in st.session_state}
     for _k in list(st.session_state.keys()):
         del st.session_state[_k]
     st.session_state.update(_kept)
@@ -1793,7 +1793,7 @@ NEW_CELL_CLEARS = (
     "video_path", "video_info", "video_track",
     "video_name", "video_link", "eps_percent_fix",
     "video_saved_frame", "video_saved_frame_index", "pw_boundary_search",
-    "ot_result", "ot_signature", "ot_video", "_ot_exports",
+    "ot_result", "ot_signature", "ot_video", "_ot_exports", "ot_quick_result", "ot_quick_video", "ot_quick_signature",
     "_pw_auto_found", "pw_placements", "pw_selected", "pw_reach_note",
     # The way of fitting is a property of the cell type, not of the cell
     # before this one: a C2C12 starts on the carried-forward fit.
@@ -16616,11 +16616,11 @@ AFM_CELL_TRACKING_UPDATE = (
 
 def afm_cell_tracking_relay_ready():
     return (rp is not None
-            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 2
+            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 3
             and "outline" in getattr(rp, "SUPPORTED_TASKS", ()))
 
 
-def afm_submit_mac(kind, path, signature, settings, live_preview=False):
+def afm_submit_mac(kind, path, signature, settings, live_preview=False, tracking_mode="detailed", quick_fps=20., after_id=None, priority=False):
     if kind == "outline" and not afm_cell_tracking_relay_ready():
         raise RuntimeError("The website has an older Cell Tracking request manager. " + AFM_CELL_TRACKING_UPDATE)
     if rp is None:
@@ -16631,7 +16631,7 @@ def afm_submit_mac(kind, path, signature, settings, live_preview=False):
     origin = rp.origin_for(path, st.session_state.get("_afm_video_origin"))
     try:
         if kind == "outline":
-            return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature, live_preview=live_preview)
+            return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature, live_preview=live_preview, tracking_mode=tracking_mode, quick_fps=quick_fps, after_id=after_id, priority=priority)
         return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
     except ValueError as exc:
         if kind == "outline" and "Unknown processing task" in str(exc):
@@ -17061,6 +17061,210 @@ def outline_results_panel(res):
                 button_text="Save Cell Tracking")
 
 
+def afm_outline_queue():
+    s=st.session_state
+    if not isinstance(s.get("_afm_outline_jobs"),dict):
+        s["_afm_outline_jobs"]={}
+    queue=s["_afm_outline_jobs"]
+    # Prior remote outline jobs use the old single-job slot. Only migrate
+    # remote jobs; local and legacy analysis workflows keep their own slots.
+    old=s.get("_background_auto_job")
+    if getattr(old,"kind",None)=="outline" and hasattr(old,"id"):
+        if not hasattr(old,"tracking_mode"):
+            old.tracking_mode="detailed"
+            old.after_id=None
+            old.quick_fps=None
+            old.settings=None
+        queue.setdefault(old.id,old)
+        s.pop("_background_auto_job",None)
+    return queue
+
+
+def afm_job_label(job):
+    cell=str((getattr(job,"source",None) or {}).get("cell",""))
+    mode="Quick" if getattr(job,"tracking_mode","detailed")=="quick" else "Detailed"
+    return f"{mode} · {cell} · {str(job.label)[:65]} · {job.id[:8]}"
+
+
+def afm_cached_state(job):
+    return getattr(job,"_state",{}).get("state","Queued")
+
+
+def afm_job_matches_video(job,path):
+    if rp is None:
+        return False
+    try:
+        return job.source==rp.origin_for(path,st.session_state.get("_afm_video_origin"))
+    except Exception:
+        return False
+
+
+def afm_quick_results_panel(res):
+    """Sparse observations only. Never write into ot_result or final fusion."""
+    st.markdown("#### Quick Analysis — preliminary")
+    st.warning("Sampled observations, not a full-resolution contraction measurement. Fast peaks may be missed. Use Detailed Analysis for research-grade shortening and speed.")
+    status=np.asarray(res["status"])
+    vals=np.asarray(res["shortening_pct"],float)
+    est=np.asarray(res["estimated_shortening_pct"],float)
+    speed=np.asarray(res["shortening_speed_um_s"],float)
+    t=np.asarray(res["t"],float)
+    scale=float(res["um_per_px"])
+    c=st.columns(3)
+    c[0].metric("Sampled peak shortening (%)", f"{np.nanmax(vals):.2f}" if np.isfinite(vals).any() else "—")
+    c[1].metric("Measured samples", f"{100*np.mean(status==1):.1f}%")
+    c[2].metric("Sample rate", f"{res['effective_sample_fps']:.1f} fps")
+    st.caption(f"{len(status):,} samples from {res['source_frame_count']:,} source frames · stride {res['frame_step']} · sphere {res['probe_diameter_um']:g} µm")
+    what=st.radio("Quick trace",["Shortening (%)","Approximate speed (µm/s)"],horizontal=True,key="ot_quick_plot")
+    # Keep browser payload small and avoid false lines across missing frames.
+    ix=np.linspace(0,len(t)-1,min(3000,len(t)),dtype=int)
+    fig=go.Figure()
+    if what=="Shortening (%)":
+        traces=[("Measured samples",vals,"#1767BB"),("Estimated samples",est,"#D78824")]
+    else:
+        traces=[("Approximate sampled speed",speed,"#1767BB")]
+    for label,y,color in traces:
+        fig.add_trace(go.Scatter(x=t[ix],y=y[ix],mode="markers",name=label,marker=dict(size=3,color=color),connectgaps=False))
+    fig.update_layout(height=320,template="plotly_white",xaxis_title="Video time (s)",yaxis_title=what,
+                      legend=dict(orientation="h",y=1.1),margin=dict(l=0,r=0,t=25,b=10))
+    st.plotly_chart(fig,key="afm_quick_result_chart",**STRETCH)
+    if len(ix)<len(t):
+        st.caption(f"Showing {len(ix):,} plot samples; all quick observations remain in the preliminary CSV.")
+    if st.toggle("Prepare preliminary CSV / save separately", key="ot_quick_export",value=False):
+        table=pd.DataFrame({"source_frame":res["frames"],"t_s":t,"quality":np.array(["unavailable","measured","estimated"])[status],
+                            "sampled_shortening_pct":vals,"estimated_shortening_pct":est,
+                            "approximate_speed_um_s":speed,
+                            "sampled_length_um":np.where(status==1,np.asarray(res["length_px"])*scale,np.nan)})
+        csv=table.to_csv(index=False)
+        stem=frames_stem(res["start_frame"],res["end_frame"],res["fps"])
+        st.download_button("Download preliminary CSV",csv,file_name=stem+"_PRELIMINARY.csv",mime="text/csv",key="ot_quick_csv",**STRETCH)
+        summary=pd.DataFrame([("Sampled frames",len(status)),("Source frames",res["source_frame_count"]),
+                              ("Sample rate (fps)",res["effective_sample_fps"]),("Frame stride",res["frame_step"]),
+                              ("Sampled peak shortening (%)",float(np.nanmax(vals)) if np.isfinite(vals).any() else None)],
+                             columns=["What","Value"])
+        origin=st.session_state.get("_afm_video_origin") or {}
+        if origin.get("cell") and "otquickkeep_cell" not in st.session_state:
+            st.session_state["otquickkeep_cell"]=origin["cell"]
+        db_data_box("otquickkeep_","otquick_save",f"Preliminary Cell Tracking · {stem}",
+                    "Preliminary sampled Cell Tracking",summary,
+                    record={"method":res["method"],"preliminary":True,"frame_step":res["frame_step"],"effective_sample_fps":res["effective_sample_fps"]},
+                    extra_files={"preliminary_timeseries.csv":csv},
+                    said="Sampled preliminary measurements. Not full-resolution video analysis; do not use for final force/motion fusion or peak speed.",
+                    button_text="Save Preliminary Results")
+
+
+def afm_collect_outline_job(job,path,signature,ot):
+    """Validate the source before any result enters the displayed cell."""
+    if not afm_job_matches_video(job,path):
+        raise RuntimeError("Open the exact original OneDrive video before viewing this job.")
+    res=job.result
+    quick=getattr(job,"tracking_mode","detailed")=="quick"
+    expected=ot.QUICK_METHOD if quick else ot.METHOD
+    if not isinstance(res,dict) or res.get("method")!=expected or "preview_xy" not in res:
+        raise ValueError("The worker did not return the expected Cell Tracking result.")
+    s=st.session_state
+    if quick:
+        if res.get("preliminary") is not True:
+            raise ValueError("Missing preliminary-result identification.")
+        s["ot_quick_result"]=res
+        s["ot_quick_video"]=(path,video_signature())
+        s["ot_quick_signature"]=signature if job.signature==signature else "Original queued settings"
+        s.pop("otquickkeep_cell",None)
+    else:
+        if res.get("preliminary") is True:
+            raise ValueError("Sampled results cannot be used as detailed Cell Tracking.")
+        s["ot_result"]=res
+        s["ot_signature"]=signature if job.signature==signature else "Original queued settings"
+        s["ot_video"]=(path,video_signature())
+        for key in ("_ot_exports","ot_preview","otkeep_cell"):
+            s.pop(key,None)
+    # Saved output is still recoverable by queue ID on OneDrive.
+    afm_outline_queue().pop(job.id,None)
+    s["_afm_queue_focus_next"]=None
+
+
+def afm_remote_outline_controls(path, signature, settings, valid, ot, source_fps=None):
+    s=st.session_state
+    queue=afm_outline_queue()
+    if s.get("_afm_queue_submit_notice"):
+        st.warning(s.pop("_afm_queue_submit_notice"))
+    plan=st.radio("Analysis mode",["Quick + detailed","Quick only","Detailed only"],horizontal=True,key="ot_analysis_mode",
+                  help="Quick samples frames for preliminary results. Detailed tracks every frame. A paired detailed job waits until its quick job finishes.")
+    quick_fps=20.
+    if plan!="Detailed only":
+        quick_fps=float(st.select_slider("Quick sample rate (target fps)",options=[5,10,15,20,30,40,60],value=20,key="ot_quick_fps"))
+        if source_fps is not None and np.isfinite(source_fps) and source_fps>0:
+            span=int(settings["end_frame"])-int(settings["start_frame"])
+            step=max(1,int(math.ceil(source_fps/quick_fps)))
+            n=(span//step)+1+int(span%step!=0)
+            st.caption(f"Quick: about {n:,} of {span+1:,} source frames (metadata {source_fps:.1f} fps; stride {step}).")
+    live=st.checkbox("Live preview in Analysis Manager",value=True,key="ot_live_preview")
+    priority=False
+    if plan!="Quick only":
+        priority=st.checkbox("Prioritize this detailed job",value=False,key="ot_priority",help="Quick jobs always have priority. This places an eligible detailed job ahead of normal detailed jobs.")
+    current=[j for j in queue.values() if afm_job_matches_video(j,path)]
+    if st.button("▶️ Start Cell Tracking",key="ot_run",type="primary",disabled=not valid or len(queue)>=40,**STRETCH):
+        submitted=[]
+        try:
+            # Reuse active tasks for these exact settings; partial pair
+            # submission can be resumed without duplicating its quick pass.
+            same=[j for j in current if getattr(j,"settings",None)==rp._plain(settings) and afm_cached_state(j) not in rp.TERMINAL]
+            q=next((j for j in same if j.tracking_mode=="quick" and j.quick_fps==quick_fps),None)
+            full=next((j for j in same if j.tracking_mode=="detailed"),None)
+            if plan!="Detailed only" and q is None:
+                q=afm_submit_mac("outline",path,signature,settings,live_preview=live,tracking_mode="quick",quick_fps=quick_fps)
+                queue[q.id]=q;submitted.append(q)
+            if plan!="Quick only" and full is None:
+                full=afm_submit_mac("outline",path,signature,settings,live_preview=live,tracking_mode="detailed",
+                                    after_id=q.id if q is not None and plan=="Quick + detailed" else None,priority=priority)
+                queue[full.id]=full;submitted.append(full)
+            if not submitted:
+                st.info("Matching analysis is already in your queue.")
+            else:
+                focus=q if plan!="Detailed only" and q is not None else full
+                s["_afm_queue_focus_next"]=focus.id
+                s["_afm_current_job_focus_next"]=focus.id
+                st.rerun()
+        except Exception as exc:
+            if submitted:
+                s["_afm_queue_submit_notice"]=f"Some work was queued successfully. Remaining submission failed: {exc}. Choose the remaining mode and retry."
+                s["_afm_queue_focus_next"]=submitted[0].id
+                s["_afm_current_job_focus_next"]=submitted[0].id
+                st.rerun()
+            else:
+                st.error(f"Could not start Cell Tracking: {exc}")
+    if len(queue)>=40:
+        st.caption("Remove finished jobs from Analysis Manager to free monitor space.")
+    if current:
+        ids=[j.id for j in current]
+        desired=s.pop("_afm_current_job_focus_next",None)
+        if desired in ids:
+            s["_afm_current_job_focus"]=desired
+        elif s.get("_afm_current_job_focus") not in ids:
+            s["_afm_current_job_focus"]=ids[0]
+        jid=st.selectbox("Jobs for this video",ids,format_func=lambda k:afm_job_label(queue[k]),key="_afm_current_job_focus")
+        job=queue[jid]
+        state,done,total,elapsed,eta,error=job.snapshot()
+        st.caption(f"{job.tracking_mode.title()} · {state} · {_duration(elapsed)} elapsed")
+        if total:
+            st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} {'samples' if job.tracking_mode=='quick' else 'frames'}")
+        if error:
+            st.warning(error)
+        if state=="Completed":
+            if job.signature!=signature:
+                st.info("Results use the settings from the original queued job.")
+            if st.button("View Quick Results" if job.tracking_mode=="quick" else "View Tracking Results",key="ot_remote_collect",type="primary",**STRETCH):
+                try:
+                    afm_collect_outline_job(job,path,signature,ot)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not load results: {exc}")
+        elif state in ("Failed","Cancelled"):
+            if st.button("Remove finished job",key="ot_remote_remove"):
+                queue.pop(jid,None);st.rerun()
+        else:
+            st.caption("You can open another cell and queue its video while this job runs.")
+
+
 def outline_tracking_panel(path, details):
     """One selected cell, one sphere calibration, one background job."""
     s=st.session_state
@@ -17106,6 +17310,26 @@ def outline_tracking_panel(path, details):
     st.caption(f"{end-start+1:,} frames · {(end-start)/float(details['fps']):.2f} s · " +
                ("Mac worker via OneDrive" if afm_mac_selected() else "Streamlit server"))
     signature=repr((ot.METHOD,path,video_signature(),start,end,outline,circle,d))
+    if afm_mac_selected():
+        afm_remote_outline_controls(path,signature,dict(start_frame=start,end_frame=end,cell_outline=outline,
+                                    probe_circle=circle,probe_diameter_um=d),
+                                    relay_ready and valid_outline and circle_on_reference and end>start,ot,float(details["fps"]))
+        quick=s.get("ot_quick_result")
+        detailed=s.get("ot_result")
+        has_quick=quick is not None and s.get("ot_quick_video")==(path,video_signature())
+        has_full=detailed is not None and s.get("ot_video")==(path,video_signature())
+        view="Detailed" if has_full else "Quick"
+        if has_quick and has_full:
+            view=st.radio("Results to display",["Detailed","Quick"],horizontal=True,key="ot_result_view")
+        if has_quick and view=="Quick":
+            if s.get("ot_quick_signature")!=signature:
+                st.caption("Preliminary results reflect the original queued settings.")
+            afm_quick_results_panel(quick)
+        elif has_full:
+            if s.get("ot_signature")!=signature:
+                st.warning("These results reflect the original queued settings.")
+            outline_results_panel(detailed)
+        return
     job=s.get("_background_auto_job")
     busy=job is not None or s.get("_background_tracking_job") is not None
     live_preview=False
@@ -27552,6 +27776,10 @@ def _afm_processor_panel():
                 s["_afm_worker_status"] = f"Cannot check worker: {exc}"
         if s.get("_afm_worker_status"):
             st.caption(s["_afm_worker_status"])
+        with st.expander("Mac processing capacity"):
+            st.caption("Balanced = 1 job; Performance = up to 2; Overnight = up to 3. Additional jobs start only when the Mac memory check permits.")
+            st.code("AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command",language="bash")
+            st.caption("Change mode by stopping and restarting the Mac worker only after active jobs finish.")
 
 
 def _afm_live_tracking_panel(job):
@@ -27613,31 +27841,116 @@ def _afm_live_tracking_panel(job):
                           xaxis_title="Video time (s)",yaxis_title=which,
                           legend=dict(orientation="h",y=1.13),hovermode="x unified")
         st.plotly_chart(fig, key="_afm_live_trace", config={"displayModeBar":False}, **STRETCH)
-        st.caption("Recent 240 frames at most; preliminary nominal frame-time values. Final results use the validated time axis and all frames. Missing/estimated frames are excluded from measured speed.")
+        if getattr(job,"tracking_mode","detailed")=="quick":
+            st.caption("Recent sampled observations only. Live speed is withheld across skipped frames; the Quick result reports an approximate sampled speed.")
+        else:
+            st.caption("Recent 240 frames at most; preliminary nominal frame-time values. Final results use the validated time axis and all frames. Missing/estimated frames are excluded from measured speed.")
     except Exception:
         st.caption("Live preview temporarily unavailable. Tracking continues.")
 
 
+def _afm_queue_monitor():
+    s=st.session_state
+    queue=afm_outline_queue()
+    if not queue:
+        return
+    st.markdown("**Cell Tracking queue**")
+    ids=list(queue)
+    desired=s.pop("_afm_queue_focus_next",None)
+    if desired in ids:
+        s["_afm_queue_focus"]=desired
+    elif s.get("_afm_queue_focus") not in ids:
+        s["_afm_queue_focus"]=ids[0]
+    jid=st.selectbox("Monitor job",ids,
+                     format_func=lambda k:afm_job_label(queue[k]),
+                     key="_afm_queue_focus")
+    job=queue[jid]
+    state,done,total,elapsed,eta,error=job.snapshot()
+    st.caption(f"{state} · {_duration(elapsed)} elapsed · {job.id}")
+    if total:
+        st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} {'samples' if job.tracking_mode=='quick' else 'frames'}")
+    if eta is not None:
+        st.caption(f"~{_duration(eta)} remaining; final calculations extra")
+    if state=="Queued" and getattr(job,"after_id",None):
+        st.caption(f"Paired detailed job waits for Quick Analysis {job.after_id[:8]}.")
+    if error:
+        st.warning(error)
+    timing=[f"{label} {_duration(float(job._state[key]))}" for key,label in (("input_s","Input"),("compute_s","Calculation"),("return_s","Return")) if job._state.get(key) is not None]
+    if timing:
+        st.caption(" · ".join(timing))
+    resources,rate=job.telemetry() if hasattr(job,"telemetry") else ({},None)
+    if isinstance(resources,dict) and resources:
+        st.caption(f"Mac · {str(resources.get('mode','')).title()} · {resources.get('active_jobs',0)} active / {resources.get('admitted_slots',1)} admitted slots")
+        bits=[]
+        if resources.get("cpu_pct") is not None:
+            bits.append(f"Worker CPU {resources['cpu_pct']:.0f}% of one core")
+        if resources.get("rss_mib") is not None:
+            bits.append(f"Worker RAM {resources['rss_mib']/1024:.2f} GB")
+        if resources.get("free_memory_pct") is not None:
+            bits.append(f"Memory pressure free {resources['free_memory_pct']}%")
+        if rate is not None:
+            bits.append(f"{rate:.1f} {'samples' if job.tracking_mode=='quick' else 'frames'}/s")
+        if bits:
+            st.caption(" · ".join(bits))
+    if state=="Processing":
+        _afm_live_tracking_panel(job)
+    if state in ("Completed","Failed","Cancelled"):
+        if state=="Completed":
+            st.caption("Open the original cell video and choose this job to view and save its results.")
+            if st.button("Refresh page to view results",key="afm_outline_refresh_result"):
+                s["_afm_current_job_focus_next"]=jid
+                st.rerun()
+        if st.button("Remove from monitor",key="afm_outline_remove"):
+            queue.pop(jid,None)
+            st.rerun()
+    else:
+        if st.button("Cancel selected job",key="afm_outline_cancel",disabled=job.cancel.is_set()):
+            try:
+                job.cancel.set()
+            except Exception as exc:
+                st.warning(str(exc))
+    with st.expander(f"Queue overview ({len(queue)} jobs)"):
+        st.caption("Select a job above to refresh its status. Other rows show their last observed status to keep OneDrive traffic low.")
+        st.dataframe(pd.DataFrame([{"Job":afm_job_label(j),"Last status":afm_cached_state(j),
+                                    "Progress":f"{getattr(j,'_state',{}).get('done',0):,} / {getattr(j,'_state',{}).get('total',0):,}"}
+                                   for j in queue.values()]),hide_index=True,**STRETCH)
+        st.download_button("Download queue IDs", "\n".join(f"{j.id}  {afm_job_label(j)}" for j in queue.values()),file_name="AFM_queue_IDs.txt",mime="text/plain",key="afm_export_queue_ids")
+    st.divider()
+
+
+def _afm_queue_recovery():
+    if not afm_mac_selected():
+        return
+    with st.expander("Recover previous Mac job"):
+        ident=st.text_input("Mac queue ID",key="afm_recover_id",help="Jobs persist in OneDrive. Reopen the exact original video before viewing results.")
+        if st.button("Recover job",key="afm_recover_go"):
+            try:
+                if rp is None or cell_store() is None:
+                    raise RuntimeError("Connect OneDrive and update the application.")
+                job=rp.Relay(cell_store()).recover(ident.strip())
+                s=st.session_state
+                if job.kind=="outline":
+                    afm_outline_queue()[job.id]=job
+                    s["_afm_queue_focus_next"]=job.id
+                else:
+                    k="_background_tracking_job" if job.kind=="tracking" else "_background_auto_job"
+                    if s.get(k) is not None:
+                        raise RuntimeError("Finish or dismiss the existing legacy job first.")
+                    s[k]=job
+                st.rerun()
+            except Exception as exc:
+                st.warning(str(exc))
+
+
 def _analysis_manager_panel():
-    s = st.session_state
-    key = "_background_tracking_job" if s.get("_background_tracking_job") is not None else "_background_auto_job"
-    job = s.get(key)
+    s=st.session_state
+    _afm_queue_monitor()
+    _afm_queue_recovery()
+    key="_background_tracking_job" if s.get("_background_tracking_job") is not None else "_background_auto_job"
+    job=s.get(key)
     if job is None:
-        st.caption("No background video analysis running.")
-        if afm_mac_selected():
-            with st.expander("Recover a previous Mac job"):
-                ident = st.text_input("Mac queue ID", key="afm_recover_id",
-                                      help="Copy the ID shown while the job runs. Reopen the exact original video before collecting.")
-                if st.button("Recover job", key="afm_recover_go"):
-                    try:
-                        if rp is None or cell_store() is None:
-                            raise RuntimeError("Connect OneDrive and install remote_processing.py.")
-                        job = rp.Relay(cell_store()).recover(ident.strip())
-                        k = "_background_tracking_job" if job.kind == "tracking" else "_background_auto_job"
-                        s[k] = job
-                        st.rerun()
-                    except Exception as exc:
-                        st.warning(str(exc))
+        if not afm_outline_queue():
+            st.caption("No background video analysis running.")
         return
     status, done, total, elapsed, eta, error = job.snapshot()
     st.caption(f"{job.label} · {status} · {_duration(elapsed)} elapsed")
@@ -28397,7 +28710,10 @@ with head_right:
             _manager_state = (getattr(_manager_job, "_state", {}).get("state") if hasattr(_manager_job, "id")
                               else getattr(_manager_job, "status", None))
             _manager_active = _manager_job is not None and _manager_state not in ("Completed", "Failed", "Cancelled")
-            st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_active else None)(_analysis_manager_panel)()
+            _queue_active = any(afm_cached_state(j) not in ("Completed","Failed","Cancelled") for j in afm_outline_queue().values())
+            _manager_interval = (2 if _manager_active and not hasattr(_manager_job,"id") else 20
+                                 if _manager_active or _queue_active else None)
+            st.fragment(run_every=_manager_interval)(_analysis_manager_panel)()
         else:
             _analysis_manager_panel()
 if st.session_state.get("ui_compact", True):
