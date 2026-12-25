@@ -95,7 +95,7 @@ def build_archive(request, raw, engine, capacity):
              "shortening_rate_pct_s":-np.asarray(speed["rate_pct"],float),
              "shortening_speed":-np.asarray(speed["rate_u"],float),
              "sarcomere_length":speed["sl_u"]})
-    for key in ("cell_dx","cell_dy","cell_score","cell_tracking_state","cell_matching_parts",
+    for key in ("frames","suspected_repeat","paired_lengths_px","cell_dx","cell_dy","cell_score","cell_tracking_state","cell_matching_parts",
                 "probe_x","probe_y","sphere_tracking_state","sphere_tracking_score"):
         if key in result and np.asarray(result[key]).shape==(len(trace),):
             trace[key]=result[key]

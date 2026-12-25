@@ -19,7 +19,7 @@ import time
 MODES={"balanced":1,"performance":1,"turbo":1,"overnight":1}
 POLICY_PRESETS={
     "balanced":(1,128), "performance":(6,512),
-    "turbo":(9,1536), "overnight":(6,512),
+    "turbo":(10,1536), "overnight":(6,512),
 }
 MAX_CALC_WORKERS=10
 MAX_FRAME_BUFFER_MIB=1536

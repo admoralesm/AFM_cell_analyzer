@@ -80,6 +80,8 @@ def make_record(res,source,settings,engine,edits,smoothing,mode=None,allow_inval
     adaptive=res.get("tracking_method")=="adaptive_reference_v1"
     method=("Cell Tracking · adaptive reference appearance recovery · November 25 length and sarcomere estimators"
             if adaptive else METHOD)
+    if "paired_axes" in res:
+        method="Cell Tracking · paired end displacement relative to initial median, normalized by reference contour length"
     meta={"schema":SCHEMA,"source":{k:source[k] for k in ("cell","name","folder","sha256","size")},
           "settings":settings,"engine":str(engine or "unknown"),"edits":edits,
           "speed_smoothing_frames":int(smoothing),"mode":mode or "unknown","method":method,
@@ -99,6 +101,8 @@ def make_record(res,source,settings,engine,edits,smoothing,mode=None,allow_inval
              "video_smoothing_frames":int(smoothing),
              "video_edits_count":sum(len(x) for x in edits.values()),
              **{"video_"+k:v for k,v in metrics.items()}}
+    if settings.get("standard_tracking"):
+        results["video_end_method"]="Paired ends" if "paired_axes" in res else "Profile fallback"
     if adaptive:
         states=np.asarray(res.get("cell_tracking_state",[])); sphere=np.asarray(res.get("sphere_tracking_state",[]))
         results.update(video_tracker="Adaptive appearance",

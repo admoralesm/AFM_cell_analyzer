@@ -865,7 +865,7 @@ class RobustCapture:
 
     def __init__(self, path):
         self.path = str(path)
-        self._cap = cv2.VideoCapture(self.path)
+        self._cap = indexed_capture(self.path,cv2)
         try:
             self._n = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
             self._fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -890,13 +890,13 @@ class RobustCapture:
             self._cap.release()
         except Exception:
             pass
-        self._cap = cv2.VideoCapture(self.path)
+        self._cap = indexed_capture(self.path,cv2)
         if frame > 0:
             self._cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame))
         self._broken = False
 
     def _readable(self, k):
-        c = cv2.VideoCapture(self.path)
+        c = indexed_capture(self.path,cv2)
         try:
             if k > 0:
                 c.set(cv2.CAP_PROP_POS_FRAMES, int(k))
@@ -2087,3 +2087,75 @@ def clip_video(video_path, out_path, start_s, end_s, accurate=True,
                     "MPEG-4 Part 2. It downloads and opens in VLC or "
                     "Fiji; some browsers will not preview it. Installing "
                     "FFmpeg gives H.264 with sound."}
+
+# Some ASF/WMV decoders infer frame count from a nominal time base.
+# Cache only timestamps. Never substitute an inferred frame for a requested one.
+from functools import lru_cache
+
+@lru_cache(maxsize=8)
+def _wmv_index(path,size,mtime):
+    cap=cv2.VideoCapture(path)
+    try:
+        stamps=[]
+        while cap.grab():
+            stamps.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)))
+            if len(stamps)==48:
+                elapsed=stamps[-1]-stamps[0]
+                fps=cap.get(cv2.CAP_PROP_FPS)
+                if elapsed>0 and abs(fps*elapsed/47000.-1)<.1:
+                    return None
+        ts=np.asarray(stamps,float)
+        if len(ts)<2 or not np.isfinite(ts).all() or np.any(np.diff(ts)<=0):
+            return None
+        return ts
+    finally:
+        cap.release()
+
+class IndexedWMV:
+    def __init__(self,cap,path,ts):
+        self.cap,self.path,self.ts,self.pos=cap,path,ts,0
+    def __getattr__(self,name):
+        return getattr(self.cap,name)
+    def get(self,p):
+        if p==cv2.CAP_PROP_FRAME_COUNT:return len(self.ts)
+        if p==cv2.CAP_PROP_FPS:return 1000*(len(self.ts)-1)/(self.ts[-1]-self.ts[0])
+        if p==cv2.CAP_PROP_POS_FRAMES:return self.pos
+        return self.cap.get(p)
+    def set(self,p,value):
+        if p!=cv2.CAP_PROP_POS_FRAMES:return self.cap.set(p,value)
+        target=int(value)
+        if not 0<=target<len(self.ts):return False
+        if target==self.pos:return True
+        if target>100 and abs(target-self.pos)>100:
+            if self.cap.set(cv2.CAP_PROP_POS_MSEC,float(self.ts[target-1])) and self.cap.grab():
+                stamp=self.cap.get(cv2.CAP_PROP_POS_MSEC)
+                if abs(stamp-self.ts[target-1])<.1:
+                    self.pos=target
+                    return True
+            self.pos=len(self.ts)
+        if target<self.pos:
+            self.cap.release()
+            self.cap=cv2.VideoCapture(self.path)
+            self.pos=0
+        while self.pos<target:
+            if not self.grab():return False
+        return True
+    def grab(self):
+        ok=self.cap.grab()
+        if ok:self.pos+=1
+        return ok
+    def read(self):
+        if not self.grab():return False,None
+        if self.pos>len(self.ts) or abs(self.cap.get(cv2.CAP_PROP_POS_MSEC)-self.ts[self.pos-1])>.1:
+            return False,None
+        return self.cap.retrieve()
+
+def indexed_capture(path,cv):
+    import os
+    path=str(path)
+    cap=cv.VideoCapture(path)
+    if path.lower().endswith((".wmv",".asf")) and os.path.isfile(path) and cap.isOpened():
+        stat=os.stat(path)
+        ts=_wmv_index(path,stat.st_size,stat.st_mtime_ns)
+        if ts is not None:return IndexedWMV(cap,path,ts)
+    return cap

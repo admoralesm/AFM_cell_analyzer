@@ -1291,7 +1291,7 @@ class AutoCellAnalysis:
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
                 cell_outline=None, probe_hint=None, shortening_callback=None,
-                parallelism=1, frame_buffer_mib=384, adaptive_tracking=False) -> Optional[dict]:
+                parallelism=1, frame_buffer_mib=384, adaptive_tracking=False, standard_tracking=False) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1487,6 +1487,14 @@ class AutoCellAnalysis:
                 sphere_states=np.zeros(n_total,dtype=np.uint8)
                 sphere_conf=np.zeros(n_total,dtype=np.float32)
 
+            pair=None
+            if standard_tracking and adaptive_tracking and "center" in cell:
+                from paired_tracking import EndPair
+                candidate=EndPair(cv2,ref,cell)
+                if candidate.ready:
+                    pair=candidate
+                    directions=np.full((n_total,2),np.nan)
+                    distances=np.full(n_total,np.nan)
             def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
                 small = cv2.resize(nrm, (w // 2, h // 2),
@@ -1494,7 +1502,12 @@ class AutoCellAnalysis:
                 return nrm, small
 
             def measure_profile(i,nrm,small):
-                prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
+                current=cell
+                if pair is not None:
+                    if not cell_states[i]:
+                        return
+                    current=dict(cell,axis=directions[i])
+                prof[i] = A._strip(nrm, current, geo, cdx[i], cdy[i]).mean(axis=1)
                 pmask = small < dark_frac
                 yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),0,pmask.shape[0]-1)
                 xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),0,pmask.shape[1]-1)
@@ -1508,7 +1521,16 @@ class AutoCellAnalysis:
                     t_ms[i] = stamp
                     frames_idx[i] = start_frame + i
                     if adaptive_tracking:
-                        ndx,ndy,sc,state,nf=cell_tracker.step(nrm)
+                        if pair is None:
+                            ndx,ndy,sc,state,nf=cell_tracker.step(nrm)
+                        else:
+                            hit=pair.step(nrm)
+                            if hit is None:
+                                ndx,ndy,sc,state,nf=ldx,ldy,0.,0,0
+                            else:
+                                offset,directions[i],distances[i],sc,state=hit
+                                ndx,ndy=offset
+                                nf=2
                         cell_states[i]=state
                         cell_matches[i]=nf
                     else:
@@ -1590,7 +1612,14 @@ class AutoCellAnalysis:
                         for future in measurements:
                             future.result()
                     for i, _stamp, _frame in batch:
-                        if adaptive_tracking:
+                        if pair is not None and cell_states[i] and sphere_states[i]:
+                            from paired_tracking import transform
+                            params=(pair.center,pair.axis,[cdx[i],cdy[i]],directions[i],distances[i]/pair.L)
+                            xy=transform(np.column_stack((cxs,cys)),*params)
+                            overlap[i]=np.mean(np.sum((xy-[pxs[i],pys[i]])**2,axis=1)<=float(probe["radius"])**2)
+                            boundary=transform(cont,*params)
+                            gap[i]=np.linalg.norm(boundary-[pxs[i],pys[i]],axis=1).min()-probe["radius"]
+                        elif adaptive_tracking:
                             # Projected circle/outline intersection, not a
                             # measurement of vertical contact or force.
                             if not cell_states[i] or not sphere_states[i]:
@@ -1598,7 +1627,7 @@ class AutoCellAnalysis:
                             else:
                                 overlap[i]=float(np.mean((cxs+cdx[i]-pxs[i])**2+
                                     (cys+cdy[i]-pys[i])**2<=float(probe["radius"])**2))
-                        if probe is not None and np.isfinite(pxs[i]) and (not adaptive_tracking or cell_states[i]):
+                        if pair is None and probe is not None and np.isfinite(pxs[i]) and (not adaptive_tracking or cell_states[i]):
                             dmin = float(np.min(np.hypot(
                                 cont[:, 0] + cdx[i] - pxs[i],
                                 cont[:, 1] + cdy[i] - pys[i])))
@@ -1659,7 +1688,8 @@ class AutoCellAnalysis:
             chg = chg[sl]
             if bad_rel.size:
                 chg[bad_rel] = np.nan
-            rep = A.find_repeats(chg)
+            suspected_repeats = A.find_repeats(chg)
+            rep = np.zeros(len(chg), dtype=bool) if standard_tracking else suspected_repeats
             n_rep = int(rep.sum())
             if n_rep:
                 keep = ~rep
@@ -1737,6 +1767,20 @@ class AutoCellAnalysis:
             along = cdx * ax_ + cdy * ay_
             end_a = np.where(ok_len, shifts[:, 0] + along, np.nan)
             end_b = np.where(ok_len, shifts[:, 1] + along, np.nan)
+            if pair is not None:
+                # Pair displacements are independent of the probe and of the
+                # moving strip. Keep true frame IDs after repeat filtering.
+                ids=frames_idx-start_frame
+                axes=directions[ids]
+                lengths=distances[ids]
+                lengths[cell_states==0]=np.nan
+                axes[cell_states==0]=np.nan
+                reference_length=float(np.nanmedian(lengths[:n_ref]))
+                delta=lengths-reference_length
+                length_pct=100.*delta/L
+                end_a=along-.5*delta
+                end_b=along+.5*delta
+                scores=np.column_stack((cscore,cscore))
             if abs(ay_) >= abs(ax_):
                 end_names = ("upper", "lower")
             else:
@@ -1745,6 +1789,10 @@ class AutoCellAnalysis:
             if shortening_callback is not None:
                 shortening_callback(t, length_pct)
             ev = A.detect_events(t, length_pct)
+            if pair is not None:
+                ev["events"]=[e for e in ev["events"] if np.isfinite(length_pct[e["index"]])]
+                for k,e in enumerate(ev["events"]):
+                    e["interval"]=e["t_peak"]-ev["events"][k-1]["t_peak"] if k else float("nan")
             # v1.9: sarcomere length from the striations, every frame
             try:
                 if adaptive_tracking:
@@ -1920,6 +1968,8 @@ class AutoCellAnalysis:
             ivals = ivals[np.isfinite(ivals)]
             dur = float(t[-1] - t[0]) if n_done > 1 else 0.0
             tracking_meta={}
+            if standard_tracking:
+                tracking_meta["suspected_repeat"]=suspected_repeats
             if adaptive_tracking:
                 # Retain the entire chronological confidence history. Missing
                 # object positions are NaN rather than held coordinates.
@@ -1931,6 +1981,9 @@ class AutoCellAnalysis:
                     "cell_appearance_updates":int(cell_tracker.updates),
                     "sphere_appearance_updates":int(sphere_tracker.updates) if sphere_tracker else 0,
                     "sphere_reference_model_ready":bool(sphere_tracker and sphere_tracker.model_ready)}
+            if pair is not None:
+                tracking_meta.update(paired_axes=axes,paired_lengths_px=lengths,
+                                     paired_reference_px=reference_length)
             return {
                 **tracking_meta,
                 "video_path": video_path, "fps": fps,

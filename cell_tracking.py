@@ -359,7 +359,8 @@ def refine_corners_subpix(gray, points_xy, win=SUBPIX_WIN):
 
 def video_info(path):
     """{fps, frame_count, width, height, duration} for a video file."""
-    capture = cv2.VideoCapture(str(path))
+    from classic_cell_tracking import indexed_capture
+    capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         raise RuntimeError("Could not open that video file.")
     try:
@@ -419,7 +420,8 @@ def video_facts(path, stamp_frames=3000):
            "ext": os.path.splitext(path)[1].lstrip(".").upper(),
            "size_mb": os.path.getsize(path) / 1e6
            if os.path.exists(path) else float("nan")}
-    capture = cv2.VideoCapture(path)
+    from classic_cell_tracking import indexed_capture
+    capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         raise RuntimeError("Could not open that video file.")
     try:
@@ -544,7 +546,8 @@ def compare_with_original(facts, original_fps=None, original_s=None):
 
 def read_frame(path, index):
     """One BGR frame by index, or None."""
-    capture = cv2.VideoCapture(str(path))
+    from classic_cell_tracking import indexed_capture
+    capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         return None
     try:

@@ -1,116 +1,44 @@
-AFM CELL ANALYZER — Version 10
-Adaptive object recovery, 40 µm default, job submission times
-Engine: 639583d5cdb396baf3e252f2a3a0ec0bdefd5275a6e91e10edb45841902f7d3d
+AFM Cell Analyzer v11 | Standard Cell Tracking
+Relay 11 | Engine f678a8946c30f60e1b61b8eb2bdd5414eb9f2f55874d7bc96404dece909517d4
 
-INSTALL
-1. Let existing work finish if possible. Stop your Mac worker with Control-C.
-   Existing queued requests remain in OneDrive. Earlier jobs retain their
-   original mode and calibration. Interrupted calculations start over.
-2. Extract this ZIP. Upload ALL 13 Python files together into the root
-   of your performance-optimization branch on GitHub (beside app.py).
-   Replace same-named files, do not place them inside another folder.
-   This package contains the complete version-matched engine set to avoid
-   website/worker compatibility errors. This text file is instructions only.
-3. Reboot Streamlit (Manage app -> Reboot).
-4. On the Mac, in Terminal:
-   cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
-   AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
-   Keep Terminal open and the Mac awake. No new libraries, model download,
-   AI-service credentials, or training server are needed.
-5. On the website choose Analysis Manager -> Check Mac worker.
-   Version 10 and the engine above must match.
-6. Open a short original cell video for the first test. In Cell Tracking,
-   mark the sphere and the whole cell outline on the same clear, relaxed
-   starting frame. Confirm actual sphere diameter (new default: 40 µm).
-   Find the outline or define it on that frame. Adaptive object recovery is
-   enabled by default for new runs; turn it OFF to compare against the
-   established November tracker. Choose the range and Start Cell Tracking.
+Installation for the existing performance-optimization branch
+1. Let active jobs finish. Stop the Mac worker with Control-C.
+2. Extract the update. Commit all 14 Python files together at the repository
+   root beside the existing OneDrive modules. Keep all other project files.
+3. Reboot the Streamlit app. In Terminal, from the Mac launcher folder, run
+   AFM_WORKER_MODE=turbo bash Start_AFM_GitHub_Worker.command
+4. In Analysis Manager check the Mac worker, relay and engine. Saved capacity
+   overrides take priority. Choose Maximum single-video capacity if required.
+   The worker runs one video at a time, up to 10 calculation workers with
+   one logical core reserved and lower limits under memory pressure.
+5. Reopen the original video. Select Mac worker and Cell Tracking. Mark
+   the sphere and relaxed outline on the same starting frame. Confirm the
+   physical sphere diameter (default 40 µm). Start a fresh analysis.
+   Reopening saved measurements does not recompute their tracking.
+6. Open the full result to inspect the 30-second graph, change the window
+   or view the full recording. Queue and comparison previews are compressed.
+   Use Inspect tracking frame by frame to compare the original and overlay.
 
-ADAPTIVE TRACKING
-- A lightweight online appearance model learns from the reference image and
-  high-confidence matches. The cell's reference is divided into three
-  regions; consistent matches are preferred, with strict continuation from
-  one visible piece only near the current track. The original template
-  remains immutable. Learned templates update slowly only on strong,
-  reference-consistent observations. This is not a pretrained neural network,
-  not deep segmentation and not a validated, AFM-trained machine-learning
-  model. No new per-frame anatomical contour is claimed.
-- Sphere tracking: local geometric centre measurement cross-checked with
-  fixed-radius edge appearance; a wider, reference-template search on
-  loss; reject ambiguous distant candidates. The original sphere radius
-  and µm/px scale do not change when the sphere moves. Where a centre is
-  confirmed by image appearance but the original edge sharpness cannot be
-  measured, the edge sharpness stays blank. A clipped/unobserved sphere
-  is not treated as a stationary, measured sphere.
-- Cell and probe positions are independently located. Missing objects
-  are explicitly recorded; unobserved cell coordinates, length and
-  sarcomere values are unavailable rather than held or guessed. Probe gap
-  and projected overlap are unavailable if either object is lost.
-  Adaptive overlap is the projected circle/translated reference outline,
-  not a measurement of 3D physical contact or force.
-- When marked geometry is supplied, adaptive recovery uses the actual
-  starting image for the reference definition rather than the old median
-  image. The length and sarcomere estimators keep their established
-  formulas, but their reference interval excludes untracked cells and
-  different localization/reference choices can change results. Previous
-  results and legacy mode are retained for comparison.
-- In Inspect tracking frame by frame, scroll through the original video;
-  jump to cell recovered, sphere recovered, missing or single-piece
-  matches. Compare the matched outline, true sampling area and observed
-  sphere center. The green outline is a translated reference, not an
-  independently segmented contour; large rotations, cell deformation,
-  strong focus changes, hidden objects and identical-looking spheres
-  can still cause missed or incorrect matches. Do not infer motion during
-  fully unobserved intervals. The new algorithm is experimental and
-  requires review on real AFM footage before quantitative publication.
-- Auto-saved versioned analysis includes the new method and quality tags,
-  per-frame coordinates, match quality, recovery state, and fixed
-  calibration. Review status remains Not reviewed (or Needs reanalysis
-  when no valid lengths). Tracking flags: 0 unavailable, 1 continuous
-  match, 2 recovered, 3 one visible cell piece. Scores indicate image
-  agreement, not a calibrated probability of correctness.
-- The adaptive tracker performs additional work on recovery frames; full
-  frame recovery is bounded to once every 8 frames following a loss for
-  each object. No M5 speed or accuracy claim is made.
+How to interpret the output
+The green contour fits a reference outline to endpoint translation, rotation
+and axial length. It does not segment the boundary independently in each
+frame. If the reference tips lack texture, the app reports profile fallback.
+A missing match leaves a gap. Verify any recovery near an occlusion.
+Shortening is 100 times the difference between the initial median endpoint
+distance and current distance, divided by reference contour length.
+The default workflow retains repeated frames and flags suspected repeats.
+Check original timestamps and image repetition before using peak velocities.
+WMV/ASF files with inconsistent timing may take longer on first open and
+when seeking because frame positions are verified against decoded timestamps.
 
-DEFAULT PROBE DIAMETER
-- New sphere calibration and automatic video tracking default to 40 µm.
-  New cantilever registry entries suggest 40 µm; confirm this before saving.
-  Existing saved calibrations, cell entries, requests and analyses are not
-  rewritten. Use the known physical diameter if a different probe was used.
-
-QUEUE
-- Original submission timestamp is stored in the job request. In Analysis
-  Manager -> Load / refresh all jobs, each row has a Submitted column.
-  Choose Pacific (US), UTC or Ecuador time. Selected job also displays
-  the timestamp. New automatic saves retain the original submission time
-  separately from the save time. Earlier requests without a timestamp
-  show Unknown, not the current time.
-- Existing Version 9 persistent queue, one active video, automatic cell
-  archive, local checkpoint/retry, capacity controls, admin permissions
-  and explicit publication of reviewed measurements are maintained.
-  Closing the website does not cancel jobs; Mac must be awake/running.
-  If the Mac stops during computation, the job restarts from the beginning.
-  If saving was interrupted and checkpoint exists, it resumes saving.
-- Earlier completed jobs and researcher manual saves remain available.
-  If concurrent writes leave a saved analysis out of the shared CSV
-  listing, use Repair saved analysis listing in the admin queue. Keep
-  the original cell folder and private .afm-result-spool intact during jobs.
-
-TESTS
-- 70 automated tests passed on the full regression suite. After final
-  minor overlay refinements, 25 relevant tests passed again.
-- New synthetic tests cover displacement, large translation recovery,
-  movement of sphere attached to a cantilever, sphere absence and return,
-  competing identical spheres, a probe leaving frame, partial cell
-  occlusion, bounded appearance learning, invalid-coordinate masking,
-  automatic archive quality metadata and stable submission timestamps.
-- Legacy numerical comparisons and durable queue restart/save tests pass.
-- Linux test environment did not have OpenCV; controlled synthetic image
-  tests used an equivalent normalized cross-correlation implementation and
-  synthetic capture adapters. Actual OpenCV video decoding, real AFM
-  microscopy images, Streamlit Cloud, private OneDrive and M5 Mac have not
-  been end-to-end validated. Please test and visually inspect a short
-  video against legacy mode. Saved full_result.zip can aid diagnosis of
-  prior runs, but real video frames are necessary to validate new tracking.
-- The ZIP contains no experimental data or secrets.
+Validation
+Linux OpenCV run on t_p67_3d_9.lvi.wmv, first through last decoded image.
+Approximate frame-zero sphere (350,253), radius 25 px. Reference polygon
+(435,187) (441,192) (439,212) (438,231) (395,308) (379,322) (366,320)
+(375,288) (420,208). These are test inputs, not stored application defaults.
+9,684 decoded frames, 853.936 seconds between first and last timestamps.
+9,676 paired estimates. The eight gaps are unmeasured. Checked inspector
+frames 0, 123, 3000, 6000 and 9683 against sequential decoding. All matched.
+No manual ground truth for all frames. Inspect the baseline shift late in
+the recording before interpreting changes as biological activity.
+The live Streamlit deployment, OneDrive and physical Mac were not tested.

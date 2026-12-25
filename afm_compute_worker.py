@@ -522,7 +522,7 @@ def main():
     parser = argparse.ArgumentParser(description="AFM dedicated Mac processing server")
     parser.add_argument("--secrets", default=".streamlit/secrets.toml")
     parser.add_argument("--once", action="store_true", help="Process one queued job, then stop (testing)")
-    parser.add_argument("--mode", choices=tuple(MODES), default=os.environ.get("AFM_WORKER_MODE","balanced"),
+    parser.add_argument("--mode", choices=tuple(MODES), default=os.environ.get("AFM_WORKER_MODE","turbo"),
                         help="Local capacity; override with AFM_WORKER_MODE or --mode.")
     args = parser.parse_args()
     # Do not run two workers from the same installation.

@@ -95,6 +95,7 @@ def index_tags(row):
     elif read_short is None and end_differs:
         tags.append("Earlier last frame")
     tags.append("Native-frame tracking")
+    if clean_text(row.get("video_end_method")):tags.append(clean_text(row["video_end_method"]))
     if clean_text(row.get("video_tracker"))=="Adaptive appearance":
         tags.append("Adaptive appearance")
         tags.append("Experimental tracking")
@@ -248,9 +249,18 @@ def sampling_geometry(result, state):
         return None
     if not np.isclose(np.linalg.norm(axis), 1., atol=1e-3):
         return None
+    original_axis=axis.copy()
+    paired="paired_axes" in result
+    if paired:
+        axis=np.asarray(result["paired_axes"][state["row"]],float)
+        if not np.isfinite(axis).all():return None
     across = np.array([-axis[1], axis[0]])
     moved = center + shift
     contour = np.asarray(cell["contour"], float) + shift
+    if paired:
+        from paired_tracking import transform
+        ratio=float(result["paired_lengths_px"][state["row"]])/L
+        contour=transform(cell["contour"],center,original_axis,shift,axis,ratio)
     geo = result.get("strip") or {}
     H, W, hw, maxs = (number(geo.get(k)) for k in ("H","W","hw","maxs"))
     strip = None
@@ -270,6 +280,13 @@ def sampling_geometry(result, state):
         lateral = shift - np.dot(shift,axis)*axis
         endpoints = np.array([center + lateral + (-.5*L+da)*axis,
                               center + lateral + (.5*L+db)*axis])
+    if paired:
+        endpoints=moved+np.array([[-.5],[.5]])*axis*L*ratio
+        windows=[]
+        r=int(np.clip(round(.105*L),7,26))
+        for sign in (-1,1):
+            c=moved+sign*(.5*L*ratio-.28*r)*axis
+            windows.append(c+np.array([[-r,-r],[r,-r],[r,r],[-r,r]]))
     return {"contour":contour,"shift":shift,"strip":strip,"end_windows":windows,"endpoints":endpoints}
 
 
@@ -313,7 +330,8 @@ def read_checked_frame(path, index, cv):
     Some video codecs report inaccurate position. When the decoder cannot
     report a consistent frame index, do not draw a tracking overlay on it.
     """
-    cap = cv.VideoCapture(str(path))
+    from classic_cell_tracking import indexed_capture
+    cap = indexed_capture(path,cv)
     try:
         if not cap.isOpened():
             return None, "Could not open the original video."

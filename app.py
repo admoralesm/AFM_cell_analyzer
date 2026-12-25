@@ -839,11 +839,11 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 10
+AFM_EXPECTED_RELAY_VERSION = 11
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
-                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py")
+                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py", "paired_tracking.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -10499,6 +10499,27 @@ def stage_paint(frame, box, view, scale, frame_no, mode):
                 circle = (float(xy[0]), float(xy[1]), float(outline_res["sphere_radius_px"]))
             else:
                 circle = None
+    standard=s.get("afm_video_task_v5","classic")=="classic"
+    reference_frame=int(s.get("_afm_outline_frame",s.get("au_start",0)))
+    tracked=s.get("classic_au_result") if standard else None
+    if tracked is not None and tracked.get("video_path")!=s.get("video_path"):
+        tracked=None
+    defining=mode in (STAGE_OUTLINE,STAGE_DETECT) and int(frame_no)==reference_frame
+    geometry=None
+    if standard and mode!=STAGE_SPHERE:
+        if int(frame_no)!=int(s.get("_afm_sphere_mark_frame",s.get("sp_frame",reference_frame))):
+            circle=None
+        if tracked is not None and not defining:
+            import video_review
+            state=video_review.frame_status(tracked,int(frame_no),frame.shape)
+            circle=state["sphere_position"]
+            geometry=video_review.sampling_geometry(tracked,state)
+            if geometry is not None and s.get("vs_show_contour",True):
+                pts=np.rint(to_view(geometry["contour"],box,scale)).astype(np.int32)
+                cv.polylines(image,[pts],True,(60,225,90),2,cv.LINE_AA)
+                if geometry["endpoints"] is not None:
+                    for xy in np.rint(to_view(geometry["endpoints"],box,scale)).astype(int):
+                        cv.circle(image,tuple(map(int,xy)),4,(255,225,40),-1,cv.LINE_AA)
     if circle and (mode == STAGE_SPHERE or s.get("vs_show_sphere", True)):
         c = to_view([circle[:2]], box, scale)[0]
         image = cv.cvtColor(sphere_paint(image, tuple(c), None,
@@ -10514,12 +10535,14 @@ def stage_paint(frame, box, view, scale, frame_no, mode):
                       cv.LINE_AA)
     outline = [tuple(p) for p in (s.get("au_outline") or [])]
     reference_frame = int(s.get("_afm_outline_frame", s.get("au_start", 0)))
-    if outline and (mode == STAGE_OUTLINE or
+    if outline and (not standard or (int(frame_no)==reference_frame and (defining or tracked is None))) and (mode == STAGE_OUTLINE or
                     (s.get("vs_show_contour", True) and
                      (not primary_outline or int(frame_no) == reference_frame)
                      and (outline_res is None or mode == STAGE_DETECT))):
         picked = s.get("au_outline_pick") if mode == STAGE_OUTLINE else None
         draw_outline(image, outline, box, scale, picked)
+    if standard and tracked is not None and mode not in (STAGE_CORNERS,STAGE_CORRECT):
+        return cv.cvtColor(image,cv.COLOR_BGR2RGB)
     if primary_outline:
         if (outline_res is not None and mode not in (STAGE_OUTLINE, STAGE_DETECT)
                 and s.get("vs_show_contour", True)):
@@ -17006,7 +17029,7 @@ def auto_panel(path, details, run_slot=None):
         if st.session_state.get("au_signature") != signature:
             st.warning("The range or a setting has changed since this was "
                        "analysed. What is below is the previous reading; "
-                       "press **▶️ Run the automatic analysis** to redo it.",
+                       "press **Start Cell Tracking** to redo it.",
                        icon="⚠️")
         auto_results_panel(res)
 
@@ -17560,14 +17583,14 @@ def classic_auto_edit_row(found, res, notes):
 
 
 def classic_shortening_chart(preview,key,early=False):
-    st.subheader("Cell shortening over time")
+    st.subheader("Cell shortening overview")
     n=int(preview["n_frames"])
     valid=int(preview["valid_frames"])
     if not valid:
         st.warning("No valid length measurements. Check the cell outline and reference frames.")
         return
     fig=go.Figure(go.Scatter(x=preview["time_s"],y=preview["shortening_pct"],
-                             mode="lines",connectgaps=False,name="Shortening",
+                             mode="lines+markers",marker=dict(size=3),connectgaps=False,name="Shortening",
                              line=dict(color="#1767BB",width=1.6)))
     fig.update_layout(height=340,margin=dict(l=60,r=12,t=15,b=42),
                       xaxis_title="Time (s)",yaxis_title="Cell shortening (%)",
@@ -17575,7 +17598,7 @@ def classic_shortening_chart(preview,key,early=False):
     fig.add_hline(y=0,line_dash="dot",line_color="#888")
     st.plotly_chart(fig,key=key,**STRETCH)
     st.caption(f"{valid:,} / {n:,} valid length measurements · positive means shorter than the reference; gaps are unmeasurable."
-               + (" Display preserves extrema from full-resolution data; zoom/export the full trace in detailed results." if preview.get("display_only") else ""))
+               + (" Compressed overview. Open the full result to inspect individual contractions in a shorter time window." if preview.get("display_only") else ""))
     if early:
         st.caption("These are the measured length changes, not a second quick-tracking pass. Other calculations and full-resolution files may still be preparing.")
 
@@ -17649,7 +17672,7 @@ def classic_tracking_inspector(res):
         q1.metric("Cell located",f"{100*np.mean(cs>0):.1f}%" if len(cs) else "—")
         q2.metric("Sphere located",f"{100*np.mean(ps>0):.1f}%" if len(ps) and res.get("probe") else "—")
         q3.metric("Recovery frames",str(int(np.sum(cs==2)+np.sum(ps==2))))
-        st.caption("Recovery frames count both objects. Confidence scores are image-match indicators, not calibrated probabilities. Green shows the translated reference outline, not a new segmentation.")
+        st.caption("Recovery frames count both objects. Confidence scores are image-match indicators, not calibrated probabilities. Green shows the fitted reference outline.")
     jumps=st.columns(5)
     jumps[0].button("First",key="classic_review_first",on_click=set_frame,args=(lo,),disabled=current<=lo,**STRETCH)
     jumps[1].button("−1 frame",key="classic_review_prev",on_click=set_frame,args=(current-1,),disabled=current<=lo,**STRETCH)
@@ -17726,7 +17749,7 @@ def classic_tracking_inspector(res):
     a,b=st.columns(2)
     a.image(raw,caption=f"Original · frame {at:,}",**STRETCH)
     b.image(overlay,caption="Tracking overlay · same frame and crop",**STRETCH)
-    st.caption("Green: translated reference outline (not a newly segmented boundary). "+
+    st.caption(("Green: reference contour aligned to the two tracked ends, not a new segmentation. " if "paired_axes" in res else "Green: translated reference outline. ")+
                ("Orange dashed: reference region reconstructed under the probe. " if res.get("tracking_method")!="adaptive_reference_v1" else
                 "The current sphere/outline overlap is visible directly; the old reference occlusion is not overlaid. ")+
                "Cyan markers: measured longitudinal end positions; blue dashed/purple: sampling strip and end windows. Yellow: observed sphere center with the fixed reference radius."
@@ -17756,10 +17779,43 @@ def classic_tracking_inspector(res):
         st.image(classic_auto_overlay(reference),caption="Reference image used by the engine; often an average of the initial frames.",**STRETCH)
 
 
+def standard_trace_window(res):
+    t=np.asarray(res["t"],float)
+    if len(t)<2:return
+    lo=float(t[0]); hi=float(t[-1])
+    duration=max(0.,hi-lo)
+    widths=[v for v in (5.,15.,30.,60.,120.) if v<duration]+[duration]
+    width=st.selectbox("Time window",widths,index=min(2,len(widths)-1),
+            format_func=lambda x:"Full recording" if x==duration else f"{x:g} seconds",
+            key="standard_trace_width")
+    start=lo
+    if width<duration and hi-width-lo>=.1:
+        start=st.slider("Window start (s)",lo,hi-width,step=.1,key="standard_trace_start")
+    a,b=np.searchsorted(t,start),np.searchsorted(t,start+width+1e-7,side="right")
+    if b<=a:return
+    x=t[a:b];y=-np.asarray(res["length_pct"],float)[a:b]
+    fig=go.Figure(go.Scattergl(x=x,y=y,mode="lines+markers" if len(x)<1500 else "lines",
+            marker=dict(size=3),connectgaps=False,line=dict(color="#1767BB",width=1.6),
+            customdata=np.asarray(res["frames"])[a:b],
+            hovertemplate="Frame %{customdata} · %{x:.3f} s · %{y:.2f}%<extra></extra>"))
+    fig.update_layout(height=340,margin=dict(l=55,r=12,t=12,b=42),
+            xaxis_title="Recording time (s)",yaxis_title="Cell shortening (%)",template="plotly_white")
+    st.plotly_chart(fig,key="standard_trace_plot",**STRETCH)
+    st.caption(f"{np.isfinite(y).sum():,} / {len(y):,} valid measurements in view · unsmoothed · gaps withheld")
+    repeated=int(np.sum(res.get("suspected_repeat",[])))
+    if repeated:
+        st.warning(f"{repeated:,} frames resemble the preceding image. All are retained. Repeated images can produce steps in the curve and distort peak speeds. Use the original acquisition file to verify timing.")
+    if "paired_axes" in res:
+        st.caption("Both cell ends tracked independently. Shortening is relative to the initial median, divided by reference contour length.")
+    elif ((res.get("_afm_run_provenance") or {}).get("settings") or {}).get("standard_tracking"):
+        st.warning("Reference tips lacked texture or were clipped. This run used profile matching. Check both ends in the inspector.")
+
+
 def classic_auto_results_panel(res):
     """Primary chart first. Do not build any expensive details on ordinary reruns."""
-    preview=classic_video_engine().make_shortening_preview(res["t"],res["length_pct"])
-    classic_shortening_chart(preview,"classic_final_shortening")
+    st.subheader("Cell shortening over time")
+    if hasattr(st,"fragment"):st.fragment(standard_trace_window)(res)
+    else:standard_trace_window(res)
     if hasattr(st,"fragment"):
         st.fragment(classic_tracking_inspector)(res)
     else:
@@ -18024,17 +18080,9 @@ def classic_auto_panel(path, details, run_slot=None):
                  "app.py" + (f" ({exc})."),
                  icon="🚫")
         return
-    st.caption("Cell Tracking · outline-based measurements on all decoded frames.")
-    adaptive=st.toggle("Adaptive object recovery",value=True,key="au_adaptive_tracking",
-        help="Learns the reference appearance of the cell and sphere, checks identity during motion, searches more widely after loss, and leaves uncertain measurements blank. Turn off to reproduce the previous tracker.")
-    if adaptive:
-        st.caption("Adaptive recovery is experimental. Mark the sphere and the whole cell on a clear starting frame; the sphere's calibration stays fixed. Review flagged frames after tracking.")
-    st.caption(
-        "Nothing to pick: the probe tip and the cell are found by "
-        "themselves, the scale comes from the probe tip, and every "
-        "contraction is listed with its size, timing and speeds. Frames "
-        "the file will not decode, pictures the recorder stored twice and "
-        "a wrong frame rate in the file header are found and dealt with.")
+    st.caption("Cell Tracking · Every readable frame · Full analysis · 40 µm default sphere diameter")
+    adaptive=True
+    st.caption("Standard tracking follows both visible ends and the probe separately. Mark the relaxed cell and sphere on the same starting frame. If the ends lack reference texture, the run uses profile matching.")
     last = int(details["frame_count"]) - 1
     fps = float(details["fps"])
 
@@ -18193,7 +18241,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|november25|adaptive="+str(adaptive)
+    signature += "|standard11"
 
     s=st.session_state
     remote_jobs=s.setdefault("_afm_classic_jobs",{})
@@ -18218,7 +18266,7 @@ def classic_auto_panel(path, details, run_slot=None):
             settings = dict(start_frame=int(start), end_frame=int(end),
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
                      hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
-                     adaptive_tracking=bool(adaptive))
+                     adaptive_tracking=True,standard_tracking=True)
             if afm_mac_selected():
                 new_job = afm_submit_mac("classic_automatic", path, signature, settings)
             else:
@@ -18268,7 +18316,7 @@ def classic_auto_panel(path, details, run_slot=None):
         elif st.session_state.get("classic_au_signature") != signature:
             st.warning("The range or a setting has changed since this was "
                        "analysed. What is below is the previous reading; "
-                       "press **▶️ Run the automatic analysis** to redo it.",
+                       "press **Start Cell Tracking** to redo it.",
                        icon="⚠️")
         classic_auto_results_panel(res)
         classic_save_run_panel(res,path)
@@ -29283,9 +29331,9 @@ def _afm_processor_panel():
     s = st.session_state
     if "_afm_processor" not in s:
         try:
-            default = str(st.secrets.get("afm_worker", {}).get("default", "server")).lower()
+            default = str(st.secrets.get("afm_worker", {}).get("default", "mac")).lower()
         except Exception:
-            default = "server"
+            default = "mac"
         s["_afm_processor"] = "Mac worker" if default == "mac" else "This app server"
     st.radio("Video processing location", ["Mac worker", "This app server"],
              key="_afm_processor", help="Mac worker sends Cell Tracking and other automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
