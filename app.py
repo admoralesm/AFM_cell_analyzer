@@ -839,11 +839,11 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 9
+AFM_EXPECTED_RELAY_VERSION = 10
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
-                    "video_review.py", "afm_auto_archive.py")
+                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -1496,13 +1496,13 @@ DEFAULTS = {
     "vz_zoom": 1.0,
     # The probe sphere: its real diameter, and whether the automatic
     # analysis takes it as the probe tip (desktop v1.9.7).
-    "sp_um": 30.0,
+    "sp_um": 40.0,
     "au_use_sphere": True,
     # The automatic analysis (v1.9.7) on the same video.
     "au_start": 0,
     "au_end": 0,
     "afm_video_task_v5": "classic",
-    "classic_probe_um": 30.0,
+    "classic_probe_um": 40.0,
     "au_probe_um": 40.0,
     "au_hint": True,
     "au_smooth": 5,
@@ -9491,7 +9491,7 @@ def motion_use_file(destination, name):
     for stale in ("mt_start", "mt_end", "mt_show", "clip_range",
                   "clip_made", "clip_start_text", "clip_end_text",
                   "au_start", "au_end", "au_show", "sp_circle", "sp_edge",
-                  "sp_centre_only", "sp_frame", "mt_corrections", "mt_cedit",
+                  "sp_centre_only", "sp_frame", "_afm_sphere_mark_frame", "mt_corrections", "mt_cedit",
                   "mt_cframe", "vz_x", "vz_y", "au_outline",
                   "_au_scale_auto", "vw_frame", "_afm_outline_frame",
                   "_afm_outline_video", "_mt_points_frame", "_mt_points_video",
@@ -9868,8 +9868,10 @@ def sphere_paint(view, centre, edge, radius, scale):
     return cv.cvtColor(image, cv.COLOR_BGR2RGB)
 
 
-def sphere_set(cx, cy, r):
+def sphere_set(cx, cy, r, frame_no=None):
     st.session_state["sp_circle"] = (float(cx), float(cy), float(r))
+    if frame_no is not None:
+        st.session_state["_afm_sphere_mark_frame"]=int(frame_no)
     st.session_state["_sp_r_next"] = round(float(r), 1)
 
 
@@ -9927,13 +9929,13 @@ def sphere_panel(path, details):
             gray = ct.cv2.cvtColor(frame, ct.cv2.COLOR_BGR2GRAY)
             fit = aa.sphere_from_click(gray, clicked)
         if fit.get("ok"):
-            sphere_set(fit["center"][0], fit["center"][1], fit["radius"])
+            sphere_set(fit["center"][0], fit["center"][1], fit["radius"], frame_index)
             st.session_state["_sp_note"] = (
                 f"Fitted to its edge ({100 * fit['confidence']:.0f} % of the "
                 "outline found).")
         else:
             r = circle[2] if circle else 15.0
-            sphere_set(clicked[0], clicked[1], r)
+            sphere_set(clicked[0], clicked[1], r, frame_index)
             st.session_state["_sp_note"] = (
                 "No clear edge there, so the circle is put where you "
                 "clicked. Set its size with the slider, or click nearer "
@@ -9977,7 +9979,7 @@ def sphere_panel(path, details):
                     (cx, cy), r = fit["center"], fit["radius"]
                 else:
                     r = found["radius"]
-                sphere_set(cx, cy, r)
+                sphere_set(cx, cy, r, frame_index)
                 st.session_state["_sp_note"] = "Found it. Check the circle."
             rerun_keeping_settings()
     with s3:
@@ -9986,7 +9988,7 @@ def sphere_panel(path, details):
         if st.button("🗑️ Forget it", key="sp_clear",
                      disabled=circle is None, **STRETCH):
             for name in ("sp_circle", "sp_edge", "sp_centre_only",
-                         "sp_r_adj"):
+                         "sp_r_adj", "_afm_sphere_mark_frame"):
                 st.session_state.pop(name, None)
             rerun_keeping_settings()
     note = st.session_state.pop("_sp_note", None)
@@ -10636,12 +10638,12 @@ def stage_click(clicked, frame, frame_no, mode):
             radius = float(np.hypot(clicked[0] - circle[0],
                                     clicked[1] - circle[1]))
             if radius >= 2.0:
-                sphere_set(circle[0], circle[1], radius)
+                sphere_set(circle[0], circle[1], radius, frame_no)
             s["_sp_manual_next"] = "centre"
             s["_sp_note"] = (f"Radius set to {radius:.1f} px. Next click "
                              "sets the centre again.")
         else:
-            sphere_set(clicked[0], clicked[1], circle[2] if circle else 15.0)
+            sphere_set(clicked[0], clicked[1], circle[2] if circle else 15.0, frame_no)
             s["_sp_manual_next"] = "edge"
             s["_sp_note"] = ("Centre placed. Now click on the sphere's edge "
                              "to set the radius.")
@@ -10657,7 +10659,7 @@ def stage_click(clicked, frame, frame_no, mode):
                 gray, clicked, r_guess=previous[2] if previous else None)
         circle = sphere_circle()
         if fit.get("ok"):
-            sphere_set(fit["center"][0], fit["center"][1], fit["radius"])
+            sphere_set(fit["center"][0], fit["center"][1], fit["radius"], frame_no)
             moved = float(fit.get("offset_px", 0.0))
             s["_sp_note"] = (
                 f"Edge fit: {100 * fit['confidence']:.0f} % edge support; "
@@ -10666,7 +10668,7 @@ def stage_click(clicked, frame, frame_no, mode):
                    "use Manual placement." if moved > 0.5 * fit["radius"]
                    else ""))
         else:
-            sphere_set(clicked[0], clicked[1], circle[2] if circle else 15.0)
+            sphere_set(clicked[0], clicked[1], circle[2] if circle else 15.0, frame_no)
             s["_sp_note"] = ("No boundary detected: circle placed at the "
                              "point clicked. Adjust the radius manually.")
         s["sp_frame"] = int(frame_no)
@@ -10797,7 +10799,8 @@ def stage_detect_cell(path, frame_no, hint=None):
     details = motion_info(path, video_signature())
     fps = float(details["fps"] or ct.DEFAULT_FPS)
     last = int(details["frame_count"]) - 1
-    picks = ([int(frame_no)] if s.get("afm_video_task_v5", "classic") == "outline"
+    picks = ([int(frame_no)] if (s.get("afm_video_task_v5", "classic") == "outline"
+              or (s.get("afm_video_task_v5","classic")=="classic" and s.get("au_adaptive_tracking",True)))
              else sorted({min(last, int(frame_no) + int(round(k * fps / 8)))
                           for k in range(9)}))
     frames = [motion_frame(path, video_signature(), f) for f in picks]
@@ -10809,7 +10812,7 @@ def stage_detect_cell(path, frame_no, hint=None):
            if len(norms) > 1 else norms[0])
     probe = A.find_probe(ref)
     circle = sphere_circle()
-    if circle:
+    if circle and (not s.get("au_adaptive_tracking",True) or int(s.get("_afm_sphere_mark_frame",s.get("sp_frame",frame_no)))==int(frame_no)):
         probe = A.probe_from_hint(ref, probe, *circle)
     cell = A.find_cell(ref, probe, hint)
     if cell is None:
@@ -11010,14 +11013,14 @@ def stage_sphere_controls(path, frame_no):
                 (cx, cy), r = fit["center"], fit["radius"]
             else:
                 r = found["radius"]
-            sphere_set(cx, cy, r)
+            sphere_set(cx, cy, r, frame_no)
             s["sp_frame"] = int(frame_no)
             s["_sp_note"] = "Detected. Verify the fitted circle."
         rerun_keeping_settings()
     if c2.button("🗑️ Reset", key="sp_clear", disabled=circle is None,
                  **STRETCH):
         for name in ("sp_circle", "sp_edge", "sp_centre_only", "sp_r_adj",
-                     "_sp_click", "_sp_manual_next", "_sp_note"):
+                     "_afm_sphere_mark_frame", "_sp_click", "_sp_manual_next", "_sp_note"):
             s.pop(name, None)
         rerun_keeping_settings()
 
@@ -16792,9 +16795,7 @@ def auto_panel(path, details, run_slot=None):
     st.session_state["au_start"] = int(clamp_int(
         st.session_state.get("au_start", 0), 0, last))
     start = st.slider("From frame", 0, max(last, 0), key="au_start",
-                      help="The first 3 s from here make the reference "
-                           "picture, so start where the cell is in focus "
-                           "and at rest.")
+                      help="Start where the cell and sphere are in focus and at rest. Adaptive tracking with marked geometry uses the first frame for object definition; length reference still uses the initial interval.")
     stored_end = st.session_state.get("au_end", 0)
     st.session_state["au_end"] = int(clamp_int(
         last if not stored_end else stored_end, int(start), last))
@@ -17085,6 +17086,10 @@ def classic_save_run_panel(res, path):
                          "shortening_rate_pct_s":-np.asarray(sp["rate_pct"],float),
                          "shortening_speed":-np.asarray(sp["rate_u"],float),
                          "sarcomere_length":np.asarray(sp["sl_u"],float)})
+                for key in ("cell_dx","cell_dy","cell_score","cell_tracking_state","cell_matching_parts",
+                            "probe_x","probe_y","sphere_tracking_state","sphere_tracking_score"):
+                    if key in edited and np.asarray(edited[key]).shape==(len(trace),):
+                        trace[key]=edited[key]
                 if record["results"]["video_length_unit"]=="µm":
                     trace["length_um"]=trace["length_px"]*float(edited["um_per_px"])
                 csvs=classic_auto_files(edited,"video_run")
@@ -17346,12 +17351,12 @@ def classic_keep_box(res, sp, files, stem):
         st.session_state.setdefault("classic_keep_cell", origin["cell"])
     db_data_box("classic_keep_", "classic_save", f"Video analysis · Cell Tracking (CSV only) · {stem}",
                 "Automatic video analysis", summary, extra_files=keep,
-                record={"method":"November 25, 2026 · AutoCellAnalysis 1.9.7",
+                record={"method":("Adaptive reference recovery · November 25 estimators" if res.get("tracking_method")=="adaptive_reference_v1" else "November 25, 2026 · AutoCellAnalysis 1.9.7"),
                         "video":stem,"contractions":int(res.get("n_events",0)),
                         "scale_um_per_px":scale,"valid_frames":int(good.sum()),
                         "tag":f"CSV-only · Native-frame tracking · {100*float(good.mean()):.1f}% valid length · "
                               + ("Calibrated" if scale else "Pixels only")},
-                said="Original November automatic tracking; signed length change and original CSV exports.",
+                said="Signed length change and original CSV exports from the selected Cell Tracking method.",
                 button_text="Save video analysis to cell")
 
 
@@ -17396,7 +17401,8 @@ def classic_auto_overlay(res, row=None, picture=None):
     contour = np.round(cell["contour"] + [dx, dy]).astype(np.int32)
     cv.polylines(image, [contour], True, (0, 0, 0), 4, line)
     cv.polylines(image, [contour], True, (80, 220, 80), 2, line)
-    for piece in classic_video_engine().AutoCellAnalysis.hidden_contours(cell):
+    for piece in (classic_video_engine().AutoCellAnalysis.hidden_contours(cell)
+                  if res.get("tracking_method")!="adaptive_reference_v1" or row is None else []):
         pts = np.round(piece + [dx, dy]).astype(np.int32)
         for j in range(0, len(pts) - 1, 8):
             cv.polylines(image, [pts[j:j + 5]], False, (0, 140, 255), 2, line)
@@ -17636,6 +17642,14 @@ def classic_tracking_inspector(res):
     current=max(lo,min(hi,int(s.get(slider_key,lo))))
     st.markdown("#### Tracking inspector")
     st.caption("Review original video frames and the positions recorded by Cell Tracking. No re-analysis or OneDrive transfer is required.")
+    if res.get("tracking_method")=="adaptive_reference_v1":
+        q1,q2,q3=st.columns(3)
+        cs=np.asarray(res.get("cell_tracking_state",[]))
+        ps=np.asarray(res.get("sphere_tracking_state",[]))
+        q1.metric("Cell located",f"{100*np.mean(cs>0):.1f}%" if len(cs) else "—")
+        q2.metric("Sphere located",f"{100*np.mean(ps>0):.1f}%" if len(ps) and res.get("probe") else "—")
+        q3.metric("Recovery frames",str(int(np.sum(cs==2)+np.sum(ps==2))))
+        st.caption("Recovery frames count both objects. Confidence scores are image-match indicators, not calibrated probabilities. Green shows the translated reference outline, not a new segmentation.")
     jumps=st.columns(5)
     jumps[0].button("First",key="classic_review_first",on_click=set_frame,args=(lo,),disabled=current<=lo,**STRETCH)
     jumps[1].button("−1 frame",key="classic_review_prev",on_click=set_frame,args=(current-1,),disabled=current<=lo,**STRETCH)
@@ -17689,10 +17703,17 @@ def classic_tracking_inspector(res):
         st.warning("Cell location matched, but the end measurements did not support a valid length for this frame.")
     if res.get("probe") and not state["sphere_ok"]:
         st.warning("Sphere center unavailable or outside the visible frame. No measured sphere circle is drawn.")
+    if res.get("tracking_method")=="adaptive_reference_v1" and state["row"] is not None and not state["unread"]:
+        labels={0:"Unavailable",1:"Continuous match",2:"Recovered",3:"One visible piece"}
+        cc=state.get("cell_tracking_state")
+        ss=state.get("sphere_tracking_state")
+        conf_=state.get("sphere_tracking_score")
+        st.caption("Cell: "+labels.get(cc,"Unknown")+" · Sphere: "+labels.get(ss,"Unknown")+
+                   (f" · Sphere edge agreement {conf_:.0%}" if conf_ is not None else ""))
     if zoom and not state["cell_ok"]:
         st.caption("Zoom falls back to the reference region because the current cell location is unavailable.")
     hidden=[]
-    if state["cell_ok"]:
+    if state["cell_ok"] and res.get("tracking_method")!="adaptive_reference_v1":
         # Compute the under-probe boundary once per result, not per scrub.
         # The original routine memoizes in its input, so use a shallow copy
         # to avoid mutating the scientific result.
@@ -17705,7 +17726,10 @@ def classic_tracking_inspector(res):
     a,b=st.columns(2)
     a.image(raw,caption=f"Original · frame {at:,}",**STRETCH)
     b.image(overlay,caption="Tracking overlay · same frame and crop",**STRETCH)
-    st.caption("Green: translated reference outline (not a newly segmented boundary). Orange dashed: region reconstructed under the probe. Cyan markers: measured longitudinal end positions; blue dashed/purple: sampling strip and end windows. Yellow: observed sphere center with the fixed reference radius."
+    st.caption("Green: translated reference outline (not a newly segmented boundary). "+
+               ("Orange dashed: reference region reconstructed under the probe. " if res.get("tracking_method")!="adaptive_reference_v1" else
+                "The current sphere/outline overlap is visible directly; the old reference occlusion is not overlaid. ")+
+               "Cyan markers: measured longitudinal end positions; blue dashed/purple: sampling strip and end windows. Yellow: observed sphere center with the fixed reference radius."
                + (" Gray dashed: reference sphere location, not a measurement of this frame." if show_ref else ""))
     def fmt(value,suffix="",digits=2):
         return "—" if value is None else f"{value:.{digits}f}{suffix}"
@@ -18001,6 +18025,10 @@ def classic_auto_panel(path, details, run_slot=None):
                  icon="🚫")
         return
     st.caption("Cell Tracking · outline-based measurements on all decoded frames.")
+    adaptive=st.toggle("Adaptive object recovery",value=True,key="au_adaptive_tracking",
+        help="Learns the reference appearance of the cell and sphere, checks identity during motion, searches more widely after loss, and leaves uncertain measurements blank. Turn off to reproduce the previous tracker.")
+    if adaptive:
+        st.caption("Adaptive recovery is experimental. Mark the sphere and the whole cell on a clear starting frame; the sphere's calibration stays fixed. Review flagged frames after tracking.")
     st.caption(
         "Nothing to pick: the probe tip and the cell are found by "
         "themselves, the scale comes from the probe tip, and every "
@@ -18015,9 +18043,7 @@ def classic_auto_panel(path, details, run_slot=None):
     st.session_state["au_start"] = int(clamp_int(
         st.session_state.get("au_start", 0), 0, last))
     start = st.slider("From frame", 0, max(last, 0), key="au_start",
-                      help="The first 3 s from here make the reference "
-                           "picture, so start where the cell is in focus "
-                           "and at rest.")
+                      help="Start where the cell and sphere are clear and at rest. Adaptive tracking with marked geometry defines the objects on the starting frame; the length reference still uses the initial interval.")
     stored_end = st.session_state.get("au_end", 0)
     st.session_state["au_end"] = int(clamp_int(
         last if not stored_end else stored_end, int(start), last))
@@ -18042,7 +18068,7 @@ def classic_auto_panel(path, details, run_slot=None):
     sources += ["tip", "typed"]
     names = {
         "sphere": (f"The probe sphere I marked ({sphere_scale() or 0:.4f} "
-                   f"µm/px: {float(st.session_state.get('sp_um', 30.0)):g} "
+                   f"µm/px: {float(st.session_state.get('sp_um', 40.0)):g} "
                    f"µm over {2 * circle[2]:.1f} px)") if circle else "",
         "tracking": f"The one set for the corner tracking "
                     f"({tracking_scale:.4f} µm/px)",
@@ -18065,11 +18091,11 @@ def classic_auto_panel(path, details, run_slot=None):
                       format_func=lambda k: names[k], key="au_scale_src",
                       label_visibility="collapsed", on_change=_scale_chosen)
     um_per_px = None
-    st.session_state.setdefault("classic_probe_um", 30.0)
-    probe_um = float(st.session_state.get("classic_probe_um", 30.0))
+    st.session_state.setdefault("classic_probe_um", 40.0)
+    probe_um = float(st.session_state.get("classic_probe_um", 40.0))
     if source == "sphere":
         um_per_px = sphere_scale()
-        probe_um = float(st.session_state.get("sp_um", 30.0))
+        probe_um = float(st.session_state.get("sp_um", 40.0))
     elif source == "tracking":
         um_per_px = tracking_scale
     elif source == "typed":
@@ -18082,7 +18108,7 @@ def classic_auto_panel(path, details, run_slot=None):
             key="classic_probe_um",
             help="The scale is the tip's real diameter over its diameter "
                  "in pixels, measured edge to edge at half darkness.")
-        probe_um = float(st.session_state.get("classic_probe_um", 30.0))
+        probe_um = float(st.session_state.get("classic_probe_um", 40.0))
     if um_per_px:
         lo = aa.Config.AUTO_SL_MIN_UM / um_per_px
         hi = aa.Config.AUTO_SL_MAX_UM / um_per_px
@@ -18107,12 +18133,20 @@ def classic_auto_panel(path, details, run_slot=None):
                  "it come out too big.")
         use_sphere = bool(st.session_state.get("au_use_sphere", True))
     probe_hint = circle if use_sphere else None
+    marked_at=st.session_state.get("_afm_sphere_mark_frame",st.session_state.get("sp_frame",start))
+    sphere_hint_mismatch=bool(adaptive and probe_hint and marked_at is not None and int(marked_at)!=int(start))
+    if sphere_hint_mismatch:
+        st.warning("The marked sphere belongs to a different frame. Re-mark it on the start frame, or uncheck the marked-sphere option to re-detect its position. The selected µm/px calibration is unchanged.")
 
     # ---- the cell: whatever 🧫 Cell definition holds
     markers = motion_markers()
     drawn = [tuple(p) for p in (st.session_state.get("au_outline") or [])]
     hint = None
     outline = drawn if len(drawn) >= 3 else None
+    outlined_at=st.session_state.get("_afm_outline_frame",start)
+    outline_mismatch=bool(adaptive and outline and outlined_at is not None and int(outlined_at)!=int(start))
+    if outline_mismatch:
+        st.warning("The cell outline belongs to a different frame. Click Find the outline or define the contour on the start frame.")
     if outline is None and len(markers) >= 3:
         hint = (float(np.mean([p[0] for p in markers])),
                 float(np.mean([p[1] for p in markers])))
@@ -18159,7 +18193,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|november25"
+    signature += "|november25|adaptive="+str(adaptive)
 
     s=st.session_state
     remote_jobs=s.setdefault("_afm_classic_jobs",{})
@@ -18177,13 +18211,14 @@ def classic_auto_panel(path, details, run_slot=None):
     launch.caption("Mac queue · automatically saved to the original cell · one video at a time" if afm_mac_selected()
                    else "Processing on this Streamlit server")
     if launch.button("▶️ Start Cell Tracking", key="au_go",
-                     type="primary", disabled=(local_busy or (job is not None and hasattr(job,"id") and
+                     type="primary", disabled=(sphere_hint_mismatch or outline_mismatch or ((local_busy or (job is not None and hasattr(job,"id") and
                       job.signature==signature and afm_cached_state(job) not in ("Completed","Cancelled","Failed")))
-                     if afm_mac_selected() else (job is not None or s.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values())), **STRETCH):
+                     if afm_mac_selected() else (job is not None or s.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values())))), **STRETCH):
         try:
             settings = dict(start_frame=int(start), end_frame=int(end),
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
-                     hint_xy=hint, probe_hint=probe_hint, cell_outline=outline)
+                     hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
+                     adaptive_tracking=bool(adaptive))
             if afm_mac_selected():
                 new_job = afm_submit_mac("classic_automatic", path, signature, settings)
             else:
@@ -18714,12 +18749,12 @@ def outline_tracking_panel(path, details):
     st.caption(f"Reference frame: {start} · " + (f"{len(outline)} outline vertices" if valid_outline else "No cell outline selected"))
     if s.get("vs_mode") != MENU_PROBE:
         st.number_input("Sphere diameter (µm)",0.1,1000.0,step=1.0,key="sp_um")
-    d=float(s.get("sp_um",30.0) or 30.0)
-    circle_on_reference=(circle is not None and int(s.get("sp_frame",start))==start
+    d=float(s.get("sp_um",40.0) or 40.0)
+    circle_on_reference=(circle is not None and int(s.get("_afm_sphere_mark_frame",s.get("sp_frame",start)))==start
                          and not (s.get("vs_sph")==SPH_MANUAL and s.get("_sp_manual_next")=="edge"))
     if circle_on_reference:
         st.success(f"Sphere diameter {d:g} µm · fitted diameter {2*circle[2]:.1f} px · {d/(2*circle[2]):.5f} µm/px")
-        st.caption("30 µm is the default for your 100× videos. Adjust the sphere diameter to the known value under Scale calibration.")
+        st.caption("40 µm is the default. Adjust it to the known physical diameter under Scale calibration.")
     else:
         st.info("Mark or re-mark the sphere on the same reference frame as the cell outline. Verify its circle and physical diameter.")
     stored_end=s.get("ot_end",last)
@@ -29472,6 +29507,8 @@ def _durable_queue_panel():
         if not ids:
             st.caption("Load the queue to see current and previous jobs, including jobs from closed sessions.")
             return
+    zone_choices={"Pacific (US)":"America/Los_Angeles","UTC":"UTC","Ecuador":"America/Guayaquil"}
+    zone=zone_choices[st.selectbox("Queue time zone",list(zone_choices),key="durable_queue_zone")]
     size=6
     pages=max(1,(len(ids)+size-1)//size)
     page=st.selectbox("Queue page",range(1,pages+1),key="durable_queue_page") if pages>1 else 1
@@ -29498,6 +29535,7 @@ def _durable_queue_panel():
             receipt=state.get("saved_item")
             source=job.source or {}
             rows.append({"Cell":source.get("cell",""),"Video":source.get("name",job.label),
+                         "Submitted":rp.format_submission_time(job.submitted_at,zone),
                          "Status":state.get("state","Queued"),
                          "Frames":f"{state.get('done',0):,} / {state.get('total',0):,}",
                          "Save":"Saved to cell" if receipt else "Automatic" if job.auto_save else "Manual",
@@ -29513,7 +29551,7 @@ def _durable_queue_panel():
     job=cache.get(selected) or local.get(selected)
     if job is None:return
     status=job.snapshot()
-    st.caption(f"{status[0]} · {_duration(status[3])} elapsed · {job.id[:8]}")
+    st.caption(f"Submitted: {rp.format_submission_time(job.submitted_at,zone)} · {status[0]} · {_duration(status[3])} elapsed · {job.id[:8]}")
     if status[5]:st.warning(str(status[5]))
     if job.kind=="classic_automatic":
         preview=job.shortening_preview()
@@ -52351,7 +52389,7 @@ def cells_cantilever_registry(store):
         k = b.text_input("Spring constant (N/m)", value=record.get("k", suggest), disabled=editing)
         a, b = st.columns(2)
         model = a.text_input("Cantilever model / probe", value=record.get("model", ""), placeholder="AC240, spherical bead")
-        diameter = b.text_input("Probe diameter (µm, optional)", value=record.get("diameter_um", ""))
+        diameter = b.text_input("Probe diameter (µm, optional)", value=record.get("diameter_um", "40" if selection=="new" else ""))
         a, b = st.columns(2)
         date = a.text_input("Calibration date (YYYY-MM-DD, optional)", value=record.get("calibrated_on", ""))
         method = b.text_input("Calibration method", value=record.get("calibration_method", ""), placeholder="Added-mass method")

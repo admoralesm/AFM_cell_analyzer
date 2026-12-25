@@ -1,84 +1,116 @@
-AFM CELL ANALYZER — Version 9: Durable Queue + Automatic Analysis Saves
-Engine: aa64f54849084fe454edbe16eab717da0bc22f2a1bf83db8000a5460eb99ad34
+AFM CELL ANALYZER — Version 10
+Adaptive object recovery, 40 µm default, job submission times
+Engine: 639583d5cdb396baf3e252f2a3a0ec0bdefd5275a6e91e10edb45841902f7d3d
 
 INSTALL
-1. Let an existing active job finish and collect/save its result if it was
-   submitted on the older website. Stop your Mac worker with Control-C.
-2. Extract this ZIP. Upload all 12 Python files together to the root of
-   the performance-optimization branch of admoralesm/AFM_cell_analyzer.
-   GitHub replaces existing files with the same path. Do not upload a
-   containing folder, the ZIP, your secrets or this instructions file.
-   The complete version-matched engine set is included to avoid mismatch.
-3. Reboot the Streamlit app (Manage app -> Reboot).
-4. In Terminal:
+1. Let existing work finish if possible. Stop your Mac worker with Control-C.
+   Existing queued requests remain in OneDrive. Earlier jobs retain their
+   original mode and calibration. Interrupted calculations start over.
+2. Extract this ZIP. Upload ALL 13 Python files together into the root
+   of your performance-optimization branch on GitHub (beside app.py).
+   Replace same-named files, do not place them inside another folder.
+   This package contains the complete version-matched engine set to avoid
+   website/worker compatibility errors. This text file is instructions only.
+3. Reboot Streamlit (Manage app -> Reboot).
+4. On the Mac, in Terminal:
    cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
    AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
-   Keep the worker terminal open. It downloads the GitHub branch.
-5. On website: Analysis Manager -> Check Mac worker. Version 9 must match.
-   Admin -> unlock, Analysis Manager -> load/refresh Mac settings; select
-   Maximum single-video capacity, CPU gas pedal 9 or 10, buffer 1536 MiB;
-   Apply Mac settings. The safety limits may reduce actual workers/buffer.
-   Settings apply before the next video, not to an already running job.
-6. Test one short video before submitting a long queue. Close the website,
-   reopen/unlock Admin and select Analysis Manager -> Load / refresh all
-   jobs. Select the job to see its live progress and shortening chart.
-   Verify the final run appears in the original cell -> Saved video analyses.
-   Refresh saved runs if you were looking at an already-open cell.
+   Keep Terminal open and the Mac awake. No new libraries, model download,
+   AI-service credentials, or training server are needed.
+5. On the website choose Analysis Manager -> Check Mac worker.
+   Version 10 and the engine above must match.
+6. Open a short original cell video for the first test. In Cell Tracking,
+   mark the sphere and the whole cell outline on the same clear, relaxed
+   starting frame. Confirm actual sphere diameter (new default: 40 µm).
+   Find the outline or define it on that frame. Adaptive object recovery is
+   enabled by default for new runs; turn it OFF to compare against the
+   established November tracker. Choose the range and Start Cell Tracking.
 
-BEHAVIOR
-- New Mac Cell Tracking requests use durable OneDrive inbox markers.
-  Multiple videos can be queued, but only one is analyzed at a time.
-  Browser closure and logout do not cancel work. The Mac must stay awake,
-  connected and running; if stopped mid-computation the job remains queued
-  and resumes from the beginning on restart, not from the last frame.
-- Admin can load the persistent queue/history across sessions. Pending
-  requests appear first; completed/failed/cancelled jobs remain accessible.
-  Six rows per page; only explicit catalog refresh reads the full listing.
-  Select a job for its graphs; row status is last observed, so refresh the
-  list whenever necessary. Researchers can follow jobs submitted in their
-  own session and see saved runs in the shared cell history.
-- New successful whole-cell tracking jobs save automatically in the exact
-  original cell as a new Data analysis (stable ID per job). Original event
-  detection, full raw array archive, settings, summary measurements,
-  tags, signed length change and positive percent-shortening traces,
-  speed/sarcomere values, and the original CSV/report exports when
-  available. Auto-saved results are marked Not reviewed (or Needs
-  reanalysis if all lengths are invalid). There is no automatic overwrite
-  of previous analyses or publication to the main cell measurements.
-  Admin can still explicitly publish reviewed measurements. Manual
-  editing/review and saving new versions are retained.
-- Earlier jobs (submitted before version 9), other legacy video tasks,
-  and server-only analysis continue to use the existing manual save.
-- The worker checkpoints the computed arrays to a private local spool
-  beside secrets.toml before trying to save to OneDrive. A failed upload/
-  index save stays pending and retries; other queued requests may proceed
-  during the retry cooldown. The saved item ID is deterministic, so retry
-  repairs an existing item rather than creating another run. Do not delete
-  the private .afm-result-spool directory while there are pending saves.
-  If the original cell was deleted/renamed, restore it before retrying.
-  Avoid moving/renaming/deleting the original cell while jobs are active.
-  The existing shared CSV index is not a distributed transactional
-  database. Concurrent writes in different app processes may still make
-  an index entry disappear; the canonical item remains saved and admin
-  can choose Repair saved analysis listing in the job manager.
-- Queue is capped at 20 pending requests; source limit 500 MB, relay
-  result archive limit 128 MiB, local pending spool 512 MiB.
-- Max/Turbo uses up to 9 calculation workers by default, with an admin
-  slider up to 10, constrained by logical cores and memory pressure.
-  Independent profile extraction and local correlation blocks run in
-  parallel. Ordered decoding, cell and probe tracking state chains
-  remain chronological; no fake CPU/RAM load or sample skipping.
-  Buffer is a working-frame budget, not a target or process RAM limit.
-  Low CPU usage can still occur in serial decode, I/O and final stages.
-  No claim of a measured M5 speedup.
+ADAPTIVE TRACKING
+- A lightweight online appearance model learns from the reference image and
+  high-confidence matches. The cell's reference is divided into three
+  regions; consistent matches are preferred, with strict continuation from
+  one visible piece only near the current track. The original template
+  remains immutable. Learned templates update slowly only on strong,
+  reference-consistent observations. This is not a pretrained neural network,
+  not deep segmentation and not a validated, AFM-trained machine-learning
+  model. No new per-frame anatomical contour is claimed.
+- Sphere tracking: local geometric centre measurement cross-checked with
+  fixed-radius edge appearance; a wider, reference-template search on
+  loss; reject ambiguous distant candidates. The original sphere radius
+  and µm/px scale do not change when the sphere moves. Where a centre is
+  confirmed by image appearance but the original edge sharpness cannot be
+  measured, the edge sharpness stays blank. A clipped/unobserved sphere
+  is not treated as a stationary, measured sphere.
+- Cell and probe positions are independently located. Missing objects
+  are explicitly recorded; unobserved cell coordinates, length and
+  sarcomere values are unavailable rather than held or guessed. Probe gap
+  and projected overlap are unavailable if either object is lost.
+  Adaptive overlap is the projected circle/translated reference outline,
+  not a measurement of 3D physical contact or force.
+- When marked geometry is supplied, adaptive recovery uses the actual
+  starting image for the reference definition rather than the old median
+  image. The length and sarcomere estimators keep their established
+  formulas, but their reference interval excludes untracked cells and
+  different localization/reference choices can change results. Previous
+  results and legacy mode are retained for comparison.
+- In Inspect tracking frame by frame, scroll through the original video;
+  jump to cell recovered, sphere recovered, missing or single-piece
+  matches. Compare the matched outline, true sampling area and observed
+  sphere center. The green outline is a translated reference, not an
+  independently segmented contour; large rotations, cell deformation,
+  strong focus changes, hidden objects and identical-looking spheres
+  can still cause missed or incorrect matches. Do not infer motion during
+  fully unobserved intervals. The new algorithm is experimental and
+  requires review on real AFM footage before quantitative publication.
+- Auto-saved versioned analysis includes the new method and quality tags,
+  per-frame coordinates, match quality, recovery state, and fixed
+  calibration. Review status remains Not reviewed (or Needs reanalysis
+  when no valid lengths). Tracking flags: 0 unavailable, 1 continuous
+  match, 2 recovered, 3 one visible cell piece. Scores indicate image
+  agreement, not a calibrated probability of correctness.
+- The adaptive tracker performs additional work on recovery frames; full
+  frame recovery is bounded to once every 8 frames following a loss for
+  each object. No M5 speed or accuracy claim is made.
 
-TESTING AND LIMITATIONS
-- 62-test final full regression suite passed. Includes real scientific
-  export, synthetic restart and index interruption tests.
-- Numerical tests compare the original November-style tracking outputs
-  with parallel outputs; preserve frame timestamps, missing frames,
-  occluded probe coordinates, contraction and sarcomere outputs.
-- Tested with simulated OneDrive and synthetic capture in Linux. Not
-  tested on your actual Mac M5, real private OneDrive, or Streamlit Cloud.
-  A real end-to-end short video is required after deployment.
-- No user videos, secrets, credentials or scientific data are in this ZIP.
+DEFAULT PROBE DIAMETER
+- New sphere calibration and automatic video tracking default to 40 µm.
+  New cantilever registry entries suggest 40 µm; confirm this before saving.
+  Existing saved calibrations, cell entries, requests and analyses are not
+  rewritten. Use the known physical diameter if a different probe was used.
+
+QUEUE
+- Original submission timestamp is stored in the job request. In Analysis
+  Manager -> Load / refresh all jobs, each row has a Submitted column.
+  Choose Pacific (US), UTC or Ecuador time. Selected job also displays
+  the timestamp. New automatic saves retain the original submission time
+  separately from the save time. Earlier requests without a timestamp
+  show Unknown, not the current time.
+- Existing Version 9 persistent queue, one active video, automatic cell
+  archive, local checkpoint/retry, capacity controls, admin permissions
+  and explicit publication of reviewed measurements are maintained.
+  Closing the website does not cancel jobs; Mac must be awake/running.
+  If the Mac stops during computation, the job restarts from the beginning.
+  If saving was interrupted and checkpoint exists, it resumes saving.
+- Earlier completed jobs and researcher manual saves remain available.
+  If concurrent writes leave a saved analysis out of the shared CSV
+  listing, use Repair saved analysis listing in the admin queue. Keep
+  the original cell folder and private .afm-result-spool intact during jobs.
+
+TESTS
+- 70 automated tests passed on the full regression suite. After final
+  minor overlay refinements, 25 relevant tests passed again.
+- New synthetic tests cover displacement, large translation recovery,
+  movement of sphere attached to a cantilever, sphere absence and return,
+  competing identical spheres, a probe leaving frame, partial cell
+  occlusion, bounded appearance learning, invalid-coordinate masking,
+  automatic archive quality metadata and stable submission timestamps.
+- Legacy numerical comparisons and durable queue restart/save tests pass.
+- Linux test environment did not have OpenCV; controlled synthetic image
+  tests used an equivalent normalized cross-correlation implementation and
+  synthetic capture adapters. Actual OpenCV video decoding, real AFM
+  microscopy images, Streamlit Cloud, private OneDrive and M5 Mac have not
+  been end-to-end validated. Please test and visually inspect a short
+  video against legacy mode. Saved full_result.zip can aid diagnosis of
+  prior runs, but real video frames are necessary to validate new tracking.
+- The ZIP contains no experimental data or secrets.

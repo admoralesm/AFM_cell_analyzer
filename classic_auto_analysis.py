@@ -1291,7 +1291,7 @@ class AutoCellAnalysis:
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
                 cell_outline=None, probe_hint=None, shortening_callback=None,
-                parallelism=1, frame_buffer_mib=384) -> Optional[dict]:
+                parallelism=1, frame_buffer_mib=384, adaptive_tracking=False) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1330,6 +1330,10 @@ class AutoCellAnalysis:
                 raise RuntimeError("Could not read the start of the range.")
             ref = (np.median(np.stack(stack), axis=0).astype(np.float32)
                    if len(stack) > 1 else stack[0])
+            # Manually marked geometry belongs to the selected start frame,
+            # not a 3-second median that can blur a moving sphere or cell.
+            if adaptive_tracking and (probe_hint is not None or cell_outline is not None):
+                ref=stack[0].copy()
             del stack
             h, w = ref.shape[:2]
             bg0 = float(np.median(bg_levels))
@@ -1472,6 +1476,16 @@ class AutoCellAnalysis:
             conf = float(Config.AUTO_CELL_MATCH_CONF)
             n_done = 0
             workers = max(1, min(10, int(parallelism)))
+            if adaptive_tracking:
+                from adaptive_object_tracking import CellTracker, SphereTracker
+                cell_tracker=CellTracker(cv2,ref,parts,cell,dark_frac)
+                sphere_tracker=(SphereTracker(cv2,ref,probe,A._measure_probe,
+                            A.probe_measurement_visible,A.find_probe,A.probe_recovery_candidate)
+                            if probe is not None else None)
+                cell_states=np.zeros(n_total,dtype=np.uint8)
+                cell_matches=np.zeros(n_total,dtype=np.uint8)
+                sphere_states=np.zeros(n_total,dtype=np.uint8)
+                sphere_conf=np.zeros(n_total,dtype=np.float32)
 
             def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
@@ -1493,11 +1507,16 @@ class AutoCellAnalysis:
                 for i, stamp, (nrm, small) in batch:
                     t_ms[i] = stamp
                     frames_idx[i] = start_frame + i
-                    ndx, ndy, sc, nf = follow_cell(
-                        nrm, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
-                    if nf == 0:
+                    if adaptive_tracking:
+                        ndx,ndy,sc,state,nf=cell_tracker.step(nrm)
+                        cell_states[i]=state
+                        cell_matches[i]=nf
+                    else:
                         ndx, ndy, sc, nf = follow_cell(
-                            nrm, ldx, ldy, int(Config.AUTO_CELL_RECOVER_PAD))
+                            nrm, ldx, ldy, int(Config.AUTO_CELL_SEARCH_PAD))
+                        if nf == 0:
+                            ndx, ndy, sc, nf = follow_cell(
+                                nrm, ldx, ldy, int(Config.AUTO_CELL_RECOVER_PAD))
                     if nf > 0:
                         ldx, ldy = ndx, ndy
                     cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
@@ -1515,6 +1534,14 @@ class AutoCellAnalysis:
                     if prev_small is not None:
                         chg[i] = float(np.mean(np.abs(small - prev_small)))
                     prev_small = small
+                    if adaptive_tracking:
+                        if sphere_tracker is not None:
+                            m,state,confidence=sphere_tracker.step(nrm)
+                            sphere_states[i]=state
+                            sphere_conf[i]=confidence
+                            if m is not None:
+                                pxs[i],pys[i],psharp[i]=m
+                        continue
                     if probe is not None:
                         m = None
                         radius = float(probe["radius"])
@@ -1563,7 +1590,15 @@ class AutoCellAnalysis:
                         for future in measurements:
                             future.result()
                     for i, _stamp, _frame in batch:
-                        if probe is not None and np.isfinite(pxs[i]):
+                        if adaptive_tracking:
+                            # Projected circle/outline intersection, not a
+                            # measurement of vertical contact or force.
+                            if not cell_states[i] or not sphere_states[i]:
+                                overlap[i]=np.nan
+                            else:
+                                overlap[i]=float(np.mean((cxs+cdx[i]-pxs[i])**2+
+                                    (cys+cdy[i]-pys[i])**2<=float(probe["radius"])**2))
+                        if probe is not None and np.isfinite(pxs[i]) and (not adaptive_tracking or cell_states[i]):
                             dmin = float(np.min(np.hypot(
                                 cont[:, 0] + cdx[i] - pxs[i],
                                 cont[:, 1] + cdy[i] - pys[i])))
@@ -1584,6 +1619,9 @@ class AutoCellAnalysis:
             cdx, cdy, cscore = cdx[sl], cdy[sl], cscore[sl]
             pxs, pys, psharp = pxs[sl], pys[sl], psharp[sl]
             gap, overlap = gap[sl], overlap[sl]
+            if adaptive_tracking:
+                cell_states,cell_matches=cell_states[sl],cell_matches[sl]
+                sphere_states,sphere_conf=sphere_states[sl],sphere_conf[sl]
 
             # v1.9.4: frames the file would not give us (damaged spot) were
             # stood in for by the last good picture: leave them out.
@@ -1599,6 +1637,10 @@ class AutoCellAnalysis:
                 psharp[bad_rel] = np.nan
                 gap[bad_rel] = np.nan
                 t_ms[bad_rel] = np.nan
+                if adaptive_tracking:
+                    cell_states[bad_rel]=0; cell_matches[bad_rel]=0
+                    sphere_states[bad_rel]=0; sphere_conf[bad_rel]=0.
+                    overlap[bad_rel]=np.nan
             unread_ranges = []
             for b_ in bad_rel.tolist():
                 if unread_ranges and b_ == unread_ranges[-1][1] + 1:
@@ -1626,6 +1668,9 @@ class AutoCellAnalysis:
                 cdx, cdy, cscore = cdx[keep], cdy[keep], cscore[keep]
                 pxs, pys, psharp = pxs[keep], pys[keep], psharp[keep]
                 gap, overlap = gap[keep], overlap[keep]
+                if adaptive_tracking:
+                    cell_states,cell_matches=cell_states[keep],cell_matches[keep]
+                    sphere_states,sphere_conf=sphere_states[keep],sphere_conf[keep]
                 span = max(3, int(keep[:span].sum()))
                 n_done = int(keep.sum())
                 pos = np.cumsum(keep) - 1           # old index -> new index
@@ -1669,7 +1714,13 @@ class AutoCellAnalysis:
             hw, maxs = geo["hw"], geo["maxs"]
             P = A._highpass_rows(prof, max(9, 0.22 * H))
             n_ref = max(3, min(n_done, span))
-            ref_prof = np.median(P[:n_ref], axis=0)
+            if adaptive_tracking:
+                usable=cell_states[:n_ref]>0
+                if not usable.any():
+                    raise RuntimeError("Cell could not be reliably located in the reference interval. Select a clear start frame and mark its outline.")
+                ref_prof=np.median(P[:n_ref][usable],axis=0)
+            else:
+                ref_prof = np.median(P[:n_ref], axis=0)
             centers = [hw + maxs, H - 1 - hw - maxs]
             if centers[1] - centers[0] < 2 * hw:
                 raise RuntimeError(
@@ -1696,7 +1747,11 @@ class AutoCellAnalysis:
             ev = A.detect_events(t, length_pct)
             # v1.9: sarcomere length from the striations, every frame
             try:
-                slr = A.sarcomere_lengths(prof, geo, L, um, n_ref, parallelism=parallelism)
+                if adaptive_tracking:
+                    slr=A.sarcomere_lengths(prof,geo,L,um,n_ref,parallelism=parallelism,
+                                            valid_rows=cell_states>0)
+                else:
+                    slr = A.sarcomere_lengths(prof, geo, L, um, n_ref, parallelism=parallelism)
             except Exception as _e:
                 slr = {"sl_px": np.full(n_done, np.nan), "sl_um": None,
                        "sl_snr": np.zeros(n_done), "sl_found": False,
@@ -1711,6 +1766,15 @@ class AutoCellAnalysis:
                         slr["sl_um"][bad_rel] = np.nan
                 except Exception:
                     pass
+            if adaptive_tracking:
+                # No sarcomere measurement from a lost/incorrect cell location.
+                for key in ("sl_px","sl_um","sl_snr"):
+                    if slr.get(key) is not None:
+                        slr[key]=np.asarray(slr[key],dtype=float).copy()
+                        slr[key][cell_states==0]=np.nan
+                if not np.isfinite(slr["sl_px"]).any():
+                    slr["sl_found"]=False
+                    slr["sl_reason"]="No sarcomere readings at reliably tracked cell positions."
             # time during which the length could actually be measured
             okf = np.isfinite(length_pct)
             dts = np.diff(t, prepend=t[0])
@@ -1757,7 +1821,13 @@ class AutoCellAnalysis:
             # slow part only: a contraction also shifts the cell briefly
             max_cell_disp = float(np.max(A._rolling_median(
                 cell_disp, float(Config.AUTO_EVENT_BASELINE_S) / dt_med)))
-            max_overlap = float(np.max(overlap))
+            if adaptive_tracking:
+                measured_cell=cell_states>0
+                slow=A._rolling_median(cell_disp,float(Config.AUTO_EVENT_BASELINE_S)/dt_med)
+                max_cell_disp=float(np.max(slow[measured_cell])) if measured_cell.any() else float("nan")
+                max_overlap=float(np.nanmax(overlap)) if np.isfinite(overlap).any() else float("nan")
+            else:
+                max_overlap = float(np.max(overlap))
             ov_idx = np.nonzero(
                 overlap >= float(Config.AUTO_OVERLAP_MIN_FRAC))[0]
             t_first_overlap = float(t[ov_idx[0]]) if ov_idx.size else None
@@ -1780,6 +1850,20 @@ class AutoCellAnalysis:
                 verdict = ("Probe center could not be reliably measured in this range. "
                            "Cell shortening is reported independently; probe contact is unknown.")
                 code = "probe_unavailable"
+            elif adaptive_tracking:
+                jointly=float(np.isfinite(overlap).mean())
+                if not np.isfinite(overlap).any():
+                    verdict="Cell and sphere were not reliably observed together; contact cannot be assessed."
+                    code="probe_contact_unavailable"
+                elif t_first_overlap is not None:
+                    verdict=(f"Projected sphere/outline overlap from t = {t_first_overlap:.2f} s "
+                             f"(maximum {100*max_overlap:.0f}% of the translated reference outline). "
+                             f"Both objects observed in {100*jointly:.1f}% of frames. 2D overlap does not prove contact or force.")
+                    code="probe_over_cell"
+                else:
+                    verdict=(f"No projected overlap detected above threshold while both objects were observed "
+                             f"({100*jointly:.1f}% of frames); contact cannot be inferred during missing intervals.")
+                    code="moved_no_contact" if probe_moved or cell_moved else "no_compression"
             elif (t_first_overlap is not None and not probe_moved
                   and t_first_overlap <= float(t[0]) + 0.5):
                 # v1.9.6: probe resting on top of the cell all along
@@ -1807,7 +1891,7 @@ class AutoCellAnalysis:
                            f"not move (max {max_disp:.2f} px) and stays "
                            f"{_len(min_gap)} from the cell.")
                 code = "no_compression"
-            if (code != "probe_over_cell" and np.isfinite(focus_ratio)
+            if (not adaptive_tracking and code != "probe_over_cell" and np.isfinite(focus_ratio)
                     and focus_ratio > 1.4):
                 verdict += (" The probe edge changes sharpness by "
                             f"×{focus_ratio:.2f}, so it probably moved up "
@@ -1835,7 +1919,20 @@ class AutoCellAnalysis:
             ivals = np.array([e["interval"] for e in events[1:]], dtype=float)
             ivals = ivals[np.isfinite(ivals)]
             dur = float(t[-1] - t[0]) if n_done > 1 else 0.0
+            tracking_meta={}
+            if adaptive_tracking:
+                # Retain the entire chronological confidence history. Missing
+                # object positions are NaN rather than held coordinates.
+                cdx=np.where(cell_states>0,cdx,np.nan)
+                cdy=np.where(cell_states>0,cdy,np.nan)
+                tracking_meta={"tracking_method":"adaptive_reference_v1",
+                    "cell_tracking_state":cell_states,"cell_matching_parts":cell_matches,
+                    "sphere_tracking_state":sphere_states,"sphere_tracking_score":sphere_conf,
+                    "cell_appearance_updates":int(cell_tracker.updates),
+                    "sphere_appearance_updates":int(sphere_tracker.updates) if sphere_tracker else 0,
+                    "sphere_reference_model_ready":bool(sphere_tracker and sphere_tracker.model_ready)}
             return {
+                **tracking_meta,
                 "video_path": video_path, "fps": fps,
                 "start_frame": int(start_frame),
                 "end_frame": int(frames_idx[-1]),
@@ -2032,7 +2129,7 @@ class AutoCellAnalysis:
 
     @staticmethod
     def sarcomere_lengths(prof: np.ndarray, geo: dict, length_px: float,
-                          um_per_px: Optional[float], n_ref: int, parallelism=1) -> dict:
+                          um_per_px: Optional[float], n_ref: int, parallelism=1, valid_rows=None) -> dict:
         """v1.9: sarcomere length on every frame from the striation pattern.
 
         prof[i] is the cell's brightness along its long axis on frame i
@@ -2072,6 +2169,11 @@ class AutoCellAnalysis:
             return out
         pmin = max(pmin, nyq)
         raw = prof[:, a:b].astype(np.float64)
+        if valid_rows is not None:
+            valid_rows=np.asarray(valid_rows,bool)
+            if valid_rows.shape!=(n,):
+                raise ValueError("Sarcomere validity mask has the wrong shape.")
+            raw[~valid_rows]=np.nan
         w = AutoCellAnalysis._odd(max(5.0, 2.5 * pmax))
         min_run = int(max(16, 5 * pmax))
         nfft = 1 << int(math.ceil(math.log2(max(64, 32 * raw.shape[1]))))

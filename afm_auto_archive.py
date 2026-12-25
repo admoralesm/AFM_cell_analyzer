@@ -64,6 +64,9 @@ def build_archive(request, raw, engine, capacity):
     record["video_run"]["capacity"]={k:v for k,v in capacity.items() if k in
                   ("fft_threads_per_job","frame_buffer_mib","config_revision","mode")}
     record["video_run"]["job_id"]=request["id"]
+    submitted=rp.format_submission_time(request.get("created"),"UTC")
+    record["video_run"]["submitted_at"]=submitted
+    record["results"]["video_submitted_at"]=submitted
     record["results"]["video_job_id"]=request["id"]
     record["run_notes"]="Automatically saved by the Mac worker. Original event detection; not visually reviewed."
     speed=A.speed_series(result,smooth)
@@ -92,6 +95,10 @@ def build_archive(request, raw, engine, capacity):
              "shortening_rate_pct_s":-np.asarray(speed["rate_pct"],float),
              "shortening_speed":-np.asarray(speed["rate_u"],float),
              "sarcomere_length":speed["sl_u"]})
+    for key in ("cell_dx","cell_dy","cell_score","cell_tracking_state","cell_matching_parts",
+                "probe_x","probe_y","sphere_tracking_state","sphere_tracking_score"):
+        if key in result and np.asarray(result[key]).shape==(len(trace),):
+            trace[key]=result[key]
     if record["results"]["video_length_unit"]=="µm":
         trace["length_um"]=trace["length_px"]*float(result["um_per_px"])
     files={"full_result.zip":archive,"shortening_preview.json":rp._json_bytes(make_shortening_preview(result["t"],pct)),

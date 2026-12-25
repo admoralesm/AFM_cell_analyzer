@@ -77,9 +77,12 @@ def make_record(res,source,settings,engine,edits,smoothing,mode=None,allow_inval
     rp._source_valid(source)
     settings=rp._plain(settings or {})
     edits=rp._plain(edits)
+    adaptive=res.get("tracking_method")=="adaptive_reference_v1"
+    method=("Cell Tracking · adaptive reference appearance recovery · November 25 length and sarcomere estimators"
+            if adaptive else METHOD)
     meta={"schema":SCHEMA,"source":{k:source[k] for k in ("cell","name","folder","sha256","size")},
           "settings":settings,"engine":str(engine or "unknown"),"edits":edits,
-          "speed_smoothing_frames":int(smoothing),"mode":mode or "unknown","method":METHOD,
+          "speed_smoothing_frames":int(smoothing),"mode":mode or "unknown","method":method,
           "classic_csv_note":"Original desktop CSV/report retains its original default speed smoothing; timeseries.csv uses this run’s selected smoothing."}
     metrics=run_metrics(res,allow_invalid=allow_invalid)
     actual_start=int(res["start_frame"]);actual_end=int(res["end_frame"])
@@ -96,7 +99,16 @@ def make_record(res,source,settings,engine,edits,smoothing,mode=None,allow_inval
              "video_smoothing_frames":int(smoothing),
              "video_edits_count":sum(len(x) for x in edits.values()),
              **{"video_"+k:v for k,v in metrics.items()}}
-    return {"method":METHOD,"video_run":meta,"results":results,"what":"Cell Tracking saved run",
+    if adaptive:
+        states=np.asarray(res.get("cell_tracking_state",[])); sphere=np.asarray(res.get("sphere_tracking_state",[]))
+        results.update(video_tracker="Adaptive appearance",
+                       video_cell_recovery_frames=int(np.sum(states==2)),
+                       video_sphere_recovery_frames=int(np.sum(sphere==2)),
+                       video_cell_located_frames=int(np.sum(states>0)),
+                       video_cell_appearance_updates=int(res.get("cell_appearance_updates",0)),
+                       video_sphere_appearance_updates=int(res.get("sphere_appearance_updates",0)))
+        meta["tracking_method"]="adaptive_reference_v1"
+    return {"method":method,"video_run":meta,"results":results,"what":"Cell Tracking saved run",
             "source":source["name"]}
 
 def add_output_metrics(record,res,speed):

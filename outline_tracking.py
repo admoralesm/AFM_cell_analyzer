@@ -421,7 +421,7 @@ def _sample_outline(mask,hidden,cv2):
 
 
 def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
-            probe_diameter_um=30.,progress_callback=None,preview_callback=None,quick_fps=None,
+            probe_diameter_um=40.,progress_callback=None,preview_callback=None,quick_fps=None,
             parallelism=1):
     """Video adapter: reuse the existing decoder/probe localisation; all
     measurements use the whole-outline tracker above."""

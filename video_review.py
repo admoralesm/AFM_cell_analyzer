@@ -95,6 +95,11 @@ def index_tags(row):
     elif read_short is None and end_differs:
         tags.append("Earlier last frame")
     tags.append("Native-frame tracking")
+    if clean_text(row.get("video_tracker"))=="Adaptive appearance":
+        tags.append("Adaptive appearance")
+        tags.append("Experimental tracking")
+        r=number(row.get("video_sphere_recovery_frames"))
+        if r is not None:tags.append(f"{int(r):,} sphere recovery frames")
     n = number(row.get("video_total_frames"))
     if n is not None and n > 0:
         tags.append(f"{int(n):,} analyzed frames")
@@ -219,7 +224,10 @@ def frame_status(result, frame, shape=None):
     return {"row": row, "unread": unread, "cell_ok": cell_ok, "length_pct": length,
             "cell_score": score, "end_score": end, "cell_shift": (dx, dy) if cell_ok else None,
             "sphere_ok": sphere_ok, "sphere_position": (px, py, radius) if sphere_ok else None,
-            "sphere_radius": radius, "sphere_shift": shift, "time_s": frame_value(result, "t", row)}
+            "sphere_radius": radius, "sphere_shift": shift, "time_s": frame_value(result, "t", row),
+            "cell_tracking_state":frame_value(result,"cell_tracking_state",row),
+            "sphere_tracking_state":frame_value(result,"sphere_tracking_state",row),
+            "sphere_tracking_score":frame_value(result,"sphere_tracking_score",row)}
 
 
 def sampling_geometry(result, state):
@@ -278,6 +286,11 @@ def flag_indices(result):
     score = arr("cell_score")
     flags = {"Length unavailable": frames[~np.isfinite(length)],
              "Cell match below threshold": frames[~np.isfinite(score) | (score < CELL_MATCH_THRESHOLD)]}
+    if result.get("tracking_method")=="adaptive_reference_v1":
+        flags["Cell recovered"] = frames[arr("cell_tracking_state")==2]
+        flags["Single visible cell piece"] = frames[arr("cell_tracking_state")==3]
+        if result.get("probe"):
+            flags["Sphere recovered"] = frames[arr("sphere_tracking_state")==2]
     if result.get("probe"):
         flags["Sphere unavailable"] = frames[~(np.isfinite(arr("probe_x")) & np.isfinite(arr("probe_y")))]
     return flags
@@ -415,8 +428,9 @@ def inspection_images(frame, result, state, hidden=(), *, show_area=True, show_r
             draw.line([(x,y-5),(x,y+5)],fill=color,width=2)
     if geometry is not None:
         line(geometry["contour"],"#63ed6e",closed=True)
-        for piece in hidden:
-            line(np.asarray(piece)+geometry["shift"],"#ff9f38",closed=True,dashed=True)
+        if result.get("tracking_method")!="adaptive_reference_v1":
+            for piece in hidden:
+                line(np.asarray(piece)+geometry["shift"],"#ff9f38",closed=True,dashed=True)
         if show_area:
             line(geometry["strip"],"#76caff",closed=True,dashed=True)
             for box in geometry["end_windows"]:

@@ -25,12 +25,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write, require_admin
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 9
+CELL_TRACKING_RELAY_VERSION = 10
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a", "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "aa64f54849084fe454edbe16eab717da0bc22f2a1bf83db8000a5460eb99ad34", "914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a", "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (
@@ -56,7 +56,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py", "video_review.py", "afm_auto_archive.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py", "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -331,6 +331,20 @@ class _Cancel:
         self.requested = True
 
 
+def format_submission_time(timestamp,zone_name="UTC"):
+    """Display the immutable OneDrive request's original UTC epoch in a chosen zone."""
+    from datetime import datetime,timezone
+    from zoneinfo import ZoneInfo
+    if timestamp is None:return "Unknown"
+    try:
+        instant=datetime.fromtimestamp(float(timestamp),timezone.utc)
+        try:zone=ZoneInfo(zone_name)
+        except Exception:zone=timezone.utc
+        return instant.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+    except (ValueError,TypeError,OverflowError,OSError):
+        return "Unknown"
+
+
 class RemoteJob:
     """Interface shared with AnalysisJob; reads only every 20 s, not every rerun."""
     def __init__(self, relay, ident, signature, label, kind, request=None):
@@ -343,7 +357,12 @@ class RemoteJob:
         self.after_id = request.get("after_id")
         self.quick_fps = request.get("quick_fps")
         self.live_preview = (kind == "outline" and request.get("live_preview") is True)
-        self.created = float(request.get("created", time.time()))
+        try:
+            when=float(request["created"])
+            self.submitted_at=when if math.isfinite(when) and when>=0 else None
+        except (KeyError,TypeError,ValueError,OverflowError):
+            self.submitted_at=None
+        self.created=self.submitted_at if self.submitted_at is not None else time.time()
         self.cancel = _Cancel(self)
         self._state = {"state": "Queued", "done": 0, "total": 0}
         self._polled = -1e9
@@ -615,8 +634,9 @@ def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, 
         from classic_auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",
                    "hint_xy", "probe_hint", "cell_outline"}
-        if not isinstance(settings, dict) or set(settings) != allowed:
-            raise ValueError("Invalid November automatic-analysis settings.")
+        if (not isinstance(settings,dict) or set(settings) not in (allowed, allowed|{"adaptive_tracking"})
+                or ("adaptive_tracking" in settings and type(settings["adaptive_tracking"]) is not bool)):
+            raise ValueError("Invalid Cell Tracking settings.")
         options = {}
         if shortening_callback is not None:
             options["shortening_callback"] = shortening_callback
