@@ -7,6 +7,7 @@ cell files and saved scientific analyses are not modified by this relay.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -24,13 +25,16 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 1
+CELL_TRACKING_RELAY_VERSION = 2
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline"))
 CELL_TRACKING_UPDATE = (
-    "Update app.py, remote_processing.py and outline_tracking.py in both GitHub and the Mac app folder. "
-    "Reboot the Streamlit app and restart Start_AFM_Worker.command, then check the Mac worker."
+    "Upload the complete Cell Tracking update to GitHub. Reboot Streamlit, restart Start_AFM_GitHub_Worker.command on your Mac, then check the worker."
 )
 POLL_SECONDS = 20
+PREVIEW_SECONDS = 30
+PREVIEW_MAX_POINTS = 240
+PREVIEW_MAX_JPEG = 24 * 1024
+PREVIEW_MAX_JSON = 56 * 1024
 HEARTBEAT_SECONDS = 60
 MAX_INPUT = 500 * 1024 * 1024
 MAX_RESULT = 128 * 1024 * 1024
@@ -42,7 +46,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -149,7 +153,7 @@ class Relay:
         # A matching offline worker can still take a queued request when awake.
         return True
 
-    def submit(self, kind, source, settings, label, signature):
+    def submit(self, kind, source, settings, label, signature, live_preview=False):
         _source_valid(source)
         if kind not in SUPPORTED_TASKS:
             raise ValueError("Unknown processing task.")
@@ -169,6 +173,8 @@ class Relay:
         request = {"protocol": PROTOCOL, "id": ident, "engine": engine,
                    "kind": kind, "source": source, "settings": _plain(settings),
                    "label": str(label)[:240], "created": time.time()}
+        if kind == "outline" and live_preview is True:
+            request["live_preview"] = True
         encoded = _json_bytes(request)
         if len(encoded) > 256 * 1024:
             raise ValueError("The tracking settings are too large.")
@@ -244,6 +250,7 @@ class RemoteJob:
         self.relay, self.id, self.signature, self.label, self.kind = relay, ident, signature, label, kind
         request = request or {}
         self.source = request.get("source")
+        self.live_preview = (kind == "outline" and request.get("live_preview") is True)
         self.created = float(request.get("created", time.time()))
         self.cancel = _Cancel(self)
         self._state = {"state": "Queued", "done": 0, "total": 0}
@@ -268,6 +275,24 @@ class RemoteJob:
         elapsed = max(0.0, float(state.get("finished", now)) - self.created)
         return (state["state"], int(state.get("done", 0)), int(state.get("total", 0)),
                 elapsed, state.get("eta"), state.get("error") or self._poll_error)
+
+    def preview(self):
+        """Use the existing polled status only; never fetch another file."""
+        if not self.live_preview:
+            return None
+        item = self._state.get("preview")
+        if not isinstance(item, dict):
+            return None
+        try:
+            if (len(_json_bytes(item)) > PREVIEW_MAX_JSON or
+                not isinstance(item.get("time_s"), list) or
+                not 1 <= len(item["time_s"]) <= PREVIEW_MAX_POINTS or
+                any(not isinstance(item.get(k),list) or len(item[k]) != len(item["time_s"])
+                    for k in ("measured_pct","estimated_pct","speed_um_s"))):
+                return None
+            return item
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     @property
     def result(self):
@@ -359,7 +384,90 @@ def unpack_result(body):
         return result
 
 
-def compute(kind, video_path, settings, progress):
+def make_live_preview(frame, got, frames, statuses, lengths, baseline, fps, sphere, sphere_observed, microns):
+    """UI-only recent trace and small JPEG. Never alters the analysis arrays.
+
+    Time and speed here use nominal frame/fps; final exports use the engine's
+    validated camera timestamps when available. All gaps remain explicit.
+    """
+    frames = np.asarray(frames, dtype=np.int64)[-PREVIEW_MAX_POINTS:]
+    state = np.asarray(statuses, dtype=np.uint8)[-PREVIEW_MAX_POINTS:]
+    length = np.asarray(lengths, dtype=float)[-PREVIEW_MAX_POINTS:]
+    if not 1 <= len(frames) == len(state) == len(length) <= PREVIEW_MAX_POINTS:
+        raise ValueError("Invalid preview arrays.")
+    t = frames / float(fps)
+    measured = (state == 1) & np.isfinite(length) & (length > 0)
+    estimated = (state == 2) & np.isfinite(length) & (length > 0)
+    normalized = np.full(len(frames), np.nan)
+    if baseline is not None and np.isfinite(baseline) and baseline > 0:
+        normalized = 100 * (float(baseline) - length) / float(baseline)
+    speed = np.full(len(frames), np.nan)
+    valid = np.flatnonzero(measured)
+    if len(valid):
+        breaks = np.flatnonzero((np.diff(valid) != 1) | (np.diff(frames[valid]) != 1)) + 1
+        for run in np.split(valid, breaks):
+            if len(run) >= 2 and np.all(np.diff(t[run]) > 0):
+                speed[run] = -np.gradient(length[run], t[run]) * microns
+    def number(v):
+        return round(float(v), 5) if np.isfinite(v) else None
+    def series(a):
+        return [number(v) for v in a]
+    item = {
+        "frame": int(frames[-1]), "sampled_at": time.time(),
+        "measurement": int(state[-1]), "match_score": number(got.get("confidence", np.nan)),
+        "occluded_fraction": number(got.get("occluded_fraction", np.nan)),
+        "sphere_observed": bool(sphere_observed),
+        "time_s": series(t), "measured_pct": series(np.where(measured, normalized, np.nan)),
+        "estimated_pct": series(np.where(estimated, normalized, np.nan)),
+        "speed_um_s": series(speed),
+    }
+    # Pillow is already installed with Streamlit. Resize before drawing the
+    # contour and JPEG-compress; the original frame is never transmitted.
+    try:
+        from PIL import Image, ImageFilter, ImageDraw
+        image = np.asarray(frame)
+        h, w = image.shape[:2]
+        rgb = Image.fromarray(image[:, :, :3][:, :, ::-1] if image.ndim == 3 else image).convert("RGB")
+        scale = min(1., 480/w, 320/h)
+        size = (max(1, round(w*scale)), max(1, round(h*scale)))
+        rgb = rgb.resize(size, Image.Resampling.LANCZOS)
+        if got.get("mask") is not None:
+            mask = Image.fromarray(np.asarray(got["mask"], dtype=np.uint8)*255).resize(size, Image.Resampling.NEAREST)
+            edge = (np.asarray(mask)>0) & (np.asarray(mask.filter(ImageFilter.MinFilter(3)))==0)
+            hidden = np.zeros(edge.shape, dtype=bool)
+            if got.get("hidden") is not None:
+                hidden_img = Image.fromarray(np.asarray(got["hidden"], dtype=np.uint8)*255).resize(size, Image.Resampling.NEAREST)
+                hidden = np.asarray(hidden_img.filter(ImageFilter.MaxFilter(5)))>0
+            pixels = np.array(rgb)
+            pixels[edge & ~hidden] = (40, 235, 126)
+            pixels[edge & hidden] = (255, 151, 30)
+            rgb = Image.fromarray(pixels)
+        draw = ImageDraw.Draw(rgb)
+        x,y,r = (float(v)*scale for v in sphere)
+        if all(math.isfinite(v) for v in (x,y,r)) and r>0:
+            draw.ellipse((x-r,y-r,x+r,y+r), outline=(255, 220, 70) if sphere_observed else (166,166,166), width=2)
+        geometry = got.get("geometry")
+        if geometry is not None:
+            ends = np.asarray(geometry["ends"],float)*scale
+            if ends.shape==(2,2) and np.isfinite(ends).all():
+                draw.line(tuple(map(tuple,ends)),fill=(85,205,255) if state[-1]==1 else (255,151,30),width=1)
+        for quality in (62, 45, 30):
+            out=io.BytesIO()
+            rgb.save(out,format="JPEG",quality=quality)
+            if out.tell() <= PREVIEW_MAX_JPEG:
+                item["jpeg"] = base64.b64encode(out.getvalue()).decode("ascii")
+                break
+    except Exception:
+        # Numeric progress is valuable even without an encodable thumbnail.
+        pass
+    if len(_json_bytes(item)) > PREVIEW_MAX_JSON:
+        item.pop("jpeg", None)
+    if len(_json_bytes(item)) > PREVIEW_MAX_JSON:
+        raise ValueError("Preview exceeds the telemetry limit.")
+    return item
+
+
+def compute(kind, video_path, settings, progress, preview=None):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
     if kind == "outline":
@@ -367,6 +475,8 @@ def compute(kind, video_path, settings, progress):
         allowed = {"start_frame", "end_frame", "cell_outline", "probe_circle", "probe_diameter_um"}
         if not isinstance(settings, dict) or set(settings) != allowed:
             raise ValueError("Invalid whole-cell outline settings.")
+        if preview is not None:
+            return analyze(video_path, progress_callback=progress, preview_callback=preview, **settings)
         return analyze(video_path, progress_callback=progress, **settings)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis

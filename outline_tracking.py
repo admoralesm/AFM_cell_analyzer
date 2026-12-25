@@ -366,7 +366,7 @@ def _sample_outline(mask,hidden,cv2):
 
 
 def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
-            probe_diameter_um=30.,progress_callback=None):
+            probe_diameter_um=30.,progress_callback=None,preview_callback=None):
     """Video adapter: reuse the existing decoder/probe localisation; all
     measurements use the whole-outline tracker above."""
     import cv2
@@ -421,6 +421,7 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         stride=max(1,math.ceil(n/PREVIEW_LIMIT))
         saved_frames=[];saved_points=[];saved_hidden=[]
         prev_x,prev_y=cx,cy
+        live_reference=None
         for i in range(n):
             if i:
                 ok,frame=cap.read()
@@ -454,8 +455,23 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
             if i%stride==0 or i==n-1:
                 p,hid=_sample_outline(got["mask"],got["hidden"],cv2)
                 saved_frames.append(frames[i]);saved_points.append(p);saved_hidden.append(hid)
-            if progress_callback is not None and (i%10==0 or i==n-1):
-                if progress_callback(i+1,n):
+            # Preview is an optional read-only observer of the measurements.
+            # The baseline is identical to shortening_metrics, even if the
+            # first directly observed frame is outside the recent window.
+            if preview_callback is not None and live_reference is None and status[i]==MEASURED and np.isfinite(lengths[i]) and lengths[i]>0:
+                live_reference=float(lengths[i])
+            if i%10==0 or i==n-1:
+                if preview_callback is not None:
+                    try:
+                        lo=max(0,i+1-240)
+                        preview_callback(frame, got, frames[lo:i+1], status[lo:i+1],
+                                         lengths[lo:i+1], live_reference, fps,
+                                         (prev_x,prev_y,r), bool(probe_ok[i]), float(probe_diameter_um)/(2*r))
+                    except Exception:
+                        # A lossy preview is never a scientific measurement or
+                        # a reason to fail/cancel the actual analysis.
+                        pass
+                if progress_callback is not None and progress_callback(i+1,n):
                     return None
         # Camera timestamps when usable (retain frame indices for fusion);
         # nominal frame time otherwise. Missing images remain missing.

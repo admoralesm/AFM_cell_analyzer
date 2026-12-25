@@ -75,6 +75,22 @@ class Worker:
         cancelled = False
         last_poll = -1e9
         first_tick = None
+        latest_preview = None
+        last_preview = -1e9
+
+        def observe_preview(*args):
+            nonlocal latest_preview, last_preview
+            now = time.monotonic()
+            # No extra reads or writes. Generate a preview only on a regular
+            # progress publication tick, at most every 30 seconds.
+            if now-last_poll < rp.POLL_SECONDS or now-last_preview < rp.PREVIEW_SECONDS or MANAGER.remaining()>0:
+                return
+            last_preview = now
+            try:
+                latest_preview = rp.make_live_preview(*args)
+            except Exception:
+                # Optional telemetry must never interrupt the scientific job.
+                pass
 
         def status(state, error=None, final=False):
             elapsed = time.time() - started
@@ -83,6 +99,8 @@ class Worker:
                 eta = (time.monotonic() - first_tick[0]) * (total - done) / (done - first_tick[1])
             data = {"id": ident, "state": state, "done": done, "total": total,
                     "elapsed": elapsed, "eta": eta, "at": time.time()}
+            if state == "Processing" and latest_preview is not None:
+                data["preview"] = latest_preview
             if error:
                 data["error"] = str(error)[:700]
             if final:
@@ -140,7 +158,10 @@ class Worker:
                     cancelled = check_cancel()
                     if not cancelled:
                         status("Processing")
-                        result = rp.compute(request["kind"], str(video), request["settings"], progress)
+                        if request["kind"] == "outline" and request.get("live_preview") is True:
+                            result = rp.compute(request["kind"], str(video), request["settings"], progress, preview=observe_preview)
+                        else:
+                            result = rp.compute(request["kind"], str(video), request["settings"], progress)
                         cancelled = cancelled or check_cancel()
                         if not cancelled:
                             if result is None:

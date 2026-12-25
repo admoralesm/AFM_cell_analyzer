@@ -16610,18 +16610,17 @@ def afm_mac_selected():
 
 
 AFM_CELL_TRACKING_UPDATE = (
-    "Update app.py, remote_processing.py and outline_tracking.py in both GitHub and the Mac app folder. "
-    "Reboot the Streamlit app and restart Start_AFM_Worker.command."
+    "Upload the complete Cell Tracking update to GitHub. Reboot Streamlit and restart Start_AFM_GitHub_Worker.command on your Mac."
 )
 
 
 def afm_cell_tracking_relay_ready():
     return (rp is not None
-            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 1
+            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 2
             and "outline" in getattr(rp, "SUPPORTED_TASKS", ()))
 
 
-def afm_submit_mac(kind, path, signature, settings):
+def afm_submit_mac(kind, path, signature, settings, live_preview=False):
     if kind == "outline" and not afm_cell_tracking_relay_ready():
         raise RuntimeError("The website has an older Cell Tracking request manager. " + AFM_CELL_TRACKING_UPDATE)
     if rp is None:
@@ -16631,6 +16630,8 @@ def afm_submit_mac(kind, path, signature, settings):
         raise RuntimeError("Connect OneDrive before using the Mac worker.")
     origin = rp.origin_for(path, st.session_state.get("_afm_video_origin"))
     try:
+        if kind == "outline":
+            return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature, live_preview=live_preview)
         return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
     except ValueError as exc:
         if kind == "outline" and "Unknown processing task" in str(exc):
@@ -17107,13 +17108,17 @@ def outline_tracking_panel(path, details):
     signature=repr((ot.METHOD,path,video_signature(),start,end,outline,circle,d))
     job=s.get("_background_auto_job")
     busy=job is not None or s.get("_background_tracking_job") is not None
+    live_preview=False
+    if afm_mac_selected():
+        live_preview=st.checkbox("Live preview in Analysis Manager", value=True, key="ot_live_preview",
+                                 disabled=busy, help="A small annotated frame and recent shortening/speed values ride along in the existing Mac progress status. Uncheck for progress only.")
     if st.button("▶️ Start Cell Tracking",key="ot_run",type="primary",
                  disabled=busy or not relay_ready or not valid_outline or not circle_on_reference or end<=start,**STRETCH):
         try:
             settings=dict(start_frame=start,end_frame=end,cell_outline=outline,
                           probe_circle=circle,probe_diameter_um=d)
             if afm_mac_selected():
-                new_job=afm_submit_mac("outline",path,signature,settings)
+                new_job=afm_submit_mac("outline",path,signature,settings,live_preview=live_preview)
             else:
                 new_job=AnalysisJob(ot.analyze,path,signature,settings,os.path.basename(path))
                 new_job.kind="outline"
@@ -27535,7 +27540,7 @@ def _afm_processor_panel():
     if afm_mac_selected():
         if not afm_cell_tracking_relay_ready():
             st.warning("Cell Tracking requires an updated request manager. " + AFM_CELL_TRACKING_UPDATE)
-        st.caption("Mac must be awake and running Start_AFM_Worker.command. Open videos from the cell's OneDrive files.")
+        st.caption("Mac must be awake and running Start_AFM_GitHub_Worker.command. Open videos from the cell's OneDrive files.")
         if st.button("Check Mac worker", key="afm_check_mac_worker"):
             try:
                 if rp is None or cell_store() is None:
@@ -27547,6 +27552,70 @@ def _afm_processor_panel():
                 s["_afm_worker_status"] = f"Cannot check worker: {exc}"
         if s.get("_afm_worker_status"):
             st.caption(s["_afm_worker_status"])
+
+
+def _afm_live_tracking_panel(job):
+    """Render at most one small preview and one recent chart on request."""
+    if not getattr(job, "live_preview", False):
+        return
+    if not st.checkbox("Show live tracking preview", key="_afm_show_tracking_preview", value=False,
+                       help="Off keeps navigation light. Progress updates continue either way."):
+        return
+    try:
+        preview = job.preview()  # no separate OneDrive download
+        if not preview:
+            st.caption("Waiting for the first preview. Progress is still being recorded.")
+            return
+        state = {0:"Unavailable", 1:"Measured length", 2:"Estimated length"}.get(preview.get("measurement"), "Unknown")
+        age = max(0, time.time()-float(preview["sampled_at"]))
+        st.caption(f"Frame {int(preview['frame']):,} · {state} · updated {_duration(age)} ago")
+        if preview.get("jpeg"):
+            try:
+                import base64
+                from PIL import Image
+                if len(preview["jpeg"]) <= 4*((rp.PREVIEW_MAX_JPEG+2)//3):
+                    data=base64.b64decode(preview["jpeg"],validate=True)
+                    with Image.open(io.BytesIO(data)) as image:
+                        valid=(image.format=="JPEG" and 0<image.width<=480 and 0<image.height<=320)
+                    if valid and len(data)<=rp.PREVIEW_MAX_JPEG:
+                        st.image(data, **STRETCH)
+            except Exception:
+                pass
+        st.caption("Green: visible outline · orange: reconstructed boundary · yellow: observed sphere · gray: estimated sphere.")
+        quality=preview.get("match_score")
+        hidden=preview.get("occluded_fraction")
+        parts=[]
+        if quality is not None and np.isfinite(float(quality)):
+            parts.append(f"Outline match {float(quality):.2f}")
+        if hidden is not None and np.isfinite(float(hidden)):
+            parts.append(f"{100*float(hidden):.0f}% occluded")
+        if parts:
+            st.caption(" · ".join(parts))
+        if not preview.get("sphere_observed"):
+            st.caption("Sphere position not directly observed in this frame.")
+        which=st.radio("Recent trace", ["Shortening (%)","Speed (µm/s)"], horizontal=True,
+                       key="_afm_live_trace_type")
+        t=np.asarray(preview["time_s"],float)
+        if not len(t) or not np.isfinite(t).all():
+            return
+        fig=go.Figure()
+        if which=="Shortening (%)":
+            values=[("Measured", "measured_pct", "#1767BB", "lines+markers"),
+                    ("Estimated", "estimated_pct", "#D78824", "markers")]
+        else:
+            values=[("Measured speed","speed_um_s","#1767BB","lines+markers")]
+        for label,column,color,mode in values:
+            y=np.asarray(preview[column],float)
+            fig.add_trace(go.Scatter(x=t,y=y,mode=mode,name=label,
+                                     line=dict(color=color,width=1.5),marker=dict(size=3,color=color),
+                                     connectgaps=False))
+        fig.update_layout(height=210,margin=dict(l=0,r=4,t=8,b=0),template="plotly_white",
+                          xaxis_title="Video time (s)",yaxis_title=which,
+                          legend=dict(orientation="h",y=1.13),hovermode="x unified")
+        st.plotly_chart(fig, key="_afm_live_trace", config={"displayModeBar":False}, **STRETCH)
+        st.caption("Recent 240 frames at most; preliminary nominal frame-time values. Final results use the validated time axis and all frames. Missing/estimated frames are excluded from measured speed.")
+    except Exception:
+        st.caption("Live preview temporarily unavailable. Tracking continues.")
 
 
 def _analysis_manager_panel():
@@ -27580,6 +27649,8 @@ def _analysis_manager_panel():
         st.caption(f"~{_duration(eta)} remaining for frame processing; final calculations extra.")
     if error:
         st.error(error)
+    if status == "Processing" and getattr(job, "kind", None) == "outline" and hasattr(job, "id"):
+        _afm_live_tracking_panel(job)
     if status in ("Completed", "Failed", "Cancelled"):
         if status == "Completed":
             st.caption("Return to the original video and choose its analysis method (Cell Tracking, Automatic analysis, or Four markers) to view and save the result.")
@@ -28323,7 +28394,10 @@ with head_right:
         _afm_processor_panel()
         if hasattr(st, "fragment"):
             _manager_job = st.session_state.get("_background_tracking_job") or st.session_state.get("_background_auto_job")
-            st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_job else None)(_analysis_manager_panel)()
+            _manager_state = (getattr(_manager_job, "_state", {}).get("state") if hasattr(_manager_job, "id")
+                              else getattr(_manager_job, "status", None))
+            _manager_active = _manager_job is not None and _manager_state not in ("Completed", "Failed", "Cancelled")
+            st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_active else None)(_analysis_manager_panel)()
         else:
             _analysis_manager_panel()
 if st.session_state.get("ui_compact", True):
