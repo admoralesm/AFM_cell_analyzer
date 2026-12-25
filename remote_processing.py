@@ -25,12 +25,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 5
+CELL_TRACKING_RELAY_VERSION = 6
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (
@@ -41,6 +41,8 @@ PREVIEW_SECONDS = 30
 PREVIEW_MAX_POINTS = 240
 PREVIEW_MAX_JPEG = 24 * 1024
 PREVIEW_MAX_JSON = 56 * 1024
+CLASSIC_PREVIEW_MAX_POINTS = 1600
+CLASSIC_PREVIEW_MAX_JSON = 96 * 1024
 HEARTBEAT_SECONDS = 60
 MAX_INPUT = 500 * 1024 * 1024
 MAX_RESULT = 128 * 1024 * 1024
@@ -333,6 +335,28 @@ class RemoteJob:
         except (TypeError, ValueError, OverflowError):
             return None
 
+    def shortening_preview(self):
+        """Read the chart from the already-polled status; no separate network call."""
+        if self.kind != "classic_automatic":
+            return None
+        item = self._state.get("shortening_preview")
+        if not isinstance(item,dict):
+            return None
+        try:
+            t,p = item["time_s"],item["shortening_pct"]
+            n,v = item["n_frames"],item["valid_frames"]
+            if (not isinstance(t,list) or not isinstance(p,list)
+                    or not 1<=len(t)==len(p)<=CLASSIC_PREVIEW_MAX_POINTS
+                    or type(n) is not int or type(v) is not int or not 0<=v<=n
+                    or len(t)>n or len(_json_bytes(item))>CLASSIC_PREVIEW_MAX_JSON
+                    or not all(type(x) in (float,int) and math.isfinite(x) for x in t)
+                    or any(b<a for a,b in zip(t,t[1:]))
+                    or not all(x is None or (type(x) in (float,int) and math.isfinite(x)) for x in p)):
+                return None
+            return item
+        except (KeyError,TypeError,ValueError,OverflowError):
+            return None
+
     @property
     def result(self):
         if self._state["state"] != "Completed":
@@ -506,7 +530,7 @@ def make_live_preview(frame, got, frames, statuses, lengths, baseline, fps, sphe
     return item
 
 
-def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, parallelism=1):
+def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, parallelism=1, shortening_callback=None):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
     if kind == "outline":
@@ -528,7 +552,12 @@ def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, 
                    "hint_xy", "probe_hint", "cell_outline"}
         if not isinstance(settings, dict) or set(settings) != allowed:
             raise ValueError("Invalid November automatic-analysis settings.")
-        return AutoCellAnalysis.analyze(video_path, progress_callback=progress, **settings)
+        options = {}
+        if shortening_callback is not None:
+            options["shortening_callback"] = shortening_callback
+        if parallelism > 1:
+            options["parallelism"] = parallelism
+        return AutoCellAnalysis.analyze(video_path, progress_callback=progress, **settings, **options)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",

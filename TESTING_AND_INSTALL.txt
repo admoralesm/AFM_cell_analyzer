@@ -1,47 +1,72 @@
-AFM AUTOMATIC VIDEO TRACKING RESTORE — 24 December 2026
-Source: GitHub admoralesm/AFM_cell_analyzer, main commit
-91c36dc8edf0b825509a281fdd12d5375ddc455d (November 25, 2026).
-The original auto_analysis.py (VERSION 1.9.7) is included under the name
-classic_auto_analysis.py; only its two imports of cell_tracking were renamed.
-classic_cell_tracking.py is byte-for-byte the November source.
-The current December app is retained, with a separate default classic video
-task; old and recent results are not deleted. Current modern analysis files
-are included to make the worker fingerprint identical on website and Mac.
-Relay: 5, engine fingerprint: 4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915
+AFM FAST SHORTENING RESULTS AND SPHERE VISIBILITY UPDATE — December 25, 2026
 
-INSTALL: cancel previously queued experimental jobs using Analysis Manager,
-stop the Mac worker with Control-C, unzip, upload the nine .py files together
-to the existing performance-optimization branch (same folder as app.py).
-Do not upload this note or any secrets. Reboot the Streamlit app.
-On the Mac:
-  cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
-  AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
-The launcher pulls the branch; no second manual source copy is needed.
-Website: Analysis Manager > Mac worker > Check Mac worker.
-Video > Automatic cell tracking (Nov 25). Use a short range first;
-mark the known sphere and confirm diameter (editable default 30 um).
-Press Run Automatic Analysis, then Collect completed analysis.
-Inspect the contour and valid-frame count, shortening and speed.
-Toggle Prepare original CSV exports and save options, then Prepare analysis
-for saving to cell, to save via the existing researcher analysis permissions.
-The classic output contains original signed length change and speed; negative
-length change is shortening. The saved compatible trace additionally has
-positive shortening_pct; unmeasurable values remain missing.
-This is not a direct sarcomere-length measurement unless resolved striations
-are actually measured. The classic engine reports that separately.
-A single Mac worker processes one video at a time in every mode.
-Existing queued jobs remain; cancel old jobs explicitly before restarting.
+Relay version: 6
+Expected engine fingerprint: 4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4
+
+INSTALL
+1. Let your current job finish (or cancel it explicitly). Stop the Mac worker
+   with Control-C in its Terminal window.
+2. Unzip this package. Upload the nine .py files together to the root of your
+   existing GitHub performance-optimization branch. The unchanged engine
+   dependencies are included to guarantee the exact deployment fingerprint.
+   Do not upload TESTING_AND_INSTALL.txt or any local secrets.
+3. Reboot Streamlit.
+4. In Terminal on the Mac:
+   cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
+   AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
+5. Analysis Manager > Mac worker > Check Mac worker. Required, GitHub file,
+   and loaded relay should be 6; website engine should be 4f053b224115.
+6. Open a cell video, select Automatic cell tracking (Nov 25) and run it.
+   Confirm the sphere diameter for that video (30 µm editable default).
+   The shortening graph appears automatically when the full-frame length
+   change has been calculated, before other calculations and full result
+   transfer finish. The chart is display-decimated with extrema and gaps;
+   actual data are not decimated. Positive % means shorter than reference.
+   For original exports, press Load full-resolution results and save options,
+   then Show detailed results, additional graphs and save options.
+   For full-resolution interactive plot, enable that control in details.
+   Inspection images are separate and on demand.
+   Previous saved analysis files and completed version-5 jobs stay available.
+   Version-5 jobs completed before this update may have no early chart; collect
+   the full result. The early chart is produced for newly processed jobs.
+   One video at a time, as before.
+
+SCIENTIFIC AND PERFORMANCE CHANGES
+- The same November reference, cell geometry, all-frame end matching,
+  shortening sign convention in original exports, beat detection and
+  sarcomere calculations are preserved. End-window matching uses bounded
+  independent row blocks, with up to 3 configured calculation threads in
+  the Mac performance mode. The sequential frame-following loop remains.
+- Replaced memory-heavy rolling median with the exact mirrored odd-window
+  moving median. Non-finite values keep the original NumPy behavior.
+- The Mac computes the default 5-frame derivative and sarcomere-baseline cache
+  when the additional data fit a bounded 8 MiB budget; huge results omit it.
+  Changing smoothing/scale on the website computes that choice on demand.
+- The early plot is an extrema-preserving display of real samples; it has
+  the same length-change data and calibrated time axis as the full result.
+  Missing measurements are not joined. No second tracking pass.
+- Probe position is now blank when the center is missing/clipped or an
+  edge cannot be measured; reacquisition checks candidate radius. Reference
+  sphere size/calibration is unchanged. The overlay never substitutes the
+  reference circle for an unobserved frame. The probe presence/contact
+  verdict is qualified when observations are incomplete. This deliberately
+  rejects some partially visible frames instead of guessing a sphere center.
+- Source files, permissions, experiments, cell editing and result-save path
+  are unchanged. Original signed length-change CSVs remain available.
 
 VALIDATION
-- 21 tests passed: source version, synthetic numeric speed, mock OneDrive
-  queue-to-worker result round-trip, stale worker rejection, old request
-  compatibility, deployment loader, single-job limit, saved trace adapter.
-- Nine Python source files parse/compile. Archive checked for corruption.
-- Exact November calculation code verified, with only import renaming.
-- No OpenCV or Streamlit runtime in this test environment; actual WMV decoding,
-  detection, under-probe contour reconstruction, UI rendering, OneDrive access,
-  Mac hardware throughput and user-specific scientific accuracy not tested.
-- The app was not deployed or connected to the user's OneDrive.
-- The old engine does not provide the newer per-frame width/area calculations
-  or manual under-probe interval override. Those remain in the later automatic
-  analysis mode, not mixed into the November calculation.
+- 29 automated tests passed, including exact median equivalence,
+  block/parallel matching (1e-12 tolerance), early chart before worker
+  completion, peak and gap preservation, probe-visibility and overlay guard,
+  cached speed equivalence, previous job compatibility and original
+  researcher save adapter.
+- Synthetic rolling median benchmark (20,000 samples, 501 sample window):
+  0.172 s before vs 0.017 s now (~10x for this isolated step), identical output.
+  This is not a benchmark of an entire Mac video or of OneDrive upload time.
+- All nine files parse/compile and ZIP integrity checked.
+- OpenCV and Streamlit are unavailable in the test environment. Actual
+  decoding, probe detection/reacquisition on microscopy videos, live
+  Streamlit rendering, worker speed on Apple M5 and OneDrive transfers are
+  not end-to-end tested. Verify a short range with a known contraction
+  and a sphere leaving/re-entering the view before relying on new probe data.
+- Website, GitHub branch and Mac have not been changed directly by this update.

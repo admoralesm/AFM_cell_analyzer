@@ -839,7 +839,7 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 5
+AFM_EXPECTED_RELAY_VERSION = 6
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py")
@@ -17058,6 +17058,25 @@ def classic_keep_box(res, sp, files, stem):
                 button_text="Save video analysis to cell")
 
 
+def classic_probe_overlay_position(res, row, shape):
+    probe = res.get("probe")
+    if not probe:
+        return None
+    radius = float(probe["radius"])
+    if row is None:
+        x,y = map(float,probe["center"])
+    else:
+        try:
+            x,y = float(res["probe_x"][row]),float(res["probe_y"][row])
+        except (KeyError,IndexError,TypeError,ValueError):
+            return None
+    h,w=shape[:2]
+    if not (np.isfinite([x,y,radius]).all() and radius>0
+            and radius<=x<=w-1-radius and radius<=y<=h-1-radius):
+        return None
+    return x,y,radius
+
+
 def classic_auto_overlay(res, row=None, picture=None):
     """
     The reference picture (or ``picture``) with what was found drawn on it:
@@ -17090,13 +17109,11 @@ def classic_auto_overlay(res, row=None, picture=None):
     p = (int(round(cx + dx - half * ax)), int(round(cy + dy - half * ay)))
     q = (int(round(cx + dx + half * ax)), int(round(cy + dy + half * ay)))
     cv.line(image, p, q, (255, 255, 255), 1, line)
-    probe = res.get("probe")
-    if probe is not None:
-        px, py = probe["center"]
-        if row is not None and np.isfinite(res["probe_x"][row]):
-            px, py = float(res["probe_x"][row]), float(res["probe_y"][row])
+    position = classic_probe_overlay_position(res,row,image.shape)
+    if position is not None:
+        px,py,r = position
         centre = (int(round(px)), int(round(py)))
-        radius = int(round(float(probe["radius"])))
+        radius = int(round(r))
         cv.circle(image, centre, radius, (0, 0, 0), 4, line)
         cv.circle(image, centre, radius, (36, 202, 249), 2, line)
         cv.drawMarker(image, centre, (36, 202, 249), cv.MARKER_CROSS, 12, 2)
@@ -17239,7 +17256,37 @@ def classic_auto_edit_row(found, res, notes):
         st.caption(f"⚠️ {note}")
 
 
+def classic_shortening_chart(preview,key,early=False):
+    st.subheader("Cell shortening over time")
+    n=int(preview["n_frames"])
+    valid=int(preview["valid_frames"])
+    if not valid:
+        st.warning("No valid length measurements. Check the cell outline and reference frames.")
+        return
+    fig=go.Figure(go.Scatter(x=preview["time_s"],y=preview["shortening_pct"],
+                             mode="lines",connectgaps=False,name="Shortening",
+                             line=dict(color="#1767BB",width=1.6)))
+    fig.update_layout(height=340,margin=dict(l=60,r=12,t=15,b=42),
+                      xaxis_title="Time (s)",yaxis_title="Cell shortening (%)",
+                      template="plotly_white",hovermode="x unified")
+    fig.add_hline(y=0,line_dash="dot",line_color="#888")
+    st.plotly_chart(fig,key=key,**STRETCH)
+    st.caption(f"{valid:,} / {n:,} valid length measurements · positive means shorter than the reference; gaps are unmeasurable."
+               + (" Display preserves extrema from full-resolution data; zoom/export the full trace in detailed results." if preview.get("display_only") else ""))
+    if early:
+        st.caption("These are the measured length changes, not a second quick-tracking pass. Other calculations and full-resolution files may still be preparing.")
+
+
 def classic_auto_results_panel(res):
+    """Primary chart first. Do not build any expensive details on ordinary reruns."""
+    preview=classic_video_engine().make_shortening_preview(res["t"],res["length_pct"])
+    classic_shortening_chart(preview,"classic_final_shortening")
+    if not st.toggle("Show detailed results, additional graphs and save options",key="classic_show_details",value=False):
+        return
+    classic_auto_details_panel(res)
+
+
+def classic_auto_details_panel(res):
     """What the automatic analysis found, and the files to take away."""
     A = classic_video_engine().AutoCellAnalysis
     good = np.isfinite(np.asarray(res["length_pct"], dtype=float))
@@ -17258,29 +17305,20 @@ def classic_auto_results_panel(res):
     gone = [e for e in found["events"]
             if not any(abs(e["t_peak"] - f["t_peak"]) < 1e-9
                        for f in res["events"])]
-    if res is not found and res.get("peak_u8") is None \
-            and res.get("peak_frame") is not None:
-        shot = motion_frame(res["video_path"], video_signature(),
-                            int(res["peak_frame"]))
-        if shot is not None:
-            res["peak_u8"] = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
     um = res.get("um_per_px")
     unit = "µm" if um is not None else "px"
     k = um if um is not None else 1.0
 
     stem = frames_stem(res["start_frame"], res["end_frame"], res["fps"])
     st.session_state["_chart_stem"] = stem
-    lines = A.summary_lines(res)
-    if lines and lines[0].startswith("File:"):
-        lines[0] = f"File: {st.session_state.get('video_name') or lines[0][6:]}"
-    if res is not found:
-        lines.append(f"Edited by hand: {res.get('n_removed', 0)} of the "
-                     f"{found['n_events']} contractions found taken out, "
-                     f"{res.get('n_added', 0)} added.")
     verdict_kind = {"probe_over_cell": st.success,
                     "probe_on_cell": st.info}.get(res["verdict_code"],
                                                   st.info)
     verdict_kind(f"**Probe:** {res['verdict']}", icon="🔎")
+    if res.get("probe") is not None:
+        valid_probe = (np.isfinite(np.asarray(res["probe_x"],float))
+                       & np.isfinite(np.asarray(res["probe_y"],float)))
+        st.caption(f"Probe position available in {int(valid_probe.sum()):,} / {valid_probe.size:,} analyzed frames. Missing or clipped probe centers are not drawn.")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Contractions", f"{res['n_events']}")
@@ -17301,41 +17339,18 @@ def classic_auto_results_panel(res):
         "No scale: lengths and sarcomere periods are in pixels. Choose a "
         "scale above and run again for µm.")
 
-    with st.expander("📝 Summary, as the desktop app reports it",
-                     expanded=True):
+    if st.toggle("Show numerical summary",key="classic_summary",value=False):
+        lines = A.summary_lines(res)
+        if lines and lines[0].startswith("File:"):
+            lines[0] = f"File: {st.session_state.get('video_name') or lines[0][6:]}"
+        if res is not found:
+            lines.append(f"Edited by hand: {res.get('n_removed', 0)} of the "
+                         f"{found['n_events']} contractions found taken out, "
+                         f"{res.get('n_added', 0)} added.")
         st.markdown("\n".join(f"- {text}" for text in lines))
 
     # Where it looked. The first thing to check: if the green outline is on
     # the wrong object, every number above is about the wrong object.
-    with st.expander("🖼️ Where it looked (pictures of the result)",
-                     expanded=False):
-        p1, p2 = st.columns(2)
-        with p1:
-            st.image(classic_auto_overlay(res),
-                     caption="Reference picture: the cell (green), the part "
-                             "rebuilt under the probe (dashed orange), the long "
-                             "axis and the probe tip (yellow).", **STRETCH)
-        with p2:
-            if res.get("peak_u8") is not None:
-                row = A.index_of_frame(res, res["peak_frame"])
-                st.image(classic_auto_overlay(res, row=row, picture=res["peak_u8"]),
-                         caption=f"The largest contraction, frame "
-                                 f"{res['peak_frame']}.", **STRETCH)
-            else:
-                frames = res["frames"]
-                st.session_state["au_show"] = clamp_int(
-                    st.session_state.get("au_show", int(frames[0])),
-                    int(frames[0]), int(frames[-1]))
-                at = st.slider("Frame", int(frames[0]), int(frames[-1]),
-                               key="au_show")
-                row = A.index_of_frame(res, int(at))
-                shot = motion_frame(res["video_path"], video_signature(),
-                                    int(frames[row]))
-                if shot is not None:
-                    gray = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
-                    st.image(classic_auto_overlay(res, row=row, picture=gray),
-                             caption=f"Frame {int(frames[row])}.", **STRETCH)
-
     st.slider(
         "Speed smoothing (frames)", 1, 15, step=2, key="au_smooth",
         help="Width of the Savitzky-Golay window the speeds are taken "
@@ -17350,18 +17365,19 @@ def classic_auto_results_panel(res):
     view = st.radio("What to draw", ("Shortening (%)", "Shortening speed", "Sarcomere length", "Probe and cell"), horizontal=True,
                     key="classic_au_view", label_visibility="collapsed")
     if view == "Shortening (%)":
-        video_chart(classic_auto_trace_figure(
-            t, [(res["length_pct"], "length change", "#4363D8", None),
-                (res["baseline_pct"], "running baseline", "#999999", "dot")],
-            "Cell length change (%)", events, removed=gone),
-            on_pick=pick, preserve_gaps=True, **STRETCH)
-        st.caption(
-            f"Each end of the cell is followed on its own and the length "
-            f"change is how far the two moved towards each other. A "
-            f"contraction is a dip below the running baseline of at least "
-            f"{res['event_thr_pct']:.2f} % (here {res['noise_pct']:.3f} % "
-            f"is the trace's own noise); shaded bands are the contractions "
-            f"found.")
+        if st.toggle("Open full-resolution interactive shortening plot",key="classic_full_plot",value=False):
+            video_chart(classic_auto_trace_figure(
+                t, [(res["length_pct"], "length change", "#4363D8", None),
+                    (res["baseline_pct"], "running baseline", "#999999", "dot")],
+                "Cell length change (%)", events, removed=gone),
+                on_pick=pick, preserve_gaps=True, **STRETCH)
+            st.caption(
+                f"Each end of the cell is followed on its own and the length "
+                f"change is how far the two moved towards each other. A "
+                f"contraction is a dip below the running baseline of at least "
+                f"{res['event_thr_pct']:.2f} % (here {res['noise_pct']:.3f} % "
+                f"is the trace's own noise); shaded bands are the contractions "
+                f"found.")
     elif view == "Shortening speed":
         na, nb = res["end_names"]
         video_chart(classic_auto_trace_figure(
@@ -17398,6 +17414,42 @@ def classic_auto_results_panel(res):
         if res.get("probe") is None:
             st.caption("No probe was found in the picture.")
 
+    if st.toggle("Show cell outline and sphere inspection images",key="classic_inspect",value=False):
+        if res is not found and res.get("peak_u8") is None \
+                and res.get("peak_frame") is not None:
+            shot = motion_frame(res["video_path"], video_signature(),
+                                int(res["peak_frame"]))
+            if shot is not None:
+                res["peak_u8"] = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
+        p1, p2 = st.columns(2)
+        with p1:
+            st.image(classic_auto_overlay(res),
+                     caption="Reference picture: the cell (green), the part "
+                             "rebuilt under the probe (dashed orange), the long "
+                             "axis and the probe tip (yellow).", **STRETCH)
+        with p2:
+            if res.get("peak_u8") is not None:
+                row = A.index_of_frame(res, res["peak_frame"])
+                st.image(classic_auto_overlay(res, row=row, picture=res["peak_u8"]),
+                         caption=(f"The largest contraction, frame {res['peak_frame']}."
+                                  + (" Sphere not reliably visible." if classic_probe_overlay_position(res,row,res["peak_u8"].shape) is None else "")), **STRETCH)
+            else:
+                frames = res["frames"]
+                st.session_state["au_show"] = clamp_int(
+                    st.session_state.get("au_show", int(frames[0])),
+                    int(frames[0]), int(frames[-1]))
+                at = st.slider("Frame", int(frames[0]), int(frames[-1]),
+                               key="au_show")
+                row = A.index_of_frame(res, int(at))
+                shot = motion_frame(res["video_path"], video_signature(),
+                                    int(frames[row]))
+                if shot is not None:
+                    gray = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
+                    st.image(classic_auto_overlay(res, row=row, picture=gray),
+                             caption=(f"Frame {int(frames[row])}."
+                                      + (" Sphere not reliably visible." if classic_probe_overlay_position(res,row,gray.shape) is None else "")), **STRETCH)
+
+
     if events:
         table = classic_auto_events_table(res, sp)
         with st.expander(f"📋 Every contraction ({len(table)})",
@@ -17417,9 +17469,9 @@ def classic_auto_results_panel(res):
                     mime="text/csv" if name.endswith(".csv") else "text/plain",
                     key=f"au_dl_{name.rsplit('_', 1)[-1]}", **STRETCH)
         classic_keep_box(res, sp, files, stem)
-    au_send_box(res, sp, unit, stem)
-    with st.expander("🔬 How the automatic analysis works, with this "
-                     "video's numbers"):
+    if st.toggle("Send a trace to another analysis",key="classic_send",value=False):
+        au_send_box(res, sp, unit, stem)
+    if st.toggle("Show calculation method and numbers",key="classic_method",value=False):
         for kind, text in A.method_text(
                 res, int(st.session_state.get("au_smooth", 5))):
             if kind == "h1":
@@ -17431,6 +17483,65 @@ def classic_auto_results_panel(res):
                             unsafe_allow_html=True)
             else:
                 st.markdown(text)
+
+
+def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
+    """Poll at the existing cadence without rerunning navigation or video decoding."""
+    status, done, total, elapsed, eta, error = job.snapshot()
+    recovered = afm_recovered_source_matches(job,path)
+    matching = job.signature==signature or recovered
+    if matching and hasattr(job,"shortening_preview"):
+        chart=job.shortening_preview()
+        if chart is not None:
+            classic_shortening_chart(chart,"classic_early_shortening",early=status!="Completed")
+        elif status not in ("Failed","Cancelled","Completed"):
+            st.caption("The shortening graph will appear here as soon as the measured trace is ready.")
+    elif not matching:
+        st.info("This job belongs to the original video/range. Reopen it to see its shortening graph.")
+    if hasattr(job, "id"):
+        afm_progress_graph(job, (status, done, total, elapsed, eta, error), "classic_progress")
+    elif total:
+        st.progress(min(1.0, done/max(1,total)), text=f"{done:,} / {total:,} frames")
+    st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
+               "You can browse other pages while it runs.")
+    if status in ("Failed", "Cancelled"):
+        if error:
+            st.error(f"Automatic analysis failed: {error}")
+        if st.button("Clear job and retry", key="au_retry"):
+            st.session_state.pop("_background_auto_job", None)
+            st.rerun()
+    elif status == "Completed":
+        recovered = afm_recovered_source_matches(job, path)
+        if recovered:
+            st.info("Recovered results use the original job's settings, not the current selection.")
+        if job.signature != signature and not recovered:
+            st.warning("Return to the original video, range and settings to collect this result.")
+        elif st.button("Load full-resolution results and save options", key="au_collect", type="primary"):
+            try:
+                res = job.result
+                if not isinstance(res, dict) or "length_pct" not in res:
+                    raise ValueError("No valid automatic analysis result was returned.")
+            except Exception as exc:
+                st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
+                return
+            res["video_path"] = path
+            st.session_state.pop("au_ev_edits", None)
+            st.session_state.pop("_au_ev_hist", None)
+            if um_per_px and not recovered:
+                res["scale_source"] = {
+                    "sphere": f"probe sphere, {probe_um:g} µm wide",
+                    "tracking": "the corner-tracking setting",
+                    "typed": "typed in",
+                }.get(source, res["scale_source"])
+            # First render only the fast graph; optional details stay closed.
+            for toggle in ("classic_show_details","classic_inspect","classic_export",
+                           "classic_summary","classic_method","classic_send","classic_save_toggle","classic_full_plot"):
+                st.session_state.pop(toggle,None)
+            st.session_state["classic_au_result"] = res
+            st.session_state["classic_au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
+            st.session_state.pop("_background_auto_job", None)
+            st.rerun()
+
 
 
 def classic_auto_panel(path, details, run_slot=None):
@@ -17630,46 +17741,12 @@ def classic_auto_panel(path, details, run_slot=None):
         st.info("Another analysis is in progress. Use Analysis Manager or the corresponding video task to finish or cancel it.")
         return
     if job is not None:
-        status, done, total, elapsed, eta, error = job.snapshot()
-        if hasattr(job, "id"):
-            afm_progress_graph(job, (status, done, total, elapsed, eta, error), "classic_progress")
-        elif total:
-            st.progress(min(1.0, done/max(1,total)), text=f"{done:,} / {total:,} frames")
-        st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
-                   "You can browse other pages while it runs.")
-        if status in ("Failed", "Cancelled"):
-            if error:
-                st.error(f"Automatic analysis failed: {error}")
-            if st.button("Clear job and retry", key="au_retry"):
-                st.session_state.pop("_background_auto_job", None)
-                st.rerun()
-        elif status == "Completed":
-            recovered = afm_recovered_source_matches(job, path)
-            if recovered:
-                st.info("Recovered results use the original job's settings, not the current selection.")
-            if job.signature != signature and not recovered:
-                st.warning("Return to the original video, range and settings to collect this result.")
-            elif st.button("Collect completed analysis", key="au_collect", type="primary"):
-                try:
-                    res = job.result
-                    if not isinstance(res, dict) or "length_pct" not in res:
-                        raise ValueError("No valid automatic analysis result was returned.")
-                except Exception as exc:
-                    st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
-                    return
-                res["video_path"] = path
-                st.session_state.pop("au_ev_edits", None)
-                st.session_state.pop("_au_ev_hist", None)
-                if um_per_px and not recovered:
-                    res["scale_source"] = {
-                        "sphere": f"probe sphere, {probe_um:g} µm wide",
-                        "tracking": "the corner-tracking setting",
-                        "typed": "typed in",
-                    }.get(source, res["scale_source"])
-                st.session_state["classic_au_result"] = res
-                st.session_state["classic_au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
-                st.session_state.pop("_background_auto_job", None)
-                st.rerun()
+        if hasattr(st,"fragment") and hasattr(job,"id"):
+            interval = 20 if getattr(job,"_state",{}).get("state") not in ("Completed","Failed","Cancelled") else None
+            st.fragment(run_every=interval)(classic_job_panel)(job,path,signature,um_per_px,probe_um,source)
+        else:
+            classic_job_panel(job,path,signature,um_per_px,probe_um,source)
+        return  # never show a stale previous trace beneath an active job
 
     res = st.session_state.get("classic_au_result")
     if res is not None:
@@ -17955,6 +18032,8 @@ def afm_progress_graph(job, snapshot, key):
         st.caption("Reading the original video from OneDrive or the local cache.")
     elif state=="Returning result":
         st.caption("Measurements finished. Packaging and returning the result.")
+    elif state=="Processing" and total and done>=total:
+        st.caption("Frame reading complete. Calculating the final measurements on the Mac.")
     if total or resources:
         c1,c2,c3=st.columns(3)
         c1.metric("Processing rate",f"{float(rate):.1f}/s" if rate is not None else "—",help=f"Average processed {unit} per second since tracking started.")
@@ -17970,7 +18049,7 @@ def afm_progress_graph(job, snapshot, key):
         if resources.get("free_memory_pct") is not None:
             parts.append(f"Memory pressure free {resources['free_memory_pct']}%")
         if resources.get("fft_threads_per_job") is not None:
-            parts.append(f"{resources['fft_threads_per_job']} parallel FFT threads/job")
+            parts.append(f"{resources['fft_threads_per_job']} configured calculation threads/job")
         if resources.get("mode"):
             parts.append(f"{str(resources['mode']).title()} · {resources.get('active_jobs',0)} active / {resources.get('admitted_slots',1)} admitted")
         if parts:
@@ -17982,7 +18061,7 @@ def afm_progress_graph(job, snapshot, key):
             st.caption(f"Last Mac status: {_duration(age)} ago · elapsed {_duration(elapsed)}")
             if age>75:
                 st.warning("Progress updates are delayed. The Mac may still be calculating or waiting on OneDrive; the elapsed time is not proof of progress.")
-            elif state=="Processing" and stalled>60:
+            elif state=="Processing" and stalled>60 and (not total or done<total):
                 st.warning(f"No new sample count for {_duration(stalled)}. The decoder may be recovering a damaged frame or the calculation may be slow. Check the Mac Terminal.")
         except (ValueError,TypeError):
             pass
@@ -28811,6 +28890,10 @@ def _analysis_manager_panel():
     if hasattr(job, "id"):
         st.caption(f"Mac queue ID: {job.id}")
     if getattr(job, "kind", None) == "classic_automatic":
+        if hasattr(job,"shortening_preview"):
+            preview=job.shortening_preview()
+            if preview is not None:
+                classic_shortening_chart(preview,"_manager_classic_shortening",early=status!="Completed")
         afm_progress_graph(job, (status, done, total, elapsed, eta, error), "_manager_classic_progress")
     elif total:
         st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} frames")

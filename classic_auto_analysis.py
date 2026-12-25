@@ -211,11 +211,20 @@ class AutoCellAnalysis:
         # mirrored ends: a value sitting right at the start/end of the
         # range (e.g. a contraction cut by the range) must not dominate
         yp = np.pad(y, (h, h), mode="reflect")
-        try:
-            sw = np.lib.stride_tricks.sliding_window_view(yp, win)
-            return np.median(sw, axis=1)
-        except AttributeError:        # numpy older than 1.20
-            return np.array([np.median(yp[i:i + win]) for i in range(n)])
+        if y.dtype in (np.dtype("float64"), np.dtype("float32")) and not np.isinf(yp).any():
+            try:
+                import pandas as pd
+                # Odd windows select an existing sample. min_periods=win
+                # retains the original NaN propagation. No N×window array.
+                out = pd.Series(yp).rolling(win, min_periods=win).median().to_numpy()[win-1:]
+                return out.astype(y.dtype, copy=False)
+            except ImportError:
+                pass
+        # Preserve the original median behavior, including infinities.
+        sw = np.lib.stride_tricks.sliding_window_view(yp, win)
+        block = max(1, min(n, 1_000_000 // win))
+        return np.concatenate([np.median(sw[i:i+block], axis=1)
+                               for i in range(0, n, block)])
 
     # ------------------------------ probe ------------------------------
 
@@ -393,6 +402,25 @@ class AutoCellAnalysis:
             if moved < 0.05:
                 break
         return (cx, cy, sharp)
+
+    @staticmethod
+    def probe_measurement_visible(measurement, radius, shape):
+        if measurement is None or len(measurement) != 3:
+            return False
+        x,y,sharp = measurement
+        h,w = shape[:2]
+        return bool(np.isfinite([x,y,sharp,radius]).all() and radius>0
+                    and sharp>1e-6 and radius<=x<=w-1-radius
+                    and radius<=y<=h-1-radius)
+
+    @staticmethod
+    def probe_recovery_candidate(candidate, radius):
+        if not isinstance(candidate, dict):
+            return False
+        found = float(candidate.get("radius",0))
+        center = candidate.get("center",())
+        return (np.isfinite(found) and 0.65*radius<=found<=1.55*radius
+                and len(center)==2 and np.isfinite(center).all())
 
     @staticmethod
     def _rod_tip_diameter(norm, probe) -> Optional[float]:
@@ -753,6 +781,30 @@ class AutoCellAnalysis:
 
     @staticmethod
     def _local_shifts(P: np.ndarray, ref: np.ndarray, centers, hw: int,
+                      maxs: int, parallelism: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+        n = P.shape[0]
+        if n <= 4096:
+            return AutoCellAnalysis._local_shifts_block(P, ref, centers, hw, maxs)
+        # Keep a bounded number of independent 4096-row blocks in flight.
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(4, int(parallelism)))
+        shifts = np.empty((n,len(centers)),float)
+        scores = np.empty_like(shifts)
+        starts = range(0,n,4096)
+        def work(i):
+            return AutoCellAnalysis._local_shifts_block(P[i:i+4096],ref,centers,hw,maxs)
+        if workers == 1:
+            for i in starts:
+                a,b = work(i)
+                shifts[i:i+len(a)],scores[i:i+len(b)] = a,b
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for i,(a,b) in zip(starts,pool.map(work,starts)):
+                    shifts[i:i+len(a)],scores[i:i+len(b)] = a,b
+        return shifts,scores
+
+    @staticmethod
+    def _local_shifts_block(P: np.ndarray, ref: np.ndarray, centers, hw: int,
                       maxs: int) -> Tuple[np.ndarray, np.ndarray]:
         """For each window along the cell: where did the piece of the
         REFERENCE profile centred there go on every frame? -> (shift px
@@ -1062,7 +1114,8 @@ class AutoCellAnalysis:
                 probe_diameter_um: Optional[float] = None,
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
-                cell_outline=None, probe_hint=None) -> Optional[dict]:
+                cell_outline=None, probe_hint=None, shortening_callback=None,
+                parallelism=1) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1236,6 +1289,9 @@ class AutoCellAnalysis:
             ldx, ldy = 0.0, 0.0
             pcx, pcy = (probe["center"] if probe is not None
                         else (float("nan"), float("nan")))
+            # Position/search geometry may be updated during tracking; the
+            # marked reference sphere and its physical calibration stay fixed.
+            tracking_probe = probe
             dark_frac = float(Config.AUTO_PROBE_DARK_FRAC)
             conf = float(Config.AUTO_CELL_MATCH_CONF)
             n_done = 0
@@ -1267,12 +1323,20 @@ class AutoCellAnalysis:
                 pmask = small < dark_frac
                 if probe is not None:
                     m = None
-                    if np.isfinite(pcx):
-                        m = A._measure_probe(nrm, probe, pcx, pcy)
-                    if m is None and i % 5 == 0:
-                        p2 = A.find_probe(nrm)
-                        if p2 is not None:
-                            m = A._measure_probe(nrm, probe, *p2["center"])
+                    radius = float(probe["radius"])
+                    if np.isfinite([pcx,pcy]).all():
+                        m = A._measure_probe(nrm, tracking_probe, pcx, pcy)
+                    if not A.probe_measurement_visible(m,radius,nrm.shape):
+                        m = None
+                        if i % 5 == 0:
+                            p2 = A.find_probe(nrm)
+                            if A.probe_recovery_candidate(p2,radius):
+                                candidate = dict(p2,radius=radius)
+                                found = A._measure_probe(nrm,candidate,*p2["center"])
+                                if A.probe_measurement_visible(found,radius,nrm.shape):
+                                    m,tracking_probe = found,candidate
+                        # Never display the last known center as an observation.
+                        # Keep the last position only as a search seed.
                     if m is not None:
                         pcx, pcy = m[0], m[1]
                         pxs[i], pys[i], psharp[i] = m
@@ -1390,7 +1454,7 @@ class AutoCellAnalysis:
                 raise RuntimeError(
                     "The detected cell is too small to measure its "
                     "length change.")
-            shifts, scores = A._local_shifts(P, ref_prof, centers, hw, maxs)
+            shifts, scores = A._local_shifts(P, ref_prof, centers, hw, maxs, parallelism=parallelism)
             min_conf = float(Config.AUTO_END_MIN_CONF)
             ok_len = ((scores[:, 0] >= min_conf) & (scores[:, 1] >= min_conf)
                       & (cscore >= conf))
@@ -1406,6 +1470,8 @@ class AutoCellAnalysis:
             else:
                 end_names = ("left", "right") if ax_ > 0 else ("right", "left")
 
+            if shortening_callback is not None:
+                shortening_callback(t, length_pct)
             ev = A.detect_events(t, length_pct)
             # v1.9: sarcomere length from the striations, every frame
             try:
@@ -1450,7 +1516,7 @@ class AutoCellAnalysis:
                     e["end_b_move_px"] = float(fb[j] - bb[j])
 
             # ---------- probe / compression verdict ----------
-            probe_found = np.isfinite(pxs)
+            probe_found = np.isfinite(pxs) & np.isfinite(pys)
             disp = np.full(n_done, np.nan)
             sharp_rel = np.full(n_done, np.nan)
             max_disp = float("nan")
@@ -1489,6 +1555,10 @@ class AutoCellAnalysis:
                 verdict = ("No probe found in the picture, so compression "
                            "cannot be judged.")
                 code = "no_probe"
+            elif not probe_found.any():
+                verdict = ("Probe center could not be reliably measured in this range. "
+                           "Cell shortening is reported independently; probe contact is unknown.")
+                code = "probe_unavailable"
             elif (t_first_overlap is not None and not probe_moved
                   and t_first_overlap <= float(t[0]) + 0.5):
                 # v1.9.6: probe resting on top of the cell all along
@@ -1521,6 +1591,11 @@ class AutoCellAnalysis:
                 verdict += (" The probe edge changes sharpness by "
                             f"×{focus_ratio:.2f}, so it probably moved up "
                             "or down.")
+
+            if probe is not None and not probe_found.all():
+                verdict += (f" Probe center measurable in {100*float(np.mean(probe_found)):.1f}% "
+                            "of frames; clipped, missing, or uncertain positions are blank. "
+                            "Do not infer contact during unobserved intervals.")
 
             # ---------- pictures for the summary figure ----------
             ref_u8 = np.clip(ref * bg0, 0, 255).astype(np.uint8)
@@ -1942,9 +2017,16 @@ class AutoCellAnalysis:
             return Signal.plain_derivative(y, dt)
 
         pct = np.asarray(res["length_pct"], dtype=np.float64)
+        cache = res.get("_afm_speed_cache")
+        cached_keys = ("rate_pct","rate_pct_raw","end_a_speed","end_b_speed","sl_base")
+        if not (isinstance(cache,dict) and cache.get("smooth")==n
+                and cache.get("um_per_px")==um
+                and all(isinstance(cache.get(key),np.ndarray) and cache[key].shape==t.shape
+                        for key in cached_keys)):
+            cache = None
         length_u = pct / 100.0 * L * k
-        rate_pct = deriv(pct)
-        rate_pct_raw = Signal.plain_derivative(pct, dt)
+        rate_pct = cache["rate_pct"] if cache is not None else deriv(pct)
+        rate_pct_raw = cache["rate_pct_raw"] if cache is not None else Signal.plain_derivative(pct, dt)
         ea = np.asarray(res["end_a_px"], dtype=np.float64) * k
         eb = np.asarray(res["end_b_px"], dtype=np.float64) * k
         out = {
@@ -1954,7 +2036,8 @@ class AutoCellAnalysis:
             "rate_pct_raw": rate_pct_raw,
             "rate_u_raw": rate_pct_raw / 100.0 * L * k,
             "end_a_u": ea, "end_b_u": eb,
-            "end_a_speed": deriv(ea), "end_b_speed": deriv(eb),
+            "end_a_speed": cache["end_a_speed"] if cache is not None else deriv(ea),
+            "end_b_speed": cache["end_b_speed"] if cache is not None else deriv(eb),
             "probe_u": np.asarray(res["probe_disp_px"], dtype=np.float64) * k,
             "gap_u": np.asarray(res["gap_px"], dtype=np.float64) * k,
         }
@@ -1999,9 +2082,12 @@ class AutoCellAnalysis:
         sl_pct = np.full(N, np.nan)
         okv = np.isfinite(sl_u)
         if int(okv.sum()) >= 3:
-            fill = np.interp(t, t[okv], sl_u[okv])
-            sl_base = AutoCellAnalysis._rolling_median(
-                fill, float(Config.AUTO_EVENT_BASELINE_S) / dt)
+            if cache is not None:
+                sl_base = cache["sl_base"]
+            else:
+                fill = np.interp(t, t[okv], sl_u[okv])
+                sl_base = AutoCellAnalysis._rolling_median(
+                    fill, float(Config.AUTO_EVENT_BASELINE_S) / dt)
             sl_pct = 100.0 * (sl_u / sl_base - 1.0)
         sl_rest, sl_min, sl_short, sl_imin = [], [], [], []
         for j, e in enumerate(res["events"]):
@@ -3918,3 +4004,59 @@ def sphere_from_click(gray, click, r_guess=None, max_offset=0.75):
 def available():
     """True when OpenCV is importable."""
     return cv2 is not None
+
+
+CLASSIC_PREVIEW_MAX_POINTS = 1600
+
+def make_shortening_preview(t, length_pct, max_points=CLASSIC_PREVIEW_MAX_POINTS):
+    """A bounded graph of real measured length changes (positive = shortening).
+    Select bucket extrema; insert gaps between separated observations.
+    No interpolation, smoothing, or change to scientific arrays.
+    """
+    t = np.asarray(t,dtype=float).reshape(-1)
+    p = -np.asarray(length_pct,dtype=float).reshape(-1)
+    if t.size != p.size or not t.size or not np.isfinite(t).all() or np.any(np.diff(t)<0):
+        raise ValueError("Invalid shortening time series.")
+    limit=max(16,min(CLASSIC_PREVIEW_MAX_POINTS,int(max_points)))
+    ok=np.isfinite(p)
+    if t.size<=limit:
+        selected=np.arange(t.size)
+    else:
+        # Four extrema/endpoints per bucket, plus at most one separator per
+        # adjacent pair. The number is bounded independently of video length.
+        edges=np.linspace(0,t.size,max(2,(limit-4)//8+1),dtype=int)
+        indices={0,t.size-1}
+        for a,b in zip(edges[:-1],edges[1:]):
+            ii=np.flatnonzero(ok[a:b])+a
+            if ii.size:
+                indices.update((int(ii[0]),int(ii[-1]),
+                                int(ii[np.argmin(p[ii])]),int(ii[np.argmax(p[ii])])))
+            else:
+                indices.add(int(a))
+        selected=np.array(sorted(indices),dtype=int)
+    out=[]
+    prev=None
+    for i in selected:
+        i=int(i)
+        if prev is not None and ok[prev] and ok[i] and i>prev+1:
+            bad=np.flatnonzero(~ok[prev+1:i])
+            if bad.size:
+                out.append(int(prev+1+bad[0]))
+        out.append(i)
+        prev=i
+    assert len(out)<=limit
+    return {"time_s":[float(t[i]) for i in out],
+            "shortening_pct":[float(p[i]) if ok[i] else None for i in out],
+            "n_frames":int(t.size),"valid_frames":int(ok.sum()),
+            "display_only":len(out)<t.size}
+
+def prepare_default_speed_cache(result, limit_bytes=8*1024*1024):
+    """Optional bounded acceleration data; original result remains complete."""
+    n=int(result.get("n_frames",0))
+    if n<=0 or 5*8*n>limit_bytes:
+        return
+    sp=AutoCellAnalysis.speed_series(result)
+    result["_afm_speed_cache"]={"smooth":int(sp["smooth"]),
+        "um_per_px":result.get("um_per_px"),
+        **{key:sp[key] for key in ("rate_pct","rate_pct_raw","end_a_speed",
+                                   "end_b_speed","sl_base")}}

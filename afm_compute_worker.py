@@ -107,6 +107,7 @@ class Worker:
         history = []
         monitor = None
         latest_preview = None
+        latest_shortening = None
         last_preview = -1e9
         input_started=None
         download_s=None
@@ -127,11 +128,25 @@ class Worker:
                 # Optional telemetry must never interrupt the scientific job.
                 pass
 
+        def observe_shortening(t, pct):
+            nonlocal latest_shortening
+            try:
+                from classic_auto_analysis import make_shortening_preview
+                item = make_shortening_preview(t,pct)
+                if len(rp._json_bytes(item)) <= rp.CLASSIC_PREVIEW_MAX_JSON:
+                    with progress_lock:
+                        latest_shortening = item
+                    # Wake the status publisher now, rather than waiting for
+                    # the next 20-second heartbeat. No network on compute thread.
+                    monitor_wake.set()
+            except Exception as exc:
+                log(f"Shortening display preview unavailable: {exc}")
+
         def status(state, error=None, final=False):
             # Snapshot local counters once. No network access under the lock.
             now=time.monotonic()
             with progress_lock:
-                n, target, first, advance, preview = done,total,first_tick,last_advance,latest_preview
+                n, target, first, advance, preview, shortening = done,total,first_tick,last_advance,latest_preview,latest_shortening
             elapsed = time.time() - started
             eta = rate = None
             if first and n > first[1]:
@@ -143,6 +158,8 @@ class Worker:
                   "engine":self.engine,"seconds_since_progress":round(max(0.,now-advance),1)}
             if state=="Processing" and preview is not None:
                 data["preview"]=preview
+            if shortening is not None and state in ("Processing","Returning result","Completed"):
+                data["shortening_preview"] = shortening
             if download_s is not None:
                 data["input_s"]=round(download_s,1)
             if compute_s is not None:
@@ -209,6 +226,7 @@ class Worker:
             # One monitor per job; it writes at most once per previous cadence.
             monitor_wake.wait(rp.POLL_SECONDS)
             while not monitor_stop.is_set():
+                monitor_wake.clear()
                 try:
                     if MANAGER.remaining()<=0:
                         if check_cancel():
@@ -221,7 +239,8 @@ class Worker:
                     # OneDrive may be briefly unavailable; local computation
                     # continues. Age of last publication is visible in the UI.
                     pass
-                if monitor_stop.wait(rp.POLL_SECONDS):
+                monitor_wake.wait(rp.POLL_SECONDS)
+                if monitor_stop.is_set():
                     break
 
         def stop_monitor():
@@ -269,8 +288,10 @@ class Worker:
                             if request.get("live_preview") is True:
                                 options["preview"]=observe_preview
                         parallelism=(self.resources.parallelism() if hasattr(self.resources,"parallelism") else 1)
-                        if request["kind"]=="outline" and parallelism>1:
+                        if request["kind"] in ("outline","classic_automatic") and parallelism>1:
                             options["parallelism"]=parallelism
+                        if request["kind"]=="classic_automatic":
+                            options["shortening_callback"]=observe_shortening
                         from scipy import fft
                         compute_started=time.monotonic()
                         monitor=threading.Thread(target=monitor_progress,name="afm-status-"+ident[:8],daemon=True)
@@ -278,6 +299,15 @@ class Worker:
                         try:
                             with fft.set_workers(1):
                                 result=rp.compute(request["kind"],str(video),request["settings"],progress,**options)
+                                if request["kind"]=="classic_automatic" and isinstance(result,dict):
+                                    if latest_shortening is None and "t" in result and "length_pct" in result:
+                                        observe_shortening(result["t"],result["length_pct"])
+                                    if not cancelled and not self.stop_event.is_set():
+                                        try:
+                                            from classic_auto_analysis import prepare_default_speed_cache
+                                            prepare_default_speed_cache(result)
+                                        except Exception as exc:
+                                            log(f"Optional speed cache skipped: {exc}")
                             compute_s=time.monotonic()-compute_started
                         finally:
                             # Join before publishing result/terminal status so
@@ -289,9 +319,17 @@ class Worker:
                                 raise RuntimeError("The analysis did not produce a result.")
                             result.pop("video_path",None)
                             returning_started=time.monotonic()
-                            payload=rp.pack_result(result)
-                            del result
                             self._retry_publish(lambda:status("Returning result"))
+                            try:
+                                payload=rp.pack_result(result)
+                            except ValueError:
+                                # Optional speed cache cannot cause a previously
+                                # valid large video to exceed the relay limit.
+                                if "_afm_speed_cache" not in result:
+                                    raise
+                                result.pop("_afm_speed_cache",None)
+                                payload=rp.pack_result(result)
+                            del result
                             self._retry_publish(lambda:self.relay.store.upload(job_path,"result.zip",payload))
                             # The tracker reports actual processed samples.
                             # Do not fabricate completion counters.
