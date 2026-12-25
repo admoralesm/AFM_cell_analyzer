@@ -25,12 +25,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write, require_admin
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 11
+CELL_TRACKING_RELAY_VERSION = 12
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "639583d5cdb396baf3e252f2a3a0ec0bdefd5275a6e91e10edb45841902f7d3d", "aa64f54849084fe454edbe16eab717da0bc22f2a1bf83db8000a5460eb99ad34", "914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a", "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "f678a8946c30f60e1b61b8eb2bdd5414eb9f2f55874d7bc96404dece909517d4", "639583d5cdb396baf3e252f2a3a0ec0bdefd5275a6e91e10edb45841902f7d3d", "aa64f54849084fe454edbe16eab717da0bc22f2a1bf83db8000a5460eb99ad34", "914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a", "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (

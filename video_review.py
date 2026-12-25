@@ -330,7 +330,7 @@ def read_checked_frame(path, index, cv):
     Some video codecs report inaccurate position. When the decoder cannot
     report a consistent frame index, do not draw a tracking overlay on it.
     """
-    from classic_cell_tracking import indexed_capture
+    from cell_tracking import indexed_capture
     cap = indexed_capture(path,cv)
     try:
         if not cap.isOpened():

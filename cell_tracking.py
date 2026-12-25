@@ -357,9 +357,81 @@ def refine_corners_subpix(gray, points_xy, win=SUBPIX_WIN):
 
 # ------------------------------------------------------------ video I/O ---
 
+# Some ASF/WMV decoders infer frame count from a nominal time base.
+# Cache only timestamps. Never substitute an inferred frame for a requested one.
+from functools import lru_cache
+
+@lru_cache(maxsize=8)
+def _wmv_index(path,size,mtime):
+    cap=cv2.VideoCapture(path)
+    try:
+        stamps=[]
+        while cap.grab():
+            stamps.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)))
+            if len(stamps)==48:
+                elapsed=stamps[-1]-stamps[0]
+                fps=cap.get(cv2.CAP_PROP_FPS)
+                if elapsed>0 and abs(fps*elapsed/47000.-1)<.1:
+                    return None
+        ts=np.asarray(stamps,float)
+        if len(ts)<2 or not np.isfinite(ts).all() or np.any(np.diff(ts)<=0):
+            return None
+        return ts
+    finally:
+        cap.release()
+
+class IndexedWMV:
+    def __init__(self,cap,path,ts):
+        self.cap,self.path,self.ts,self.pos=cap,path,ts,0
+    def __getattr__(self,name):
+        return getattr(self.cap,name)
+    def get(self,p):
+        if p==cv2.CAP_PROP_FRAME_COUNT:return len(self.ts)
+        if p==cv2.CAP_PROP_FPS:return 1000*(len(self.ts)-1)/(self.ts[-1]-self.ts[0])
+        if p==cv2.CAP_PROP_POS_FRAMES:return self.pos
+        return self.cap.get(p)
+    def set(self,p,value):
+        if p!=cv2.CAP_PROP_POS_FRAMES:return self.cap.set(p,value)
+        target=int(value)
+        if not 0<=target<len(self.ts):return False
+        if target==self.pos:return True
+        if target>100 and abs(target-self.pos)>100:
+            if self.cap.set(cv2.CAP_PROP_POS_MSEC,float(self.ts[target-1])) and self.cap.grab():
+                stamp=self.cap.get(cv2.CAP_PROP_POS_MSEC)
+                if abs(stamp-self.ts[target-1])<.1:
+                    self.pos=target
+                    return True
+            self.pos=len(self.ts)
+        if target<self.pos:
+            self.cap.release()
+            self.cap=cv2.VideoCapture(self.path)
+            self.pos=0
+        while self.pos<target:
+            if not self.grab():return False
+        return True
+    def grab(self):
+        ok=self.cap.grab()
+        if ok:self.pos+=1
+        return ok
+    def read(self):
+        if not self.grab():return False,None
+        if self.pos>len(self.ts) or abs(self.cap.get(cv2.CAP_PROP_POS_MSEC)-self.ts[self.pos-1])>.1:
+            return False,None
+        return self.cap.retrieve()
+
+def indexed_capture(path,cv):
+    import os
+    path=str(path)
+    cap=cv.VideoCapture(path)
+    if path.lower().endswith((".wmv",".asf")) and os.path.isfile(path) and cap.isOpened():
+        stat=os.stat(path)
+        ts=_wmv_index(path,stat.st_size,stat.st_mtime_ns)
+        if ts is not None:return IndexedWMV(cap,path,ts)
+    return cap
+
+
 def video_info(path):
     """{fps, frame_count, width, height, duration} for a video file."""
-    from classic_cell_tracking import indexed_capture
     capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         raise RuntimeError("Could not open that video file.")
@@ -420,7 +492,6 @@ def video_facts(path, stamp_frames=3000):
            "ext": os.path.splitext(path)[1].lstrip(".").upper(),
            "size_mb": os.path.getsize(path) / 1e6
            if os.path.exists(path) else float("nan")}
-    from classic_cell_tracking import indexed_capture
     capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         raise RuntimeError("Could not open that video file.")
@@ -546,7 +617,6 @@ def compare_with_original(facts, original_fps=None, original_s=None):
 
 def read_frame(path, index):
     """One BGR frame by index, or None."""
-    from classic_cell_tracking import indexed_capture
     capture = indexed_capture(path,cv2)
     if not capture.isOpened():
         return None

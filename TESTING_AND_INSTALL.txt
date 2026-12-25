@@ -1,11 +1,16 @@
-AFM Cell Analyzer v11 | Standard Cell Tracking
-Relay 11 | Engine f678a8946c30f60e1b61b8eb2bdd5414eb9f2f55874d7bc96404dece909517d4
+AFM Cell Analyzer v12 | Video import hotfix
+Relay 12 | Engine cc1012ab88e45ed1f57c4d82f5c91306142a4df377fcace2caf796f2c6b1c84c
+
+Video opening and inspection now use the reader in cell_tracking.py.
+The classic module re-exports the reader for existing v11 scripts.
+The tracking math and measurement settings are unchanged.
 
 Installation for the existing performance-optimization branch
 1. Let active jobs finish. Stop the Mac worker with Control-C.
 2. Extract the update. Commit all 14 Python files together at the repository
    root beside the existing OneDrive modules. Keep all other project files.
-3. Reboot the Streamlit app. In Terminal, from the Mac launcher folder, run
+3. Use Manage app > Reboot in Streamlit Cloud to clear old Python modules.
+   A browser refresh alone may keep the previous modules loaded. In Terminal, from the Mac launcher folder, run
    AFM_WORKER_MODE=turbo bash Start_AFM_GitHub_Worker.command
 4. In Analysis Manager check the Mac worker, relay and engine. Saved capacity
    overrides take priority. Choose Maximum single-video capacity if required.
@@ -31,7 +36,12 @@ Check original timestamps and image repetition before using peak velocities.
 WMV/ASF files with inconsistent timing may take longer on first open and
 when seeking because frame positions are verified against decoded timestamps.
 
-Validation
+v12 checks
+73 automated tests passed. Opened the WMV and verified its 9,684-frame
+count with a simulated stale classic module. Inspector frame 3000 matched
+sequential worker decoding pixel for pixel.
+
+Full recording validation from v11 (same tracking math)
 Linux OpenCV run on t_p67_3d_9.lvi.wmv, first through last decoded image.
 Approximate frame-zero sphere (350,253), radius 25 px. Reference polygon
 (435,187) (441,192) (439,212) (438,231) (395,308) (379,322) (366,320)

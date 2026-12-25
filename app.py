@@ -839,7 +839,7 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 11
+AFM_EXPECTED_RELAY_VERSION = 12
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
