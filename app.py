@@ -40,6 +40,9 @@ import plotly.io as pio
 import streamlit as st
 from analysis_timing import TimedProgress, timed_spinner, duration as _duration
 from analysis_manager import AnalysisJob
+# The Mac relay is loaded below, after the repository paths and
+# the OneDrive/permissions companion modules have been initialized.
+rp = None
 
 
 def _timed_spinner(text):
@@ -429,7 +432,7 @@ def _find_companion_file(name, depth=2):
 
 # the companion files' versions this app.py needs (an older one still in
 # memory is loaded again from its file)
-COMPANION_VERSIONS = {"onedrive_store": 9}
+COMPANION_VERSIONS = {"onedrive_store": 14}
 
 
 def import_companion(name):
@@ -835,6 +838,77 @@ except Exception:
     afm_merge_check = None
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
+
+AFM_EXPECTED_RELAY_VERSION = 3
+AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
+                    "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py")
+
+
+def _afm_load_request_manager(app_dir, repo_dir):
+    """Load the exact deployed source; never trust an old module or .pyc.
+
+    Streamlit may rerun app.py without restarting its process. The source
+    fingerprint is cached on the module, so a normal rerun does not reload
+    code. A replaced file, missing file, or import failure is distinguishable.
+    """
+    import hashlib
+    import importlib.util
+    from pathlib import Path
+    report = dict(expected=AFM_EXPECTED_RELAY_VERSION, disk=None, loaded=None,
+                  location=None, missing=[], error=None)
+    roots = [Path(app_dir).resolve(), Path(repo_dir).resolve()]
+    source = next((folder / "remote_processing.py" for folder in roots
+                   if (folder / "remote_processing.py").is_file()), None)
+    if source is None:
+        report["error"]="remote_processing.py is missing beside app.py and in its repository parent."
+        return None, report
+    report["location"]="beside app.py" if source.parent==roots[0] else "in repository parent"
+    report["missing"]=[name for name in AFM_ENGINE_FILES if not (source.parent/name).is_file()]
+    try:
+        raw=source.read_bytes()
+        # Read the declared disk version without importing or executing it.
+        hit=re.search(rb"(?m)^\s*CELL_TRACKING_RELAY_VERSION\s*=\s*(\d+)\s*$",raw)
+        report["disk"]=int(hit.group(1)) if hit else None
+        if report["disk"]!=AFM_EXPECTED_RELAY_VERSION:
+            report["error"]=f"GitHub deployment has relay version {report['disk'] if report['disk'] is not None else 'unknown'}, expected {AFM_EXPECTED_RELAY_VERSION}."
+            return None,report
+        digest=hashlib.sha256(raw).hexdigest()
+        current=sys.modules.get("remote_processing")
+        if (current is not None and getattr(current,"_afm_source_digest",None)==digest
+            and Path(getattr(current,"__file__",None) or "").resolve()==source
+            and getattr(current,"CELL_TRACKING_RELAY_VERSION",None)==AFM_EXPECTED_RELAY_VERSION
+            and "outline" in getattr(current,"SUPPORTED_TASKS",())):
+            module=current
+        else:
+            # Read and compile the actual source instead of relying on the
+            # timestamp/size check used by bytecode caches on cloud deployments.
+            spec=importlib.util.spec_from_file_location("remote_processing",str(source))
+            if spec is None:
+                raise ImportError("Cannot create the remote processing module.")
+            module=importlib.util.module_from_spec(spec)
+            exec(compile(raw,str(source),"exec"),module.__dict__)
+            if getattr(module,"CELL_TRACKING_RELAY_VERSION",None)!=AFM_EXPECTED_RELAY_VERSION:
+                raise ImportError("Loaded relay version does not match its declared version.")
+            if "outline" not in getattr(module,"SUPPORTED_TASKS",()):
+                raise ImportError("This relay omits the Cell Tracking task.")
+            module._afm_source_digest=digest
+            sys.modules["remote_processing"]=module
+        report["loaded"]=getattr(module,"CELL_TRACKING_RELAY_VERSION",None)
+        if report["missing"]:
+            report["error"]="Missing engine files: "+", ".join(report["missing"])
+        return module,report
+    except Exception as exc:
+        report["error"]=f"{type(exc).__name__}: {str(exc)[:300]}"
+        return None,report
+
+
+rp, AFM_RELAY_REPORT = _afm_load_request_manager(APP_DIR, REPO_DIR)
+
+
+def afm_relay_problem():
+    return AFM_RELAY_REPORT.get("error") or "The deployed request manager is incompatible."
+
+
 # admin_panel() puts "Administrator access" in the sidebar, and the CSS
 # further down hides the sidebar on every tab but 🧮 Fitting, so the only
 # way in was through an unrelated analysis tab 13 places along the bar.
@@ -865,7 +939,7 @@ def app_new_cell():
 if st.session_state.pop("_app_new_cell", False):
     _kept = {k: st.session_state[k] for k in (
         "onedrive_store", "_od_tried", "ui_compact", "ui_transparent",
-        "db_who") if k in st.session_state}
+        "db_who", "_afm_outline_jobs", "_afm_processor", "_background_auto_job", "_background_tracking_job") if k in st.session_state}
     for _k in list(st.session_state.keys()):
         del st.session_state[_k]
     st.session_state.update(_kept)
@@ -1420,11 +1494,12 @@ DEFAULTS = {
     "vz_zoom": 1.0,
     # The probe sphere: its real diameter, and whether the automatic
     # analysis takes it as the probe tip (desktop v1.9.7).
-    "sp_um": 40.0,
+    "sp_um": 30.0,
     "au_use_sphere": True,
     # The automatic analysis (v1.9.7) on the same video.
     "au_start": 0,
     "au_end": 0,
+    "afm_video_task": "outline",
     "au_probe_um": 40.0,
     "au_hint": True,
     "au_smooth": 5,
@@ -1788,6 +1863,7 @@ NEW_CELL_CLEARS = (
     "video_path", "video_info", "video_track",
     "video_name", "video_link", "eps_percent_fix",
     "video_saved_frame", "video_saved_frame_index", "pw_boundary_search",
+    "ot_result", "ot_signature", "ot_video", "_ot_exports", "ot_quick_result", "ot_quick_video", "ot_quick_signature",
     "_pw_auto_found", "pw_placements", "pw_selected", "pw_reach_note",
     # The way of fitting is a property of the cell type, not of the cell
     # before this one: a C2C12 starts on the carried-forward fit.
@@ -9012,7 +9088,8 @@ def curve_folder_stepper():
 # Where each reading is kept. Tracking is slow enough that it must survive a
 # rerun, and stale enough after a change of markers that it must be thrown
 # away on purpose rather than left to look current.
-MOTION_KEYS = ("mt_result", "mt_signature", "au_result", "au_signature")
+MOTION_KEYS = ("mt_result", "mt_signature", "au_result", "au_signature",
+               "ot_result", "ot_signature", "ot_video", "_ot_exports")
 
 
 def clamp_int(value, low, high):
@@ -9415,7 +9492,9 @@ def motion_use_file(destination, name):
                   "_au_scale_auto", "vw_frame", "_afm_outline_frame",
                   "_afm_outline_video", "_mt_points_frame", "_mt_points_video",
                   "mt_seed_source", "mt_manual_coordinates", "mt_roi_x", "mt_roi_y",
-                  "mt_found", "mt_find_note"):
+                  "mt_found", "mt_find_note", "ot_end", "ot_preview",
+                  "ot_export", "_sp_manual_next", "_sp_click", "_sp_note",
+                  "sp_r_adj", "au_outline_src", "otkeep_cell"):
         st.session_state.pop(stale, None)
     for index in range(4):
         st.session_state.pop(f"mt_x{index}", None)
@@ -10364,12 +10443,56 @@ def stage_edit(frame_no, row, held):
     return edit
 
 
+def outline_paint_view(image, box, scale, res, frame_no):
+    """Draw a true frame-specific outline sample, not four fiducials."""
+    cv = ct.cv2
+    image = image.copy()
+    frames = np.asarray(res.get("preview_frames", []), dtype=int)
+    ii = int(np.searchsorted(frames, int(frame_no)))
+    if ii >= len(frames) or frames[ii] != int(frame_no):
+        return image
+    pts = np.asarray(res["preview_xy"][ii], dtype=float)
+    valid = np.flatnonzero(np.isfinite(pts).all(axis=1))
+    hidden = np.asarray(res["preview_hidden"][ii], bool)
+    for run in np.split(valid,np.flatnonzero(np.diff(valid)!=1)+1):
+        if len(run)<3:
+            continue
+        view_pts = np.rint(to_view(pts[run], box, scale)).astype(int)
+        for j in range(len(view_pts)):
+            k = (j + 1) % len(view_pts)
+            inferred = bool(hidden[run[j]] or hidden[run[k]])
+            if inferred and j % 4 >= 2:
+                continue
+            color = (0, 160, 255) if inferred else (75, 225, 90)
+            cv.line(image, tuple(view_pts[j]), tuple(view_pts[k]), color, 2, cv.LINE_AA)
+    row = int(frame_no) - int(res["start_frame"])
+    if 0 <= row < len(res["frames"]):
+        ends = np.asarray(res["ends_xy"][row], dtype=float)
+        if np.isfinite(ends).all():
+            a, b = np.rint(to_view(ends, box, scale)).astype(int)
+            cv.line(image, tuple(a), tuple(b), (255, 220, 40), 1, cv.LINE_AA)
+    return image
+
+
 def stage_paint(frame, box, view, scale, frame_no, mode):
     """The frame on show with everything that belongs on it (RGB out)."""
     s = st.session_state
     cv = ct.cv2
     image = view.copy()
+    primary_outline = (s.get("afm_video_task", "outline") == "outline"
+                       and mode not in (STAGE_CORNERS, STAGE_CORRECT))
+    outline_res = s.get("ot_result") if primary_outline else None
+    if s.get("ot_video") != (s.get("video_path"), video_signature()):
+        outline_res = None
     circle = sphere_circle()
+    if outline_res is not None and mode != STAGE_SPHERE:
+        idx = int(frame_no) - int(outline_res["start_frame"])
+        if 0 <= idx < len(outline_res["frames"]):
+            xy = np.asarray(outline_res["probe_xy"][idx], dtype=float)
+            if np.isfinite(xy).all():
+                circle = (float(xy[0]), float(xy[1]), float(outline_res["sphere_radius_px"]))
+            else:
+                circle = None
     if circle and (mode == STAGE_SPHERE or s.get("vs_show_sphere", True)):
         c = to_view([circle[:2]], box, scale)[0]
         image = cv.cvtColor(sphere_paint(image, tuple(c), None,
@@ -10384,10 +10507,18 @@ def stage_paint(frame, box, view, scale, frame_no, mode):
         cv.drawMarker(image, p, (255, 255, 255), cv.MARKER_CROSS, 12, 1,
                       cv.LINE_AA)
     outline = [tuple(p) for p in (s.get("au_outline") or [])]
-    if outline and (mode == STAGE_OUTLINE
-                    or s.get("vs_show_contour", True)):
+    reference_frame = int(s.get("_afm_outline_frame", s.get("au_start", 0)))
+    if outline and (mode == STAGE_OUTLINE or
+                    (s.get("vs_show_contour", True) and
+                     (not primary_outline or int(frame_no) == reference_frame)
+                     and (outline_res is None or mode == STAGE_DETECT))):
         picked = s.get("au_outline_pick") if mode == STAGE_OUTLINE else None
         draw_outline(image, outline, box, scale, picked)
+    if primary_outline:
+        if (outline_res is not None and mode not in (STAGE_OUTLINE, STAGE_DETECT)
+                and s.get("vs_show_contour", True)):
+            image = outline_paint_view(image, box, scale, outline_res, frame_no)
+        return cv.cvtColor(image, cv.COLOR_BGR2RGB)
     microns = motion_microns()
     result, held = stage_result()
     row = stage_row(result, frame_no)
@@ -10627,6 +10758,11 @@ def stage_cell_status():
     contour = s.get("au_outline") or []
     source = {"auto": "auto-detected", "drawn": "drawn"}.get(
         s.get("au_outline_src"), "")
+    if s.get("afm_video_task", "outline") == "outline":
+        st.caption(f"Whole-cell contour: **{len(contour)} vertices**"
+                   + (f", {source}" if contour and source else "")
+                   + (f" · Reference frame {int(s.get('_afm_outline_frame', s.get('au_start', 0)))}" if contour else " · Select the relaxed cell."))
+        return
     st.caption(
         f"Contour **{len(contour)}** vert{'ex' if len(contour) == 1 else 'ices'}"
         + (f", {source}" if contour and source else "")
@@ -10651,8 +10787,9 @@ def stage_detect_cell(path, frame_no, hint=None):
     details = motion_info(path, video_signature())
     fps = float(details["fps"] or ct.DEFAULT_FPS)
     last = int(details["frame_count"]) - 1
-    picks = sorted({min(last, int(frame_no) + int(round(k * fps / 8)))
-                    for k in range(9)})
+    picks = ([int(frame_no)] if s.get("afm_video_task", "outline") == "outline"
+             else sorted({min(last, int(frame_no) + int(round(k * fps / 8)))
+                          for k in range(9)}))
     frames = [motion_frame(path, video_signature(), f) for f in picks]
     norms = [A.norm_gray(f)[0] for f in frames if f is not None]
     if not norms:
@@ -10920,13 +11057,18 @@ def stage_frame_actions(path, frame, frame_no, fps, last, painted):
 
     f = int(frame_no)
     with st.popover("⏱️ Set this frame as…", **STRETCH):
-        st.button("🎯 Tracking reference frame", key="vw_mt_start",
-                  on_click=put, args=("mt_start", f), **STRETCH)
         c1, c2 = st.columns(2)
-        c1.button("🤖 Analysis start", key="vw_au_start", on_click=put,
-                  args=("au_start", f), **STRETCH)
-        c2.button("🤖 Analysis end", key="vw_au_end", on_click=put,
-                  args=("au_end", f), **STRETCH)
+        if s.get("afm_video_task", "outline") == "outline":
+            st.caption("The outline's own frame is the tracking reference. Select a new outline to change it.")
+            c2.button("Outline tracking end", key="vw_ot_end", on_click=put,
+                      args=("ot_end", f), **STRETCH)
+        else:
+            st.button("🎯 Tracking reference frame", key="vw_mt_start",
+                      on_click=put, args=("mt_start", f), **STRETCH)
+            c1.button("🤖 Analysis start", key="vw_au_start", on_click=put,
+                      args=("au_start", f), **STRETCH)
+            c2.button("🤖 Analysis end", key="vw_au_end", on_click=put,
+                      args=("au_end", f), **STRETCH)
         c1.button("✂️ Clip start", key="vw_clip_lo", on_click=clip_edge,
                   args=(0,), **STRETCH)
         c2.button("✂️ Clip end", key="vw_clip_hi", on_click=clip_edge,
@@ -10970,11 +11112,14 @@ def video_stage(path, details):
     fps = float(details["fps"])
     shape = (int(details["height"]), int(details["width"]))
     s["vw_frame"] = clamp_int(s.get("vw_frame", 0), 0, last)
-    if s.get("vs_mode") not in STAGE_MODES:
+    whole = s.get("afm_video_task", "outline") == "outline"
+    modes = [m for m in STAGE_MODES if not (whole and m == MENU_CORRECT)]
+    cell_steps = [m for m in CELL_ACTIONS if not (whole and m == CELL_FIDUCIALS)]
+    if s.get("vs_mode") not in modes:
         s["vs_mode"] = MENU_INSPECT
     if s.get("vs_view") not in VIEW_ACTIONS:
         s["vs_view"] = list(VIEW_ACTIONS)[0]
-    if s.get("vs_cell") not in CELL_ACTIONS:
+    if s.get("vs_cell") not in cell_steps:
         s["vs_cell"] = CELL_DETECT
     if s.get("vs_sph") not in SPH_PLACEMENTS:
         s["vs_sph"] = SPH_AUTO
@@ -10986,19 +11131,17 @@ def video_stage(path, details):
     with side:
         box_mode = st.container(border=True)
         menu = box_mode.radio(
-            "🖱️ **Click function**", STAGE_MODES, key="vs_mode",
-            captions=[STAGE_MENU_HELP[m] for m in STAGE_MODES],
+            "🖱️ **Click function**", modes, key="vs_mode",
+            captions=[("Detect or draw/edit the entire cell boundary." if whole and m == MENU_CELL else STAGE_MENU_HELP[m]) for m in modes],
             help="Everything is marked on this one image: choose what "
                  "the next click does.")
         if menu == MENU_VIEW:
             box_mode.radio("Action", list(VIEW_ACTIONS), key="vs_view",
                            horizontal=True)
         elif menu == MENU_CELL:
-            box_mode.radio("Step", list(CELL_ACTIONS), key="vs_cell",
-                           help="① finds the cell's boundary by itself; ② "
-                                "draws or corrects that boundary by hand; ③ "
-                                "places the four fiducial points the "
-                                "tracking follows.")
+            box_mode.radio("Step", cell_steps, key="vs_cell",
+                           help=("Detect the whole cell or draw/edit its boundary."
+                                 if whole else "Detect or draw a cell boundary, or place four fiducial points for legacy tracking."))
         elif menu == MENU_PROBE:
             box_mode.radio("Placement", SPH_PLACEMENTS, key="vs_sph",
                            horizontal=True,
@@ -11028,7 +11171,7 @@ def video_stage(path, details):
             elif mode == STAGE_MOVE:
                 st.caption("Each click re-centres the field of view on "
                            "that point at the same magnification.")
-        placed = motion_markers()
+        placed = [] if whole else motion_markers()
         stage_zoom_row(shape, centre=(tuple(np.mean(np.asarray(placed),
                                                     axis=0))
                                       if placed else None))
@@ -11057,7 +11200,7 @@ def video_stage(path, details):
                 clicked = video_panel.stage_image_click(painted, box, int(frame_no),
                                                         mode, video_signature())
             except Exception as exc:
-                st.warning(f"Image selection unavailable: {exc}. Use the rectangular search area in Automatic tracking.")
+                st.warning(f"Image selection unavailable: {exc}. Update video_panel.py AND cell_roi/index.html beside this app.py. After updating both files, select the cell outline and sphere again.")
                 st.image(painted, **STRETCH)
         else:
             st.image(painted, **STRETCH)
@@ -11075,8 +11218,9 @@ def video_stage(path, details):
                         value=None if "vs_show_sphere" in s else True)
             st.checkbox("Cell boundary contour", key="vs_show_contour",
                         value=None if "vs_show_contour" in s else True)
-            st.checkbox("Fiducial trajectories", key="mt_trails")
-            st.checkbox("Tracking regions (ROI rings)", key="mt_rings")
+            if not whole:
+                st.checkbox("Fiducial trajectories", key="mt_trails")
+                st.checkbox("Tracking regions (ROI rings)", key="mt_rings")
         stage_frame_actions(path, frame, int(frame_no), fps, last, painted)
 
 
@@ -11854,6 +11998,7 @@ def _od_pictures_plain(self, cells):
                     continue
                 found.append({
                     "name": item.get("name", ""), "kind": kind,
+                    "id": item.get("id", ""),
                     "thumb": "", "large": "",
                     "url": item.get("webUrl", ""),
                     "size": item.get("size", 0), "folder": folder})
@@ -13620,17 +13765,15 @@ def video_from_cell(cell, name, folder):
     s = st.session_state
     try:
         data = cell_store().cell_file(cell, name, folder)
-        destination = os.path.join(tempfile.gettempdir(),
-                                   f"afm_video_{onedrive_store.safe_name(name)}")
+        video_dir = tempfile.mkdtemp(prefix="afm_cell_video_")
+        destination = os.path.join(video_dir, f"afm_video_{onedrive_store.safe_name(name)}")
         with open(destination, "wb") as f:
             f.write(data)
-        s["video_path"], s["video_name"] = destination, name
-        s["video_track"] = None
-        s["video_saved_frame"] = s["video_saved_frame_index"] = None
-        try:
-            s["video_info"] = va.probe(destination)
-        except Exception:
-            s["video_info"] = None
+        motion_use_file(destination, name)
+        if rp is not None:
+            s["_afm_video_origin"] = rp.file_origin(destination, cell, name, folder, data=data)
+        else:
+            s.pop("_afm_video_origin", None)
         s["db_cell"] = str(cell)
         s["_app_toast"] = f"🎬 {name} of {cell}, open here."
         app_open_tab("🎬 Video: clip and analyze")
@@ -14446,7 +14589,7 @@ def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
             continue
         dashed = bool(trace.line.dash) and trace.line.dash != "solid"
         trace.line.width = line_w * (0.7 if dashed else 1.0)
-        if s.get("vq_connect"):
+        if s.get("vq_connect") and not _ignored.get("preserve_gaps"):
             trace.connectgaps = True
     fig.update_xaxes(linewidth=axis_w, tickwidth=axis_w)
     fig.update_yaxes(linewidth=axis_w, tickwidth=axis_w)
@@ -16532,6 +16675,87 @@ def auto_outline_panel(path, frame_index, circle=None):
     return points if len(points) >= 3 else None
 
 
+def afm_mac_selected():
+    return st.session_state.get("_afm_processor") == "Mac worker"
+
+
+AFM_CELL_TRACKING_UPDATE = (
+    "Upload the complete Cell Tracking update to GitHub. Reboot Streamlit and restart Start_AFM_GitHub_Worker.command on your Mac."
+)
+
+
+def afm_cell_tracking_relay_ready():
+    return (rp is not None
+            and getattr(rp, "CELL_TRACKING_RELAY_VERSION", 0) == 3
+            and "outline" in getattr(rp, "SUPPORTED_TASKS", ())
+            and not AFM_RELAY_REPORT.get("error"))
+
+
+def afm_submit_mac(kind, path, signature, settings, live_preview=False, tracking_mode="detailed", quick_fps=20., after_id=None, priority=False):
+    if kind == "outline" and not afm_cell_tracking_relay_ready():
+        raise RuntimeError("Cell Tracking is unavailable: " + afm_relay_problem())
+    if rp is None:
+        raise RuntimeError("Upload remote_processing.py beside app.py and reboot.")
+    store = cell_store()
+    if store is None:
+        raise RuntimeError("Connect OneDrive before using the Mac worker.")
+    origin = rp.origin_for(path, st.session_state.get("_afm_video_origin"))
+    try:
+        if kind == "outline":
+            return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature, live_preview=live_preview, tracking_mode=tracking_mode, quick_fps=quick_fps, after_id=after_id, priority=priority)
+        return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
+    except ValueError as exc:
+        if kind == "outline" and "Unknown processing task" in str(exc):
+            raise RuntimeError("The website has an older Cell Tracking request manager. " + AFM_CELL_TRACKING_UPDATE) from exc
+        raise
+
+
+def afm_recovered_source_matches(job, path):
+    if getattr(job, "signature", "local") is not None or rp is None:
+        return False
+    try:
+        return job.source == rp.origin_for(path, st.session_state.get("_afm_video_origin"))
+    except Exception:
+        return False
+
+
+def afm_collect_tracking(signature):
+    """Poll and collect the Mac's four-marker analysis in the normal panel."""
+    s = st.session_state
+    job = s.get("_background_tracking_job")
+    if job is None:
+        return
+    status, done, total, elapsed, eta, error = job.snapshot()
+    st.caption(f"Mac tracking · {status} · {_duration(elapsed)} elapsed · {job.id[:8]}")
+    if total:
+        st.progress(min(1.0, done/max(1,total)), text=f"{done:,} / {total:,} frames")
+    if error:
+        st.warning(error)
+    if status in ("Failed", "Cancelled"):
+        if st.button("Clear tracking job and retry", key="afm_clear_tracking"):
+            s.pop("_background_tracking_job", None)
+            st.rerun()
+    elif status == "Completed":
+        recovered = afm_recovered_source_matches(job, s.get("video_path"))
+        if recovered:
+            st.info("Recovered results use the original job's settings, not the current selection. Check scale before saving.")
+        if job.signature != signature and not recovered:
+            st.warning("Return to the original video, selected points, range and settings to collect this result.")
+        elif st.button("Collect Mac tracking result", key="afm_collect_tracking", type="primary", **STRETCH):
+            try:
+                found = job.result
+                if not isinstance(found, dict) or "points" not in found or "frames" not in found:
+                    raise ValueError("The Mac did not return a valid tracking result.")
+                s["mt_result"] = found
+                s["mt_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
+                s.pop("mt_cedit", None)
+                s.pop("_background_tracking_job", None)
+                s["_app_toast"] = "✅ Mac tracking complete. Review and save your plots normally."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
+
+
 def auto_panel(path, details, run_slot=None):
     """The 🤖 sub-tab: choose a range, press go, read the result."""
     if aa is None or AUTO_ERROR:
@@ -16705,19 +16929,27 @@ def auto_panel(path, details, run_slot=None):
 
     job = st.session_state.get("_background_auto_job")
     launch = run_slot if run_slot is not None else st
+    launch.caption("Processing on the Mac via OneDrive" if afm_mac_selected()
+                   else "Processing on this Streamlit server")
     if launch.button("▶️ Run Automatic Analysis", key="au_go",
-                     type="primary", disabled=job is not None, **STRETCH):
+                     type="primary", disabled=job is not None or st.session_state.get("_background_tracking_job") is not None, **STRETCH):
         try:
-            st.session_state["_background_auto_job"] = AnalysisJob(
-                aa.AutoCellAnalysis.analyze, path, signature,
-                dict(start_frame=int(start), end_frame=int(end),
+            settings = dict(start_frame=int(start), end_frame=int(end),
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
                      hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
-                     under_probe=under), os.path.basename(path))
+                     under_probe=under)
+            st.session_state["_background_auto_job"] = (
+                afm_submit_mac("automatic", path, signature, settings)
+                if afm_mac_selected() else AnalysisJob(
+                    aa.AutoCellAnalysis.analyze, path, signature, settings,
+                    os.path.basename(path)))
             st.rerun()
         except Exception as exc:
             st.error(str(exc))
     job = st.session_state.get("_background_auto_job")
+    if getattr(job, "kind", None) == "outline":
+        st.info("Cell Tracking is in progress. Open Cell Tracking to view its results.")
+        return
     if job is not None:
         status, done, total, elapsed, eta, error = job.snapshot()
         st.caption(f"Background analysis: {status} · {_duration(elapsed)} elapsed. "
@@ -16729,19 +16961,28 @@ def auto_panel(path, details, run_slot=None):
                 st.session_state.pop("_background_auto_job", None)
                 st.rerun()
         elif status == "Completed":
-            if job.signature != signature:
+            recovered = afm_recovered_source_matches(job, path)
+            if recovered:
+                st.info("Recovered results use the original job's settings, not the current selection.")
+            if job.signature != signature and not recovered:
                 st.warning("Return to the original video, range and settings to collect this result.")
             elif st.button("Collect completed analysis", key="au_collect", type="primary"):
-                res = job.result
+                try:
+                    res = job.result
+                    if not isinstance(res, dict) or "length_pct" not in res:
+                        raise ValueError("No valid automatic analysis result was returned.")
+                except Exception as exc:
+                    st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
+                    return
                 res["video_path"] = path
-                if res is not None and um_per_px:
+                if um_per_px and not recovered:
                     res["scale_source"] = {
                         "sphere": f"probe sphere, {probe_um:g} µm wide",
                         "tracking": "the corner-tracking setting",
                         "typed": "typed in",
                     }.get(source, res["scale_source"])
                 st.session_state["au_result"] = res
-                st.session_state["au_signature"] = signature
+                st.session_state["au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
                 st.session_state.pop("_background_auto_job", None)
                 st.rerun()
 
@@ -16754,6 +16995,477 @@ def auto_panel(path, details, run_slot=None):
                        icon="⚠️")
         auto_results_panel(res)
 
+
+
+
+def outline_results_panel(res):
+    """Primary research plots; measured motion and model estimates separate."""
+    s = st.session_state
+    status = np.asarray(res["status"], dtype=int)
+    ok, estimated = status == 1, status == 2
+    scale = float(res["um_per_px"])
+    lengths = np.asarray(res["length_px"], dtype=float)*scale
+    t = np.asarray(res["t"], dtype=float)
+    shortening = np.asarray(res["shortening_pct"], dtype=float)
+    est = np.asarray(res["estimated_shortening_pct"], dtype=float)
+    first = int(res["reference_index"])
+    cols = st.columns(4)
+    cols[0].metric("Reference length (µm)", f"{res['reference_length_px']*scale:.2f}" if first>=0 else "—")
+    cols[1].metric("Peak shortening (%)", f"{np.nanmax(shortening):.2f}" if np.isfinite(shortening).any() else "—")
+    cols[2].metric("Measured frames", f"{100*ok.mean():.1f}%")
+    cols[3].metric("Estimated frames", f"{100*estimated.mean():.1f}%")
+    st.caption(f"Sphere: {res['probe_diameter_um']:g} µm / {2*res['sphere_radius_px']:.2f} px = {scale:.5f} µm/px. "
+               + (f"Normalised to frame {int(res['frames'][first])} (choose a relaxed reference)." if first>=0
+                  else "No directly measured reference length; percentage shortening is unavailable."))
+    if first>0:
+        st.warning("The selected first frame could not be measured reliably. The first directly measured frame is the baseline; verify that it is relaxed before using the percentage values.")
+    st.caption("Whole-cell longitudinal shortening is a proxy for sarcomere shortening; it does not measure individual sarcomere spacing. Orange estimates are excluded from measured shortening and speed.")
+
+    previews = np.asarray(res.get("preview_frames", []), dtype=int)
+    if len(previews):
+        st.markdown("**Review the moving outline**")
+        if s.get("ot_preview") not in previews:
+            s["ot_preview"] = int(previews[0])
+        at = (int(st.select_slider("Preview frame", options=previews.tolist(), key="ot_preview"))
+              if len(previews)>1 else int(previews[0]))
+        shot = motion_frame(s["video_path"], video_signature(), at)
+        if shot is not None:
+            h, w = shot.shape[:2]
+            painted = outline_paint_view(shot, (0,0,w,h), 1., res, at)
+            row = at-int(res["start_frame"])
+            p = np.asarray(res["probe_xy"][row], float)
+            if np.isfinite(p).all():
+                ct.cv2.circle(painted, tuple(np.rint(p).astype(int)),
+                              int(round(res["sphere_radius_px"])), (0,220,255), 2, ct.cv2.LINE_AA)
+            st.image(ct.cv2.cvtColor(painted,ct.cv2.COLOR_BGR2RGB),
+                     caption=({0:"Unavailable — no dependable outline",1:"Measured length",2:"Estimated length — hidden or uncertain endpoint"}[status[row]]
+                              + " · Green: visible boundary; orange dashed: reconstruction; cyan: longitudinal axis; yellow: sphere."), **STRETCH)
+        if len(previews)<len(status):
+            st.caption(f"Showing {len(previews):,} sampled overlays; every readable frame was processed.")
+
+    what=st.radio("Plot", ["Shortening (%)","Cell length (µm)","Shortening speed (µm/s)","Shortening rate (%/s)","Cell displacement (µm)"],
+                  horizontal=True,key="ot_plot")
+    fig=go.Figure()
+    if what=="Shortening (%)":
+        series=[(shortening,"Measured","#1767BB","solid"),(est,"Estimated","#D78824","dash")]
+    elif what=="Cell length (µm)":
+        series=[(np.where(ok,lengths,np.nan),"Measured","#1767BB","solid"),
+                (np.where(estimated,lengths,np.nan),"Estimated","#D78824","dash")]
+    elif what in ("Shortening speed (µm/s)","Shortening rate (%/s)"):
+        from outline_tracking import speed_with_window
+        window=int(st.slider("Speed smoothing (frames; 1 = raw)",1,15,1,step=2,key="ot_speed_smooth"))
+        vel, rate=speed_with_window(t,status,np.asarray(res["length_px"]),scale,res["reference_length_px"],window)
+        series=[(vel if what=="Shortening speed (µm/s)" else rate,
+                 "Measured (raw)" if window==1 else f"Measured ({window}-frame smoothing)","#1767BB","solid")]
+        st.caption("Optional smoothing uses only contiguous directly measured frames. The exported CSV always contains the raw derivative.")
+    else:
+        c=np.asarray(res["center_xy"],float)
+        axes=np.asarray(res["axis_xy"],float)
+        # Displacement relative to the first observable object center.
+        valid=np.isfinite(c).all(axis=1)
+        displacement=np.full(len(c),np.nan)
+        if valid.any():
+            displacement[valid]=np.linalg.norm(c[valid]-c[np.flatnonzero(valid)[0]],axis=1)*scale
+        series=[(np.where(ok,displacement,np.nan),"Measured-length frame","#1767BB","solid"),
+                (np.where(estimated,displacement,np.nan),"Estimated-length frame","#D78824","dash")]
+    for y,label,color,dash in series:
+        fig.add_trace(go.Scatter(x=t,y=np.asarray(y,float),name=label,mode="lines+markers" if dash=="dash" else "lines",
+                                  line=dict(color=color,dash=dash),marker=dict(size=3),connectgaps=False))
+    fig.update_layout(xaxis_title="Video time (s)",yaxis_title=what,template="plotly_white",
+                      height=410,legend=dict(orientation="h",y=1.1),hovermode="x unified")
+    fig.add_hline(y=0,line_color="#C7CED6",line_dash="dot") if "Shortening" in what else None
+    stem=frames_stem(res["start_frame"],res["end_frame"],res["fps"])+"_outline"
+    s["_chart_stats"]=None
+    video_chart(fig,key="whole_outline_"+what,stem=stem,preserve_gaps=True)
+    st.caption("Positive shortening means the cell became shorter. Positive speed means shortening, negative speed means relaxation. Gaps are never interpolated for measurements or differentiated.")
+    if not st.toggle("Prepare CSV and save analysis to cell",key="ot_export",value=False):
+        return
+    if s.get("_ot_exports") is None:
+        # Keep the compatible length-change sign for the Force and motion
+        # workspace; the new researcher-facing trace has positive shortening.
+        table=pd.DataFrame({
+            "frame":res["frames"],"t_s":t,"measurable":ok.astype(int),
+            "quality":np.array(["unavailable","measured","estimated"])[status],
+            "length_pct":-shortening,"shortening_pct":shortening,
+            "estimated_shortening_pct":est,"length_um":np.where(ok,lengths,np.nan),
+            "estimated_length_um":np.where(estimated,lengths,np.nan),
+            "shortening_speed_um_s":res["shortening_speed_um_s"],
+            "shortening_rate_pct_s":res["shortening_rate_pct_s"],
+            "center_x_px":res["center_xy"][:,0],"center_y_px":res["center_xy"][:,1],
+            "width_um":np.where(ok & (res["occluded_fraction"]==0),res["width_px"]*scale,np.nan),
+            "area_um2":np.where(ok & (res["occluded_fraction"]==0),res["area_px"]*scale**2,np.nan),
+            "estimated_width_um":np.where((status>0) & (estimated | (res["occluded_fraction"]>0)),res["width_px"]*scale,np.nan),
+            "estimated_area_um2":np.where((status>0) & (estimated | (res["occluded_fraction"]>0)),res["area_px"]*scale**2,np.nan),
+            "occluded_fraction":res["occluded_fraction"],"outline_match":res["confidence"],
+            "sphere_x_px":res["probe_xy"][:,0],"sphere_y_px":res["probe_xy"][:,1],
+            "sphere_position_observed":res["probe_reliable"].astype(int)})
+        buffer=io.BytesIO()
+        np.savez_compressed(buffer,frames=res["preview_frames"],xy_px=res["preview_xy"],
+                            hidden=res["preview_hidden"],reference_outline=res["reference_outline"])
+        s["_ot_exports"]=(table.to_csv(index=False),buffer.getvalue())
+    csv, outlines=s["_ot_exports"]
+    st.download_button("💾 Download shortening and motion CSV",csv,file_name=stem+"_timeseries.csv",
+                       mime="text/csv",key="ot_csv",**STRETCH)
+    st.download_button("💾 Download sampled outline coordinates",outlines,file_name=stem+"_outlines.npz",
+                       mime="application/octet-stream",key="ot_npz",**STRETCH)
+    summary=pd.DataFrame([
+        ("Reference length",res["reference_length_px"]*scale,"µm"),
+        ("Peak measured shortening",float(np.nanmax(shortening)) if np.isfinite(shortening).any() else None,"%"),
+        ("Measured frames",int(ok.sum()),"frames"),
+        ("Estimated frames",int(estimated.sum()),"frames"),
+        ("Unavailable frames",int((status==0).sum()),"frames"),
+        ("Sphere diameter",res["probe_diameter_um"],"µm"),
+        ("Spatial calibration",scale,"µm/px")],columns=["What","Value","Unit"])
+    origin=s.get("_afm_video_origin") or {}
+    if origin.get("cell"):
+        st.caption(f"Source cell: {origin['cell']} · {origin.get('name','video')}. Verify the destination before saving.")
+        if "otkeep_cell" not in s:
+            s["otkeep_cell"]=origin["cell"]
+    db_data_box("otkeep_","ot_save",f"Video analysis · Cell Tracking · {stem}",
+                "Cell Tracking",summary,
+                record={"method":res["method"],"video":stem,"scale_um_per_px":scale,
+                        "sphere_diameter_um":res["probe_diameter_um"],
+                        "measured_frames":int(ok.sum()),"estimated_frames":int(estimated.sum()),
+                        "reference_frame":int(res["frames"][first]) if first>=0 else None},
+                extra_files={"timeseries.csv":csv,"outline_samples.npz":outlines},
+                said="Whole-cell outline measurements. Estimated lengths are not direct measurements; the saved length_pct is the signed length change for Force and motion.",
+                button_text="Save Cell Tracking")
+
+
+def afm_outline_queue():
+    s=st.session_state
+    if not isinstance(s.get("_afm_outline_jobs"),dict):
+        s["_afm_outline_jobs"]={}
+    queue=s["_afm_outline_jobs"]
+    # Prior remote outline jobs use the old single-job slot. Only migrate
+    # remote jobs; local and legacy analysis workflows keep their own slots.
+    old=s.get("_background_auto_job")
+    if getattr(old,"kind",None)=="outline" and hasattr(old,"id"):
+        if not hasattr(old,"tracking_mode"):
+            old.tracking_mode="detailed"
+            old.after_id=None
+            old.quick_fps=None
+            old.settings=None
+        queue.setdefault(old.id,old)
+        s.pop("_background_auto_job",None)
+    return queue
+
+
+def afm_job_label(job):
+    cell=str((getattr(job,"source",None) or {}).get("cell",""))
+    mode="Quick" if getattr(job,"tracking_mode","detailed")=="quick" else "Detailed"
+    return f"{mode} · {cell} · {str(job.label)[:65]} · {job.id[:8]}"
+
+
+def afm_cached_state(job):
+    return getattr(job,"_state",{}).get("state","Queued")
+
+
+def afm_job_matches_video(job,path):
+    if rp is None:
+        return False
+    try:
+        return job.source==rp.origin_for(path,st.session_state.get("_afm_video_origin"))
+    except Exception:
+        return False
+
+
+def afm_quick_results_panel(res):
+    """Sparse observations only. Never write into ot_result or final fusion."""
+    st.markdown("#### Quick Analysis — preliminary")
+    st.warning("Sampled observations, not a full-resolution contraction measurement. Fast peaks may be missed. Use Detailed Analysis for research-grade shortening and speed.")
+    status=np.asarray(res["status"])
+    vals=np.asarray(res["shortening_pct"],float)
+    est=np.asarray(res["estimated_shortening_pct"],float)
+    speed=np.asarray(res["shortening_speed_um_s"],float)
+    t=np.asarray(res["t"],float)
+    scale=float(res["um_per_px"])
+    c=st.columns(3)
+    c[0].metric("Sampled peak shortening (%)", f"{np.nanmax(vals):.2f}" if np.isfinite(vals).any() else "—")
+    c[1].metric("Measured samples", f"{100*np.mean(status==1):.1f}%")
+    c[2].metric("Sample rate", f"{res['effective_sample_fps']:.1f} fps")
+    st.caption(f"{len(status):,} samples from {res['source_frame_count']:,} source frames · stride {res['frame_step']} · sphere {res['probe_diameter_um']:g} µm")
+    what=st.radio("Quick trace",["Shortening (%)","Approximate speed (µm/s)"],horizontal=True,key="ot_quick_plot")
+    # Keep browser payload small and avoid false lines across missing frames.
+    ix=np.linspace(0,len(t)-1,min(3000,len(t)),dtype=int)
+    fig=go.Figure()
+    if what=="Shortening (%)":
+        traces=[("Measured samples",vals,"#1767BB"),("Estimated samples",est,"#D78824")]
+    else:
+        traces=[("Approximate sampled speed",speed,"#1767BB")]
+    for label,y,color in traces:
+        fig.add_trace(go.Scatter(x=t[ix],y=y[ix],mode="markers",name=label,marker=dict(size=3,color=color),connectgaps=False))
+    fig.update_layout(height=320,template="plotly_white",xaxis_title="Video time (s)",yaxis_title=what,
+                      legend=dict(orientation="h",y=1.1),margin=dict(l=0,r=0,t=25,b=10))
+    st.plotly_chart(fig,key="afm_quick_result_chart",**STRETCH)
+    if len(ix)<len(t):
+        st.caption(f"Showing {len(ix):,} plot samples; all quick observations remain in the preliminary CSV.")
+    if st.toggle("Prepare preliminary CSV / save separately", key="ot_quick_export",value=False):
+        table=pd.DataFrame({"source_frame":res["frames"],"t_s":t,"quality":np.array(["unavailable","measured","estimated"])[status],
+                            "sampled_shortening_pct":vals,"estimated_shortening_pct":est,
+                            "approximate_speed_um_s":speed,
+                            "sampled_length_um":np.where(status==1,np.asarray(res["length_px"])*scale,np.nan)})
+        csv=table.to_csv(index=False)
+        stem=frames_stem(res["start_frame"],res["end_frame"],res["fps"])
+        st.download_button("Download preliminary CSV",csv,file_name=stem+"_PRELIMINARY.csv",mime="text/csv",key="ot_quick_csv",**STRETCH)
+        summary=pd.DataFrame([("Sampled frames",len(status)),("Source frames",res["source_frame_count"]),
+                              ("Sample rate (fps)",res["effective_sample_fps"]),("Frame stride",res["frame_step"]),
+                              ("Sampled peak shortening (%)",float(np.nanmax(vals)) if np.isfinite(vals).any() else None)],
+                             columns=["What","Value"])
+        origin=st.session_state.get("_afm_video_origin") or {}
+        if origin.get("cell") and "otquickkeep_cell" not in st.session_state:
+            st.session_state["otquickkeep_cell"]=origin["cell"]
+        db_data_box("otquickkeep_","otquick_save",f"Preliminary Cell Tracking · {stem}",
+                    "Preliminary sampled Cell Tracking",summary,
+                    record={"method":res["method"],"preliminary":True,"frame_step":res["frame_step"],"effective_sample_fps":res["effective_sample_fps"]},
+                    extra_files={"preliminary_timeseries.csv":csv},
+                    said="Sampled preliminary measurements. Not full-resolution video analysis; do not use for final force/motion fusion or peak speed.",
+                    button_text="Save Preliminary Results")
+
+
+def afm_collect_outline_job(job,path,signature,ot):
+    """Validate the source before any result enters the displayed cell."""
+    if not afm_job_matches_video(job,path):
+        raise RuntimeError("Open the exact original OneDrive video before viewing this job.")
+    res=job.result
+    quick=getattr(job,"tracking_mode","detailed")=="quick"
+    expected=ot.QUICK_METHOD if quick else ot.METHOD
+    if not isinstance(res,dict) or res.get("method")!=expected or "preview_xy" not in res:
+        raise ValueError("The worker did not return the expected Cell Tracking result.")
+    s=st.session_state
+    if quick:
+        if res.get("preliminary") is not True:
+            raise ValueError("Missing preliminary-result identification.")
+        s["ot_quick_result"]=res
+        s["ot_quick_video"]=(path,video_signature())
+        s["ot_quick_signature"]=signature if job.signature==signature else "Original queued settings"
+        s.pop("otquickkeep_cell",None)
+    else:
+        if res.get("preliminary") is True:
+            raise ValueError("Sampled results cannot be used as detailed Cell Tracking.")
+        s["ot_result"]=res
+        s["ot_signature"]=signature if job.signature==signature else "Original queued settings"
+        s["ot_video"]=(path,video_signature())
+        for key in ("_ot_exports","ot_preview","otkeep_cell"):
+            s.pop(key,None)
+    # Saved output is still recoverable by queue ID on OneDrive.
+    afm_outline_queue().pop(job.id,None)
+    s["_afm_queue_focus_next"]=None
+
+
+def afm_remote_outline_controls(path, signature, settings, valid, ot, source_fps=None):
+    s=st.session_state
+    queue=afm_outline_queue()
+    if s.get("_afm_queue_submit_notice"):
+        st.warning(s.pop("_afm_queue_submit_notice"))
+    plan=st.radio("Analysis mode",["Quick + detailed","Quick only","Detailed only"],horizontal=True,key="ot_analysis_mode",
+                  help="Quick samples frames for preliminary results. Detailed tracks every frame. A paired detailed job waits until its quick job finishes.")
+    quick_fps=20.
+    if plan!="Detailed only":
+        quick_fps=float(st.select_slider("Quick sample rate (target fps)",options=[5,10,15,20,30,40,60],value=20,key="ot_quick_fps"))
+        if source_fps is not None and np.isfinite(source_fps) and source_fps>0:
+            span=int(settings["end_frame"])-int(settings["start_frame"])
+            step=max(1,int(math.ceil(source_fps/quick_fps)))
+            n=(span//step)+1+int(span%step!=0)
+            st.caption(f"Quick: about {n:,} of {span+1:,} source frames (metadata {source_fps:.1f} fps; stride {step}).")
+    live=st.checkbox("Live preview in Analysis Manager",value=True,key="ot_live_preview")
+    priority=False
+    if plan!="Quick only":
+        priority=st.checkbox("Prioritize this detailed job",value=False,key="ot_priority",help="Quick jobs always have priority. This places an eligible detailed job ahead of normal detailed jobs.")
+    current=[j for j in queue.values() if afm_job_matches_video(j,path)]
+    if st.button("▶️ Start Cell Tracking",key="ot_run",type="primary",disabled=not valid or len(queue)>=40,**STRETCH):
+        submitted=[]
+        try:
+            # Reuse active tasks for these exact settings; partial pair
+            # submission can be resumed without duplicating its quick pass.
+            same=[j for j in current if getattr(j,"settings",None)==rp._plain(settings) and afm_cached_state(j) not in rp.TERMINAL]
+            q=next((j for j in same if j.tracking_mode=="quick" and j.quick_fps==quick_fps),None)
+            full=next((j for j in same if j.tracking_mode=="detailed"),None)
+            if plan!="Detailed only" and q is None:
+                q=afm_submit_mac("outline",path,signature,settings,live_preview=live,tracking_mode="quick",quick_fps=quick_fps)
+                queue[q.id]=q;submitted.append(q)
+            if plan!="Quick only" and full is None:
+                full=afm_submit_mac("outline",path,signature,settings,live_preview=live,tracking_mode="detailed",
+                                    after_id=q.id if q is not None and plan=="Quick + detailed" else None,priority=priority)
+                queue[full.id]=full;submitted.append(full)
+            if not submitted:
+                st.info("Matching analysis is already in your queue.")
+            else:
+                focus=q if plan!="Detailed only" and q is not None else full
+                s["_afm_queue_focus_next"]=focus.id
+                s["_afm_current_job_focus_next"]=focus.id
+                st.rerun()
+        except Exception as exc:
+            if submitted:
+                s["_afm_queue_submit_notice"]=f"Some work was queued successfully. Remaining submission failed: {exc}. Choose the remaining mode and retry."
+                s["_afm_queue_focus_next"]=submitted[0].id
+                s["_afm_current_job_focus_next"]=submitted[0].id
+                st.rerun()
+            else:
+                st.error(f"Could not start Cell Tracking: {exc}")
+    if len(queue)>=40:
+        st.caption("Remove finished jobs from Analysis Manager to free monitor space.")
+    if current:
+        ids=[j.id for j in current]
+        desired=s.pop("_afm_current_job_focus_next",None)
+        if desired in ids:
+            s["_afm_current_job_focus"]=desired
+        elif s.get("_afm_current_job_focus") not in ids:
+            s["_afm_current_job_focus"]=ids[0]
+        jid=st.selectbox("Jobs for this video",ids,format_func=lambda k:afm_job_label(queue[k]),key="_afm_current_job_focus")
+        job=queue[jid]
+        state,done,total,elapsed,eta,error=job.snapshot()
+        st.caption(f"{job.tracking_mode.title()} · {state} · {_duration(elapsed)} elapsed")
+        if total:
+            st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} {'samples' if job.tracking_mode=='quick' else 'frames'}")
+        if error:
+            st.warning(error)
+        if state=="Completed":
+            if job.signature!=signature:
+                st.info("Results use the settings from the original queued job.")
+            if st.button("View Quick Results" if job.tracking_mode=="quick" else "View Tracking Results",key="ot_remote_collect",type="primary",**STRETCH):
+                try:
+                    afm_collect_outline_job(job,path,signature,ot)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not load results: {exc}")
+        elif state in ("Failed","Cancelled"):
+            if st.button("Remove finished job",key="ot_remote_remove"):
+                queue.pop(jid,None);st.rerun()
+        else:
+            st.caption("You can open another cell and queue its video while this job runs.")
+
+
+def outline_tracking_panel(path, details):
+    """One selected cell, one sphere calibration, one background job."""
+    s=st.session_state
+    try:
+        import outline_tracking as ot
+    except Exception as exc:
+        st.error(f"Cell Tracking is unavailable: {exc}. Upload outline_tracking.py beside app.py.")
+        return
+    st.markdown("### Cell Tracking")
+    relay_ready = not afm_mac_selected() or afm_cell_tracking_relay_ready()
+    if not relay_ready:
+        st.warning("Cell Tracking is unavailable: " + afm_relay_problem())
+    st.caption("Select the relaxed cell's entire boundary, including the part beneath the sphere where known. The contour follows the cell as an object; no four fiducial points are needed.")
+    outline=s.get("au_outline") or []
+    circle=sphere_circle()
+    last=int(details["frame_count"])-1
+    valid_outline=(len(outline)>=3 and s.get("_afm_outline_video",(path,video_signature()))==(path,video_signature()))
+    start=int(clamp_int(s.get("_afm_outline_frame",s.get("vw_frame",0)) if valid_outline else s.get("vw_frame",0),0,last))
+    def edit_outline():
+        s.update({"vs_mode":MENU_CELL,"vs_cell":CELL_DETECT,"vw_frame":start})
+    def edit_sphere():
+        s.update({"vs_mode":MENU_PROBE,"vw_frame":start})
+    b1,b2=st.columns(2)
+    b1.button("1 · Select / edit cell outline",key="ot_define",on_click=edit_outline,**STRETCH)
+    b2.button("2 · Mark probe sphere",key="ot_calibrate",on_click=edit_sphere,**STRETCH)
+    st.caption(f"Reference frame: {start} · " + (f"{len(outline)} outline vertices" if valid_outline else "No cell outline selected"))
+    if s.get("vs_mode") != MENU_PROBE:
+        st.number_input("Sphere diameter (µm)",0.1,1000.0,step=1.0,key="sp_um")
+    d=float(s.get("sp_um",30.0) or 30.0)
+    circle_on_reference=(circle is not None and int(s.get("sp_frame",start))==start
+                         and not (s.get("vs_sph")==SPH_MANUAL and s.get("_sp_manual_next")=="edge"))
+    if circle_on_reference:
+        st.success(f"Sphere diameter {d:g} µm · fitted diameter {2*circle[2]:.1f} px · {d/(2*circle[2]):.5f} µm/px")
+        st.caption("30 µm is the default for your 100× videos. Adjust the sphere diameter to the known value under Scale calibration.")
+    else:
+        st.info("Mark or re-mark the sphere on the same reference frame as the cell outline. Verify its circle and physical diameter.")
+    stored_end=s.get("ot_end",last)
+    end=int(clamp_int(stored_end,start,last))
+    if s.get("ot_end")!=end:
+        s["ot_end"]=end
+    if last>start:
+        end=int(st.slider("Track through frame",start,last,key="ot_end"))
+    st.caption(f"{end-start+1:,} frames · {(end-start)/float(details['fps']):.2f} s · " +
+               ("Mac worker via OneDrive" if afm_mac_selected() else "Streamlit server"))
+    signature=repr((ot.METHOD,path,video_signature(),start,end,outline,circle,d))
+    if afm_mac_selected():
+        afm_remote_outline_controls(path,signature,dict(start_frame=start,end_frame=end,cell_outline=outline,
+                                    probe_circle=circle,probe_diameter_um=d),
+                                    relay_ready and valid_outline and circle_on_reference and end>start,ot,float(details["fps"]))
+        quick=s.get("ot_quick_result")
+        detailed=s.get("ot_result")
+        has_quick=quick is not None and s.get("ot_quick_video")==(path,video_signature())
+        has_full=detailed is not None and s.get("ot_video")==(path,video_signature())
+        view="Detailed" if has_full else "Quick"
+        if has_quick and has_full:
+            view=st.radio("Results to display",["Detailed","Quick"],horizontal=True,key="ot_result_view")
+        if has_quick and view=="Quick":
+            if s.get("ot_quick_signature")!=signature:
+                st.caption("Preliminary results reflect the original queued settings.")
+            afm_quick_results_panel(quick)
+        elif has_full:
+            if s.get("ot_signature")!=signature:
+                st.warning("These results reflect the original queued settings.")
+            outline_results_panel(detailed)
+        return
+    job=s.get("_background_auto_job")
+    busy=job is not None or s.get("_background_tracking_job") is not None
+    live_preview=False
+    if afm_mac_selected():
+        live_preview=st.checkbox("Live preview in Analysis Manager", value=True, key="ot_live_preview",
+                                 disabled=busy, help="A small annotated frame and recent shortening/speed values ride along in the existing Mac progress status. Uncheck for progress only.")
+    if st.button("▶️ Start Cell Tracking",key="ot_run",type="primary",
+                 disabled=busy or not relay_ready or not valid_outline or not circle_on_reference or end<=start,**STRETCH):
+        try:
+            settings=dict(start_frame=start,end_frame=end,cell_outline=outline,
+                          probe_circle=circle,probe_diameter_um=d)
+            if afm_mac_selected():
+                new_job=afm_submit_mac("outline",path,signature,settings,live_preview=live_preview)
+            else:
+                new_job=AnalysisJob(ot.analyze,path,signature,settings,os.path.basename(path))
+                new_job.kind="outline"
+            s["_background_auto_job"]=new_job
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not start Cell Tracking: {exc}")
+    if job is not None and getattr(job,"kind",None)=="outline":
+        state,done,total,elapsed,eta,error=job.snapshot()
+        st.caption(f"Cell Tracking · {state} · {_duration(elapsed)} elapsed")
+        if total:
+            st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} frames")
+        if error:
+            st.warning(error)
+        if state in ("Failed","Cancelled"):
+            if st.button("Clear job and retry",key="ot_retry"):
+                s.pop("_background_auto_job",None);st.rerun()
+        elif state=="Completed":
+            recovered=afm_recovered_source_matches(job,path)
+            same_source=False
+            if rp is not None and getattr(job,"source",None) is not None:
+                try:
+                    same_source=job.source==rp.origin_for(path,s.get("_afm_video_origin"))
+                except Exception:
+                    pass
+            if job.signature!=signature and not (recovered or same_source):
+                st.warning("Return to the original video, outline, sphere and frame range to view these results.")
+            else:
+                if (same_source or recovered) and job.signature!=signature:
+                    st.info("This is the exact original OneDrive video. The returned result uses the settings from the queued job, not the current controls.")
+            if (job.signature==signature or recovered or same_source) and st.button("View Tracking Results",key="ot_collect",type="primary",**STRETCH):
+                try:
+                    res=job.result
+                    if not isinstance(res,dict) or res.get("method")!=ot.METHOD or "preview_xy" not in res:
+                        raise ValueError("The worker did not return a valid outline result.")
+                    s["ot_result"]=res
+                    s["ot_signature"]=(signature if job.signature==signature else "Original queued settings")
+                    s["ot_video"]=(path,video_signature())
+                    s.pop("_ot_exports",None)
+                    s.pop("ot_preview",None)
+                    s.pop("otkeep_cell",None)
+                    s.pop("_background_auto_job",None)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not load tracking results: {exc}. Retry when OneDrive is available.")
+    elif busy:
+        st.info("Another video analysis is running. Collect or cancel it before starting this analysis.")
+    res=s.get("ot_result")
+    if res is not None and s.get("ot_video")==(path,video_signature()):
+        if s.get("ot_signature")!=signature:
+            st.warning("These are previous settings. Re-run after changing the outline, reference, scale or frame range.")
+        outline_results_panel(res)
 
 
 def mt_warn_on_probe(frame_bgr, seeds, radius, contrast=1.0):
@@ -16814,6 +17526,31 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
                 ct.gray_for_lk(frame_bgr, contrast), seeds)
         except Exception:
             pass
+    if afm_mac_selected():
+        if (st.session_state.get("_background_tracking_job") is not None or
+                st.session_state.get("_background_auto_job") is not None):
+            st.warning("Collect or discard the existing background job first.")
+            return False
+        radius = int(st.session_state.get("mt_radius", 15))
+        mt_warn_on_probe(frame_bgr, seeds, radius, contrast)
+        try:
+            settings = dict(seeds=seeds, markers=markers,
+                            start_frame=int(start_frame), end_frame=int(end_frame),
+                            area_anchored=bool(area_anchored),
+                            corrections={int(f): np.asarray(p, dtype=np.float64)
+                                         for f, p in corrections.items()},
+                            radius=radius, contrast=contrast,
+                            window_size=int(st.session_state.get("mt_window", 41)),
+                            gentle=bool(st.session_state.get("mt_gentle", True)),
+                            anchor=bool(st.session_state.get("mt_anchor", True)),
+                            axis_source=st.session_state.get("mt_seed_source", "Four existing markers"))
+            st.session_state["_background_tracking_job"] = afm_submit_mac(
+                "tracking", path, signature, settings)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not send tracking to the Mac: {exc}")
+        return False
+
     bar = _timed_progress(0.0, text="Tracking…")
     seen = {"at": 0.0}
 
@@ -25837,6 +26574,7 @@ def adopt_video(uploaded, widget_key):
     destination = os.path.join(tempfile.gettempdir(), f"afm_video_{uploaded.name}")
     save_upload(uploaded, destination)
     st.session_state["video_path"] = destination
+    st.session_state.pop("_afm_video_origin", None)
     st.session_state["video_name"] = uploaded.name
     st.session_state["video_track"] = None
     # A frame pinned from the previous video is not a frame of this one.
@@ -27083,38 +27821,256 @@ def onedrive_instructions():
 
 # ================================================================ sidebar ==
 
-def _analysis_manager_panel():
+def _afm_processor_panel():
     st.markdown("### Analysis Manager")
-    job = st.session_state.get("_background_auto_job")
+    s = st.session_state
+    if "_afm_processor" not in s:
+        try:
+            default = str(st.secrets.get("afm_worker", {}).get("default", "server")).lower()
+        except Exception:
+            default = "server"
+        s["_afm_processor"] = "Mac worker" if default == "mac" else "This app server"
+    st.radio("Video processing location", ["Mac worker", "This app server"],
+             key="_afm_processor", help="Mac worker sends Cell Tracking and other automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
+    if afm_mac_selected():
+        if not afm_cell_tracking_relay_ready():
+            st.warning("Cell Tracking is unavailable: " + afm_relay_problem())
+        st.caption("Mac must be awake and running Start_AFM_GitHub_Worker.command. Open videos from the cell's OneDrive files.")
+        if st.button("Check Mac worker", key="afm_check_mac_worker"):
+            try:
+                if not afm_cell_tracking_relay_ready():
+                    raise RuntimeError(afm_relay_problem())
+                store=cell_store()
+                if store is None:
+                    raise RuntimeError("Reconnect OneDrive before checking the Mac worker.")
+                s["_afm_website_engine"]=rp.engine_version()[:12]
+                s["_afm_worker_status"] = rp.Relay(store).heartbeat()
+            except Exception as exc:
+                s["_afm_worker_status"] = f"Cannot check worker: {exc}"
+        if s.get("_afm_worker_status"):
+            st.caption(s["_afm_worker_status"])
+        with st.expander("Deployment version"):
+            report=AFM_RELAY_REPORT
+            st.caption("Website deployment · exact source loader")
+            st.text(f"Required relay: {report['expected']}")
+            st.text(f"GitHub file relay: {report['disk'] if report['disk'] is not None else 'not found'}")
+            st.text(f"Loaded relay: {report['loaded'] if report['loaded'] is not None else 'not loaded'}")
+            if report.get("location"):
+                st.caption(f"Request manager {report['location']}")
+            if report.get("error"):
+                st.warning(report["error"])
+            elif rp is not None:
+                if s.get("_afm_website_engine"):
+                    st.text(f"Website engine: {s['_afm_website_engine']}")
+                else:
+                    st.caption("Click Check Mac worker to display the website engine fingerprint.")
+        with st.expander("Mac processing capacity"):
+            st.caption("Balanced = 1 job; Performance = up to 2; Overnight = up to 3. Additional jobs start only when the Mac memory check permits.")
+            st.code("AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command",language="bash")
+            st.caption("Change mode by stopping and restarting the Mac worker only after active jobs finish.")
+
+
+def _afm_live_tracking_panel(job):
+    """Render at most one small preview and one recent chart on request."""
+    if not getattr(job, "live_preview", False):
+        return
+    if not st.checkbox("Show live tracking preview", key="_afm_show_tracking_preview", value=False,
+                       help="Off keeps navigation light. Progress updates continue either way."):
+        return
+    try:
+        preview = job.preview()  # no separate OneDrive download
+        if not preview:
+            st.caption("Waiting for the first preview. Progress is still being recorded.")
+            return
+        state = {0:"Unavailable", 1:"Measured length", 2:"Estimated length"}.get(preview.get("measurement"), "Unknown")
+        age = max(0, time.time()-float(preview["sampled_at"]))
+        st.caption(f"Frame {int(preview['frame']):,} · {state} · updated {_duration(age)} ago")
+        if preview.get("jpeg"):
+            try:
+                import base64
+                from PIL import Image
+                if len(preview["jpeg"]) <= 4*((rp.PREVIEW_MAX_JPEG+2)//3):
+                    data=base64.b64decode(preview["jpeg"],validate=True)
+                    with Image.open(io.BytesIO(data)) as image:
+                        valid=(image.format=="JPEG" and 0<image.width<=480 and 0<image.height<=320)
+                    if valid and len(data)<=rp.PREVIEW_MAX_JPEG:
+                        st.image(data, **STRETCH)
+            except Exception:
+                pass
+        st.caption("Green: visible outline · orange: reconstructed boundary · yellow: observed sphere · gray: estimated sphere.")
+        quality=preview.get("match_score")
+        hidden=preview.get("occluded_fraction")
+        parts=[]
+        if quality is not None and np.isfinite(float(quality)):
+            parts.append(f"Outline match {float(quality):.2f}")
+        if hidden is not None and np.isfinite(float(hidden)):
+            parts.append(f"{100*float(hidden):.0f}% occluded")
+        if parts:
+            st.caption(" · ".join(parts))
+        if not preview.get("sphere_observed"):
+            st.caption("Sphere position not directly observed in this frame.")
+        which=st.radio("Recent trace", ["Shortening (%)","Speed (µm/s)"], horizontal=True,
+                       key="_afm_live_trace_type")
+        t=np.asarray(preview["time_s"],float)
+        if not len(t) or not np.isfinite(t).all():
+            return
+        fig=go.Figure()
+        if which=="Shortening (%)":
+            values=[("Measured", "measured_pct", "#1767BB", "lines+markers"),
+                    ("Estimated", "estimated_pct", "#D78824", "markers")]
+        else:
+            values=[("Measured speed","speed_um_s","#1767BB","lines+markers")]
+        for label,column,color,mode in values:
+            y=np.asarray(preview[column],float)
+            fig.add_trace(go.Scatter(x=t,y=y,mode=mode,name=label,
+                                     line=dict(color=color,width=1.5),marker=dict(size=3,color=color),
+                                     connectgaps=False))
+        fig.update_layout(height=210,margin=dict(l=0,r=4,t=8,b=0),template="plotly_white",
+                          xaxis_title="Video time (s)",yaxis_title=which,
+                          legend=dict(orientation="h",y=1.13),hovermode="x unified")
+        st.plotly_chart(fig, key="_afm_live_trace", config={"displayModeBar":False}, **STRETCH)
+        if getattr(job,"tracking_mode","detailed")=="quick":
+            st.caption("Recent sampled observations only. Live speed is withheld across skipped frames; the Quick result reports an approximate sampled speed.")
+        else:
+            st.caption("Recent 240 frames at most; preliminary nominal frame-time values. Final results use the validated time axis and all frames. Missing/estimated frames are excluded from measured speed.")
+    except Exception:
+        st.caption("Live preview temporarily unavailable. Tracking continues.")
+
+
+def _afm_queue_monitor():
+    s=st.session_state
+    queue=afm_outline_queue()
+    if not queue:
+        return
+    st.markdown("**Cell Tracking queue**")
+    ids=list(queue)
+    desired=s.pop("_afm_queue_focus_next",None)
+    if desired in ids:
+        s["_afm_queue_focus"]=desired
+    elif s.get("_afm_queue_focus") not in ids:
+        s["_afm_queue_focus"]=ids[0]
+    jid=st.selectbox("Monitor job",ids,
+                     format_func=lambda k:afm_job_label(queue[k]),
+                     key="_afm_queue_focus")
+    job=queue[jid]
+    state,done,total,elapsed,eta,error=job.snapshot()
+    st.caption(f"{state} · {_duration(elapsed)} elapsed · {job.id}")
+    if total:
+        st.progress(min(1.,done/max(1,total)),text=f"{done:,} / {total:,} {'samples' if job.tracking_mode=='quick' else 'frames'}")
+    if eta is not None:
+        st.caption(f"~{_duration(eta)} remaining; final calculations extra")
+    if state=="Queued" and getattr(job,"after_id",None):
+        st.caption(f"Paired detailed job waits for Quick Analysis {job.after_id[:8]}.")
+    if error:
+        st.warning(error)
+    timing=[f"{label} {_duration(float(job._state[key]))}" for key,label in (("input_s","Input"),("compute_s","Calculation"),("return_s","Return")) if job._state.get(key) is not None]
+    if timing:
+        st.caption(" · ".join(timing))
+    resources,rate=job.telemetry() if hasattr(job,"telemetry") else ({},None)
+    if isinstance(resources,dict) and resources:
+        st.caption(f"Mac · {str(resources.get('mode','')).title()} · {resources.get('active_jobs',0)} active / {resources.get('admitted_slots',1)} admitted slots")
+        bits=[]
+        if resources.get("cpu_pct") is not None:
+            bits.append(f"Worker CPU {resources['cpu_pct']:.0f}% of one core")
+        if resources.get("rss_mib") is not None:
+            bits.append(f"Worker RAM {resources['rss_mib']/1024:.2f} GB")
+        if resources.get("free_memory_pct") is not None:
+            bits.append(f"Memory pressure free {resources['free_memory_pct']}%")
+        if rate is not None:
+            bits.append(f"{rate:.1f} {'samples' if job.tracking_mode=='quick' else 'frames'}/s")
+        if bits:
+            st.caption(" · ".join(bits))
+    if state=="Processing":
+        _afm_live_tracking_panel(job)
+    if state in ("Completed","Failed","Cancelled"):
+        if state=="Completed":
+            st.caption("Open the original cell video and choose this job to view and save its results.")
+            if st.button("Refresh page to view results",key="afm_outline_refresh_result"):
+                s["_afm_current_job_focus_next"]=jid
+                st.rerun()
+        if st.button("Remove from monitor",key="afm_outline_remove"):
+            queue.pop(jid,None)
+            st.rerun()
+    else:
+        if st.button("Cancel selected job",key="afm_outline_cancel",disabled=job.cancel.is_set()):
+            try:
+                job.cancel.set()
+            except Exception as exc:
+                st.warning(str(exc))
+    with st.expander(f"Queue overview ({len(queue)} jobs)"):
+        st.caption("Select a job above to refresh its status. Other rows show their last observed status to keep OneDrive traffic low.")
+        st.dataframe(pd.DataFrame([{"Job":afm_job_label(j),"Last status":afm_cached_state(j),
+                                    "Progress":f"{getattr(j,'_state',{}).get('done',0):,} / {getattr(j,'_state',{}).get('total',0):,}"}
+                                   for j in queue.values()]),hide_index=True,**STRETCH)
+        st.download_button("Download queue IDs", "\n".join(f"{j.id}  {afm_job_label(j)}" for j in queue.values()),file_name="AFM_queue_IDs.txt",mime="text/plain",key="afm_export_queue_ids")
+    st.divider()
+
+
+def _afm_queue_recovery():
+    if not afm_mac_selected():
+        return
+    with st.expander("Recover previous Mac job"):
+        ident=st.text_input("Mac queue ID",key="afm_recover_id",help="Jobs persist in OneDrive. Reopen the exact original video before viewing results.")
+        if st.button("Recover job",key="afm_recover_go"):
+            try:
+                if rp is None or cell_store() is None:
+                    raise RuntimeError("Connect OneDrive and update the application.")
+                job=rp.Relay(cell_store()).recover(ident.strip())
+                s=st.session_state
+                if job.kind=="outline":
+                    afm_outline_queue()[job.id]=job
+                    s["_afm_queue_focus_next"]=job.id
+                else:
+                    k="_background_tracking_job" if job.kind=="tracking" else "_background_auto_job"
+                    if s.get(k) is not None:
+                        raise RuntimeError("Finish or dismiss the existing legacy job first.")
+                    s[k]=job
+                st.rerun()
+            except Exception as exc:
+                st.warning(str(exc))
+
+
+def _analysis_manager_panel():
+    s=st.session_state
+    _afm_queue_monitor()
+    _afm_queue_recovery()
+    key="_background_tracking_job" if s.get("_background_tracking_job") is not None else "_background_auto_job"
+    job=s.get(key)
     if job is None:
-        st.caption("No background automatic video analysis running.")
+        if not afm_outline_queue():
+            st.caption("No background video analysis running.")
         return
     status, done, total, elapsed, eta, error = job.snapshot()
     st.caption(f"{job.label} · {status} · {_duration(elapsed)} elapsed")
+    if hasattr(job, "id"):
+        st.caption(f"Mac queue ID: {job.id}")
     if total:
         st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} frames")
     if eta is not None:
         st.caption(f"~{_duration(eta)} remaining for frame processing; final calculations extra.")
     if error:
         st.error(error)
+    if status == "Processing" and getattr(job, "kind", None) == "outline" and hasattr(job, "id"):
+        _afm_live_tracking_panel(job)
     if status in ("Completed", "Failed", "Cancelled"):
         if status == "Completed":
-            st.caption("Return to Automatic analysis to collect and save your result.")
+            st.caption("Return to the original video and choose its analysis method (Cell Tracking, Automatic analysis, or Four markers) to view and save the result.")
+            if st.button("Refresh page to view results", key="_manager_refresh_result"):
+                st.rerun()
         if st.button("Discard job", key="_manager_discard"):
-            st.session_state.pop("_background_auto_job", None)
+            st.session_state.pop(key, None)
             st.rerun()
     else:
         if st.button("Request cancellation", key="_manager_cancel", disabled=job.cancel.is_set()):
-            job.cancel.set()
+            try:
+                job.cancel.set()
+            except Exception as exc:
+                st.warning(f"Cancellation was not sent: {exc}")
         if not hasattr(st, "fragment"):
             st.button("Refresh progress", key="_manager_refresh")
 
 
 with st.sidebar:
-    if hasattr(st, "fragment"):
-        st.fragment(run_every=2 if st.session_state.get("_background_auto_job") else None)(_analysis_manager_panel)()
-    else:
-        _analysis_manager_panel()
     st.markdown("### ⚙️ Settings")
     hint("These apply everywhere in the app.")
 
@@ -27831,6 +28787,23 @@ with head_right:
         st.button("🧹 Clear everything", type="primary",
                   key="app_new_cell_go", on_click=app_new_cell, **STRETCH)
     app_admin_box()
+    # The fitting sidebar is hidden on every other tab. Keep the processing
+    # controls in the global header so all researchers can select the worker
+    # and follow their jobs without leaving the current cell or analysis.
+    with st.popover("🖥️ Analysis Manager", **STRETCH,
+                    help="Choose where videos are processed and monitor jobs."):
+        _afm_processor_panel()
+        if hasattr(st, "fragment"):
+            _manager_job = st.session_state.get("_background_tracking_job") or st.session_state.get("_background_auto_job")
+            _manager_state = (getattr(_manager_job, "_state", {}).get("state") if hasattr(_manager_job, "id")
+                              else getattr(_manager_job, "status", None))
+            _manager_active = _manager_job is not None and _manager_state not in ("Completed", "Failed", "Cancelled")
+            _queue_active = any(afm_cached_state(j) not in ("Completed","Failed","Cancelled") for j in afm_outline_queue().values())
+            _manager_interval = (2 if _manager_active and not hasattr(_manager_job,"id") else 20
+                                 if _manager_active or _queue_active else None)
+            st.fragment(run_every=_manager_interval)(_analysis_manager_panel)()
+        else:
+            _analysis_manager_panel()
 if st.session_state.get("ui_compact", True):
     st.markdown(COMPACT_CSS, unsafe_allow_html=True)
 
@@ -31376,17 +32349,10 @@ with tab_motion:
     else:
         with st.popover("ℹ️ What this tab does"):
             st.markdown(
-                "Select the four corners of the cell and follow them through "
-                "the compression, or let the **automatic analysis** find the "
-                "probe and the cell by itself and list every contraction. Each "
-                "corner owns one small circular area, and on every frame that "
-                "area is found again by matching it, to a fraction of a pixel, "
-                "against how it looked on the first frame, so the corner cannot "
-                "creep off the spot that was picked. When the probe hides a "
-                "corner it is carried by the other three until its area is seen "
-                "again. What comes out is how fast each part of the cell moved, "
-                "how far, and what the quadrilateral they make does as the cell "
-                "is squashed.")
+                "Cell Tracking follows the selected object, measures "
+                "longitudinal shortening and speed, and separates measured from "
+                "estimated lengths when the sphere hides the cell. The previous "
+                "automatic analysis and four-fiducial tools are still available.")
 
         # ---- 1 · the video -------------------------------------------
         _loaded = st.session_state.get("video_name") or os.path.basename(
@@ -31432,13 +32398,14 @@ with tab_motion:
                     f"{ct.format_time(details['duration'])}")
 
         if not motion_ok or not details:
-            st.button("▶️ Run Automatic Analysis", key="au_no_video", disabled=True, **STRETCH)
-            st.button("▶️ Start Automatic Tracking", key="mt_no_video", disabled=True, **STRETCH)
+            st.button("▶️ Start Cell Tracking", key="ot_no_video", disabled=True, **STRETCH)
             st.info("Upload a video to begin.", icon="🎬")
         else:
-            auto_run_slot = st.container()
-            st.caption("Automatic analysis uses the range and scale settings below. Open Automatic analysis to review them and collect results.")
             video_facts_panel(motion_path)
+            task=st.radio("Video task", ["outline","legacy_auto","legacy_markers","clip"],
+                          format_func=lambda v: {"outline":"Cell Tracking","legacy_auto":"Automatic analysis (legacy)",
+                            "legacy_markers":"Four markers (legacy)","clip":"Clip video"}[v],
+                          horizontal=True,key="afm_video_task")
             last = int(details["frame_count"]) - 1
             fps = float(details["fps"])
 
@@ -31448,19 +32415,15 @@ with tab_motion:
             video_stage(motion_path, details)
             with st.expander("📈 Plot options (every plot on this tab)"):
                 video_plot_controls()
-            (motion_auto_tab, motion_track_tab, motion_clip_tab) = st.tabs(
-                ["🤖 Automatic analysis", "🎯 Automatic tracking",
-                 "✂️ Clip the video"])
-            with motion_clip_tab:
-                motion_clip_panel(motion_path, details)
-            with motion_auto_tab:
-                auto_panel(motion_path, details, run_slot=auto_run_slot)
-            with motion_track_tab:
-                st.subheader("Automatic tracking · four points on the cell")
-                st.caption(
-                    "Select a cell outline above or a rectangular search area here. "
-                    "Start Automatic Tracking finds the points and measures "
-                    "long-axis shortening (%) and shortening speed.")
+            if task == "outline":
+                outline_tracking_panel(motion_path,details)
+            elif task == "clip":
+                motion_clip_panel(motion_path,details)
+            elif task == "legacy_auto":
+                auto_panel(motion_path,details)
+            else:
+                st.subheader("Legacy four-marker tracking")
+                st.caption("This optional method tracks four fiducial points, not the entire cell boundary.")
                 if video_panel is None:
                     st.error(
                         "video_panel.py did not load, so automatic "
@@ -31482,6 +32445,7 @@ with tab_motion:
                         sphere_scale=sphere_scale,
                         motion_corrections=motion_corrections,
                         motion_track=motion_track,
+                        collect_tracking_job=afm_collect_tracking,
                         motion_results_panel=motion_results_panel,
                         rerun_keeping_settings=rerun_keeping_settings,
                     )
@@ -31533,6 +32497,7 @@ with tab_video:
                             dest = os.path.join(tempfile.gettempdir(), "afm_linked_video.mp4")
                             va.fetch_video(st.session_state["video_link"], dest, box_token=token)
                         st.session_state["video_path"] = dest
+                        st.session_state.pop("_afm_video_origin", None)
                         st.session_state["video_name"] = "linked video"
                         st.session_state["video_info"] = va.probe(dest)
                         st.session_state["video_track"] = None
@@ -47162,6 +48127,7 @@ FM_CLOCK = ("Match one beat by hand", "Find it: the best match anywhere",
             "Find it near my value", "Use my value")
 FM_CONDITIONS = ("Before compression", "After compression", "Control",
                  "Other")
+FM_OUTLINE = "This session's whole-cell outline"
 FM_SESSION = "This session's video analysis"
 FM_CELL = "A video analysis kept in a cell"
 FM_FILE = "A file (the video's _timeseries.csv, or any table)"
@@ -47264,7 +48230,10 @@ def fm_motion(left):
     have = isinstance(res, dict) and "length_pct" in res and "t" in res
     cell = str(s.get("db_cell") or "")
     kept = fm_cell_videos(cell) if cell else []
-    choices = ([FM_SESSION] if have else []) \
+    whole=s.get("ot_result")
+    have_outline=(isinstance(whole,dict) and "shortening_pct" in whole
+                  and s.get("ot_video")== (s.get("video_path"),video_signature()))
+    choices = ([FM_OUTLINE] if have_outline else []) + ([FM_SESSION] if have else []) \
         + ([FM_CELL] if kept else []) + [FM_FILE]
     if s.get("fm_src") not in choices:
         s["fm_src"] = choices[0]
@@ -47291,6 +48260,10 @@ def fm_motion(left):
             st.caption(f"From {cells_md(cell)}, saved "
                        f"{str(row.get('saved_at'))[:16].replace('T', ' ')}.")
             return str(s["fm_cellvid"]), t_, m_, u_
+        if s["fm_src"] == FM_OUTLINE:
+            name = str(s.get("video_name") or "Whole-cell outline")
+            st.caption("Directly measured length change from the whole-cell outline. Estimated or unavailable frames remain blank.")
+            return name, np.asarray(whole["t"],float), -np.asarray(whole["shortening_pct"],float), "%"
         if s["fm_src"] == FM_SESSION:
             name = os.path.basename(str(res.get("video_path") or "video"))
             st.caption(f"The length change found on 🎬 Video for {name}.")
@@ -49621,9 +50594,19 @@ CELL_AFM_FIELDS = {
 CELL_MODULI = {"Young's Modulus Em (MPa)": "Em_MPa",
                "Young's Modulus Ec (kPa)": "Ec_kPa",
                "Young's Modulus En (kPa)": "En_kPa"}
+CELL_BIOLOGY_FIELDS = {"Cell source": "cell_source", "Species": "species",
+    "Mouse / donor ID": "mouse_donor_id", "Strain / background": "strain",
+    "Genetic status": "genetic_status", "Genotype / allele": "genotype",
+    "Sex": "sex", "Age": "age", "Passage": "passage",
+    "Culture batch / lot": "culture_batch", "Dish / well": "dish_well"}
+CELL_SOURCE_OPTIONS = ("", "Primary mouse", "Primary other animal", "Primary human",
+                       "Cultured cell line", "Stem-cell-derived", "Other")
+CELL_GENETIC_OPTIONS = ("", "Wild type", "Mutant", "Genetically modified", "Unknown", "Not applicable")
+CELL_SEX_OPTIONS = ("", "Male", "Female", "Mixed", "Unknown", "Not applicable")
+
 CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Cantilever", "k (N/m)",
-                      "Experiment", "Preview", "Cell type", "Type of Loading",
-                      "Relaxed", "Contracted", "Width", "Area",
+                      "Experiment", "Preview", "Cell source", "Cell type",
+                      *(c for c in CELL_BIOLOGY_FIELDS if c != "Cell source"), "Condition", "Type of Loading", "Relaxed", "Contracted", "Width", "Area",
                       *CELL_AFM_FIELDS, *CELL_MODULI]
 
 
@@ -49633,7 +50616,7 @@ def cells_library_order(frame):
 
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", "Type of Loading", "Sample", "Condition", "Tags", "Notes",
+                 "Cell type", *CELL_BIOLOGY_FIELDS, "Type of Loading", "Sample", "Condition", "Tags", "Notes",
                  "Analyses", "Normality", "_normal_share"]
 CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
 CELLS_COLUMNS += list(CELL_AFM_FIELDS) + list(CELL_MODULI)
@@ -49644,7 +50627,205 @@ CELLS_COLUMNS += ["Saved", "Last saved", "Analysed by", "_card"]
 CELLS_EDITABLE = {"Name": "name", "Date": "date", "Cantilever": "cantilever",
                   "k (N/m)": "k", "Cell type": "cell_type", "Type of Loading": "loading_type",
                   "Sample": "sample", "Condition": "condition",
-                  "Tags": "tags", "Notes": "notes", **CELL_AFM_FIELDS}
+                  "Tags": "tags", "Notes": "notes", **CELL_BIOLOGY_FIELDS, **CELL_AFM_FIELDS}
+
+
+def cells_cantilevers(store, refresh=False, strict=False):
+    """Lazy, short-lived navigation read; writes always re-read in the store."""
+    s = st.session_state
+    if store is None or not hasattr(store, "load_cantilevers"):
+        if strict:
+            raise RuntimeError("Upload the updated onedrive_store.py first.")
+        return {}
+    cached = s.get("_afm_cantilevers_cache")
+    if not refresh and cached and cached[0] == id(store) and time.time() - cached[1] < 90:
+        return cached[2]
+    try:
+        records = db_browse(store, "load_cantilevers", refresh=refresh)
+        s["_afm_cantilevers_cache"] = (id(store), time.time(), records)
+        s.pop("_afm_cantilevers_error", None)
+        return records
+    except Exception as exc:
+        s["_afm_cantilevers_error"] = str(exc)
+        if strict:
+            raise
+        return cached[2] if cached and cached[0] == id(store) else {}
+
+
+def cells_cantilever_record(registry, ident):
+    key = str(ident or "").strip().casefold()
+    return next((rec for i, rec in registry.items() if i.casefold() == key), None)
+
+
+def cells_cantilever_options(registry, current=()):
+    return list(dict.fromkeys(["", *sorted(registry, key=str.casefold),
+                               *[str(x) for x in current if str(x or "").strip()]]))
+
+
+def cells_cantilever_label(registry, ident):
+    if not ident:
+        return "— No cantilever selected —"
+    rec = cells_cantilever_record(registry, ident)
+    return f"{ident} · {rec['k']} N/m" if rec else f"{ident} (legacy / unregistered)"
+
+
+def cells_cantilever_apply(registry, probe_key, k_key):
+    """Callback before widgets render; acts only on an explicit user choice."""
+    s = st.session_state
+    record = cells_cantilever_record(registry, s.get(probe_key))
+    s[k_key] = record["k"] if record else ""
+
+
+def cells_biology_inputs(values, prefix, *, state_key=None, dynamic=False):
+    """Biology is optional; primary animal/donor and cultured cell fields
+    are separate, and existing values are never silently discarded."""
+    values = {field: str((values or {}).get(field) or "") for field in CELL_BIOLOGY_FIELDS.values()}
+    s = st.session_state
+    def wkey(field):
+        return state_key(field) if state_key else f"{prefix}_{field}"
+    def text(container, label, field, placeholder=""):
+        if state_key:
+            return container.text_input(label, key=wkey(field), placeholder=placeholder)
+        return container.text_input(label, value=values[field], key=wkey(field), placeholder=placeholder)
+    def select(container, label, field, options):
+        current = str(s.get(wkey(field), values[field]) or "")
+        opts = list(dict.fromkeys([*options, values[field], current]))
+        kw = {"key":wkey(field), "format_func":lambda v: v or "— Unspecified —"}
+        if not state_key:
+            kw["index"] = opts.index(values[field]) if values[field] in opts else 0
+        return container.selectbox(label, opts, **kw)
+    out = {}
+    a, b = st.columns(2)
+    out["cell_source"] = select(a, "Cell source", "cell_source", CELL_SOURCE_OPTIONS)
+    out["species"] = text(b, "Species", "species", "Mouse, human…")
+    a, b = st.columns(2)
+    out["genetic_status"] = select(a, "Genetic status", "genetic_status", CELL_GENETIC_OPTIONS)
+    out["genotype"] = text(b, "Genotype / allele", "genotype", "WT, gene +/−, mutation…")
+    source = out["cell_source"]
+    primary_fields = ("mouse_donor_id", "strain", "sex", "age")
+    culture_fields = ("passage", "culture_batch")
+    # Keep populated fields visible even if the source was changed, so an
+    # administrator can deliberately correct them rather than erase them.
+    show_primary = (not dynamic or not source or source.startswith("Primary")
+                    or source in ("Stem-cell-derived", "Other")
+                    or any(values[f] or s.get(wkey(f)) for f in primary_fields))
+    show_culture = (not dynamic or not source or source in ("Cultured cell line", "Stem-cell-derived", "Other")
+                    or any(values[f] or s.get(wkey(f)) for f in culture_fields))
+    if show_primary:
+        st.markdown("**Animal / donor details**")
+        a, b = st.columns(2)
+        out["mouse_donor_id"] = text(a, "Mouse / donor ID", "mouse_donor_id", "Mouse #1")
+        out["strain"] = text(b, "Strain / genetic background", "strain", "C57BL/6J")
+        a, b = st.columns(2)
+        out["sex"] = select(a, "Sex", "sex", CELL_SEX_OPTIONS)
+        out["age"] = text(b, "Age (include unit)", "age", "12 weeks")
+    if show_culture:
+        st.markdown("**Culture details**")
+        a, b = st.columns(2)
+        out["passage"] = text(a, "Passage", "passage", "P12 or 12")
+        out["culture_batch"] = text(b, "Culture batch / lot", "culture_batch", "Batch A")
+    out["dish_well"] = text(st, "Dish / well", "dish_well", "Dish 3, B2")
+    for f in CELL_BIOLOGY_FIELDS.values():
+        if f not in out:
+            out[f] = str(s.get(wkey(f), values[f]) or "")
+    return out
+
+
+def cells_cantilever_registry(store):
+    st.subheader("Cantilever registry")
+    st.caption("One ID per calibrated spring constant. Select this ID on a cell or experiment to fill k automatically. A recalibration uses a new ID; existing cell values and scientific results are never rewritten.")
+    if st.button("Refresh cantilevers", key="afm_cant_registry_refresh"):
+        st.session_state.pop("_afm_cantilevers_cache", None)
+        try:
+            cells_cantilevers(store, refresh=True, strict=True)
+        except Exception:
+            pass
+    try:
+        records = cells_cantilevers(store, strict=True)
+    except Exception as exc:
+        st.error(f"Could not load the cantilever registry: {exc}")
+        return
+    cards = db_cards()
+    legacy = {}
+    if cards is not None and "cantilever" in cards and "k" in cards:
+        for _, row in cards.iterrows():
+            ident, k = str(row.get("cantilever") or "").strip(), str(row.get("k") or "").strip()
+            if ident:
+                entry = legacy.setdefault(ident.casefold(), {"id":ident, "values":set(), "count":0})
+                entry["count"] += 1
+                if k:
+                    try:
+                        value = float(k)
+                        if np.isfinite(value) and value > 0:
+                            entry["values"].add(value)
+                    except (TypeError, ValueError):
+                        pass
+    rows = []
+    for ident, rec in sorted(records.items(), key=lambda x: x[0].casefold()):
+        usage = legacy.get(ident.casefold(), {"count":0, "values":set()})
+        mismatch = sorted(v for v in usage["values"] if v != float(rec["k"]))
+        rows.append({"Cantilever ID":ident, "k (N/m)":rec["k"], "Model / probe":rec.get("model", ""),
+                     "Probe diameter (µm)":rec.get("diameter_um", ""), "Calibration date":rec.get("calibrated_on", ""),
+                     "Calibration method":rec.get("calibration_method", ""), "Cells":usage["count"],
+                     "Other recorded k (N/m)":", ".join(f"{v:g}" for v in mismatch), "Notes":rec.get("notes", "")})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, **STRETCH)
+    else:
+        st.info("No cantilever calibrations registered yet.")
+    unmatched = [r for r in legacy.values() if not cells_cantilever_record(records, r["id"])]
+    if unmatched:
+        with st.expander(f"Unregistered cantilevers in existing cells ({len(unmatched)})"):
+            st.dataframe(pd.DataFrame([{"ID":r["id"], "Recorded k (N/m)":", ".join(f"{x:g}" for x in sorted(r["values"])),
+                                       "Cells":r["count"]} for r in unmatched]), hide_index=True, **STRETCH)
+            st.caption("Existing values are not changed when a calibration is registered. Conflicting historical values must be checked against your calibration records.")
+    if not is_admin():
+        st.caption("Administrator Mode is required to register or edit a cantilever.")
+        return
+    wanted = st.session_state.pop("_afm_cant_registry_next", None)
+    picks = ["new", *["registered:"+i for i in sorted(records, key=str.casefold)],
+             *["legacy:"+r["id"] for r in sorted(unmatched, key=lambda r:r["id"].casefold())]]
+    if wanted in picks:
+        st.session_state["afm_cant_registry_pick"] = wanted
+    elif st.session_state.get("afm_cant_registry_pick") not in picks:
+        st.session_state["afm_cant_registry_pick"] = "new"
+    selection = st.selectbox("Calibration entry", picks, key="afm_cant_registry_pick",
+        format_func=lambda x: "＋ New calibration" if x == "new" else (x.split(":",1)[1] if x.startswith("registered:") else "Register existing ID: "+x.split(":",1)[1]))
+    editing = selection.startswith("registered:")
+    selected_id = selection.split(":",1)[1] if selection != "new" else ""
+    record = records.get(selected_id, {}) if editing else {}
+    historic = legacy.get(selected_id.casefold(), {})
+    values = sorted(historic.get("values", set()))
+    suggest = f"{values[0]:g}" if len(values) == 1 and not editing else ""
+    if not editing and len(values) > 1:
+        st.warning("Multiple historical spring constants exist for this ID. Check your calibration record before registering it.")
+    elif suggest:
+        st.caption(f"Suggested from existing cell cards: {suggest} N/m. Confirm against your calibration record.")
+    import hashlib
+    form_id = hashlib.sha256(selection.encode()).hexdigest()[:16]
+    with st.form("afm_cant_form_"+form_id, clear_on_submit=False):
+        a, b = st.columns(2)
+        ident = a.text_input("Cantilever / calibration ID", value=selected_id, disabled=editing, placeholder="Probe-04-2026-12-15")
+        k = b.text_input("Spring constant (N/m)", value=record.get("k", suggest), disabled=editing)
+        a, b = st.columns(2)
+        model = a.text_input("Cantilever model / probe", value=record.get("model", ""), placeholder="AC240, spherical bead")
+        diameter = b.text_input("Probe diameter (µm, optional)", value=record.get("diameter_um", ""))
+        a, b = st.columns(2)
+        date = a.text_input("Calibration date (YYYY-MM-DD, optional)", value=record.get("calibrated_on", ""))
+        method = b.text_input("Calibration method", value=record.get("calibration_method", ""), placeholder="Added-mass method")
+        notes = st.text_area("Notes", value=record.get("notes", ""))
+        save = st.form_submit_button("Save description" if editing else "Register calibration", type="primary")
+    if save:
+        try:
+            require_admin()
+            rec = store.save_cantilever(dict(id=ident, k=k, model=model, diameter_um=diameter,
+                calibrated_on=date, calibration_method=method, notes=notes), create=not editing)
+            st.session_state.pop("_afm_cantilevers_cache", None)
+            st.session_state["_afm_cant_registry_next"] = "registered:" + rec["id"]
+            st.session_state["_cells_note"] = f"✅ Cantilever {rec['id']} saved; k = {rec['k']} N/m."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save cantilever: {exc}")
+
 
 
 def cells_edit_table(table):
@@ -49663,18 +50844,16 @@ def cells_edit_table(table):
     before = table.drop(columns=["_normal_share"], errors="ignore")
     locked = [c for c in before.columns
               if c not in CELLS_EDITABLE and c != "Cell"]
-    st.caption(
-        "Change any of **Cell**, " + ", ".join(f"**{c}**" for c in
-                                               CELLS_EDITABLE)
-        + ". The rest is worked out from what is saved in each cell and "
-          "cannot be typed over. Tags are yours to invent — commas, "
-          "words, whatever you search for later.")
+    registry = cells_cantilevers(store)
+    if s.get("_afm_cantilevers_error"):
+        st.warning("The cantilever registry is temporarily unavailable; current IDs remain visible.")
+    st.caption("Edit metadata directly in the table. Choose a registered cantilever to populate its spring constant on Save. Existing legacy values are preserved unless you explicitly edit the calibration.")
     st.caption(
         "**Cell** is the ID the whole record hangs on, so changing it "
         "renames the cell: its folder in OneDrive, every analysis, plot "
-        "and figure in it, and its fitted moduli all follow. An ID "
-        "another cell already uses is refused rather than quietly "
-        "merging the two.")
+        "and figure in it, and its fitted moduli all follow. To merge "
+        "two cells, type the ID you want to keep on the row you want to "
+        "merge away, then explicitly confirm the merge.")
     fields = set(getattr(store, "CELL_FIELDS", ()) or ()) if store else set()
     old_store = sorted({f for c, f in CELLS_EDITABLE.items()
                         if fields and f not in fields})
@@ -49692,7 +50871,9 @@ def cells_edit_table(table):
     # on whichever cell had moved into that position — renaming one cell
     # could rename another. Pressing save again wrote it. Bumping the key
     # makes a new, empty widget, which is the only way to clear it.
-    editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}"
+    import hashlib
+    identity = hashlib.sha256(json.dumps(before["Cell"].astype(str).tolist()).encode()).hexdigest()[:16]
+    editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}_{identity}"
     after = st.data_editor(
         before, hide_index=True, **STRETCH, key=editor_key,
         column_order=cells_library_order(before),
@@ -49702,28 +50883,50 @@ def cells_edit_table(table):
             "Cell": st.column_config.TextColumn(
                 help="The cell's ID. Typing a new one renames the cell "
                      "and moves everything saved under it. An ID "
-                     "already in use is refused."),
+                     "already in use requires explicit merge confirmation."),
             "Tags": st.column_config.TextColumn(
                 help="Anything you want to find them by later: "
                      "treated, discard, redo, paper figure 2…"),
             "Notes": st.column_config.TextColumn(width="large"),
             "Type of Loading": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*LOADING_TYPES, *before["Type of Loading"].astype(str).tolist()]))),
+            "Cantilever": st.column_config.SelectboxColumn(
+                options=cells_cantilever_options(registry, before["Cantilever"].astype(str).tolist()),
+                help="Registered IDs automatically populate k on Save; existing legacy IDs remain selectable."),
+            "Cell source": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_SOURCE_OPTIONS, *before["Cell source"].astype(str)]))),
+            "Genetic status": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_GENETIC_OPTIONS, *before["Genetic status"].astype(str)]))),
+            "Sex": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_SEX_OPTIONS, *before["Sex"].astype(str)]))),
             "k (N/m)": st.column_config.TextColumn(
-                help="Typed as text so an empty one stays empty.")})
+                help="For registered IDs, k comes from the calibration; legacy k can be edited manually.")})
     changed = cells_changes(before, after)
+    linked = [(one["cell"], cells_cantilever_record(registry, one["edits"].get("cantilever")))
+              for one in changed if "cantilever" in one["edits"]]
+    linked = [(c, r) for c, r in linked if r is not None]
+    if linked:
+        text = "; ".join(f"{c}: {r['id']} → {r['k']} N/m" for c, r in linked[:5])
+        st.caption("On Save: " + text + ("; additional assignments" if len(linked) > 5 else ""))
+    every = set(db_cells()) | set(before["Cell"].astype(str))
+    pairs = cells_edit_merge_pair(changed, every)
+    structural = any(c.get("rename") for c in changed)
+    multi = structural and len(changed) != 1
+    confirmed = None
+    if multi:
+        st.warning("Save ordinary metadata edits separately. Rename or merge one cell at a time to avoid ambiguous edits.")
+    elif pairs:
+        other, keep = pairs[0]
+        st.warning(f"Merge {other} into {keep}? The retained cell keeps its nonblank card fields; missing fields and notes come from the source. All files and analyses move, and name conflicts are preserved under distinct names.")
+        confirm_id = hashlib.sha256(json.dumps(changed, sort_keys=True).encode()).hexdigest()[:16]
+        if st.checkbox(f"Confirm merge into {keep}", key=f"cells_edit_confirm_{confirm_id}"):
+            confirmed = (other, keep)
     c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
     if changed:
-        c1.info(
-            f"✏️ {len(changed)} cell(s) changed: "
-            + ", ".join(sorted(c["cell"] for c in changed)[:8])
-            + ("…" if len(changed) > 8 else "")
-            + ". Nothing is written until you save.", icon="✏️")
+        c1.info(f"{len(changed)} cell(s) changed. Nothing is written until you save.")
     else:
         c1.caption("No change yet.")
-    if c2.button("💾 Save the changes", key="cellsb_editsave", **STRETCH,
-                 disabled=not changed or store is None,
+    if c2.button("🔗 Merge cells" if pairs else "💾 Save the changes",
+                 key="cellsb_editsave", **STRETCH,
+                 disabled=not changed or store is None or multi or bool(pairs and not confirmed),
                  type="primary" if changed else "secondary"):
-        cells_edit_save(store, changed)
+        cells_edit_save(store, changed, confirmed_pair=confirmed)
     if store is None:
         st.caption("Connect OneDrive (☁️ Database) to save changes.")
     note = s.pop("_cells_edit_note", None)
@@ -49844,92 +51047,157 @@ def cells_remember(store, what, cells, note=""):
     return got
 
 
-def cells_edit_save(store, changed):
-    """
-    Write the changed rows: each cell's card kept whole, with only the
-    edited fields replaced.
+def cells_edit_merge_pair(changed, every):
+    """Explicit merge proposal when an administrator types an existing ID."""
+    taken = {cells_id_key(c): str(c) for c in every}
+    pairs = []
+    for one in changed:
+        new = one.get("rename")
+        if new and cells_id_key(new) != cells_id_key(one["cell"]):
+            target = taken.get(cells_id_key(new))
+            if target:
+                pairs.append((str(one["cell"]), target))
+    return pairs
 
-    ``save_many_cells`` rewrites the index once for the lot. An
-    onedrive_store.py older than this app.py has not got it, so rather
-    than failing, each cell is written on its own — the same result,
-    one index rewrite per cell instead of one in total.
-    """
+
+def cells_require_merge_store(store):
+    require_admin()
+    if store is None:
+        raise RuntimeError("OneDrive is not connected.")
+    if getattr(onedrive_store, "STORE_VERSION", 0) < 13 or not hasattr(store, "merge_cells"):
+        raise RuntimeError("Upload the updated onedrive_store.py and reboot before merging or renaming cells.")
+
+
+def cells_after_merge(other, keep, got):
+    """Publish committed indexes without extra Graph reads or stale grid edits."""
     s = st.session_state
+    folder = str(got.get("folder") or onedrive_store.safe_name(other))
+    s["_db_merged_away"] = sorted(set(s.get("_db_merged_away") or ()) | {folder})
+    holder = od_holder()
+    if holder is not None:
+        holder["merged_away"] = sorted(set(holder.get("merged_away") or ()) | {folder})
+    frames = (got.get("items_frame"), got.get("cards_frame"), got.get("fitted_frame"))
+    if all(frame is not None for frame in frames):
+        items, cards, fitted = frames
+        names = {n for n in s.get("_db_cells", []) if cells_id_key(n) != cells_id_key(other)}
+        names |= {str(n) for frame, col in ((items, "cell"), (cards, "cell"), (fitted, "cell_id"))
+                  for n in frame.get(col, pd.Series(dtype=str)).dropna() if str(n).strip()}
+        names.add(keep)
+        names = sorted(names, key=str.lower)
+        s.update(_db_items=items.copy(), _db_cards=cards.copy(), _cells_fitted=fitted.copy(), _db_cells=names)
+        s.pop("_db_read_error", None)
+        if holder is not None:
+            holder.update(items=items.copy(), cards=cards.copy(), cells=names,
+                          read_at=time.time(), cards_at=time.time())
+    else:
+        # No guess about committed data if an older caller lacks snapshots.
+        db_items_stale()
+        s["_db_cards"] = None
+        s.pop("_cells_fitted", None)
+        if holder is not None:
+            holder["cards_at"] = 0
+    if cells_id_key(s.get("db_cell", "")) == cells_id_key(other):
+        s["db_cell"] = keep
+    for key in list(s.keys()):
+        if str(key).startswith("_opened_"):
+            ctx = s.get(key)
+            if isinstance(ctx, dict) and cells_id_key(ctx.get("cell", "")) == cells_id_key(other):
+                s.pop(key, None)   # don't save an edited analysis back to an obsolete folder
+        if str(key).startswith(("cellcard_", "_cells_files_")):
+            s.pop(key, None)
+    for key in ("_cells_catalog", "_db_pics", "_cells_figs", "_workspace_figures",
+                "_cells_localthumb", "_cells_picbytes", "_cells_url",
+                "_cells_video_preview", "_cells_video_tables",
+                "_cells_merge_pair", "_cells_retry_merge", "_cells_merge_report",
+                "_afm_bulk_pending"):
+        s.pop(key, None)
+    for key in ("_cells_editor_ver", "_afm_grid_generation", "_cells_merge_selection_ver"):
+        s[key] = int(s.get(key, 0) or 0) + 1
+    db_touch()
+
+
+def cells_merge_failure(other, keep, exc, *, rename=False, source_edits=None):
+    """Keep an explicit retry target, even when the cell list changed."""
+    s = st.session_state
+    # A conflict is not a failed attempt of the newly requested pair.
+    # Preserve both choices, with the durable journal's real pair first.
+    saved = getattr(exc, "saved_into", None)
+    requested = getattr(exc, "requested_into", None)
+    if saved and requested:
+        s["_cells_retry_merge"] = dict(other=other, keep=saved, rename=False,
+            source_edits={}, error=str(exc), conflict=True,
+            requested=requested, requested_rename=rename,
+            requested_edits=dict(source_edits or {}))
+    else:
+        s["_cells_retry_merge"] = dict(other=other, keep=keep, rename=rename,
+                                       source_edits=dict(source_edits or {}), error=str(exc))
+    s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
+    s["_cells_merge_selection_ver"] = int(s.get("_cells_merge_selection_ver", 0) or 0) + 1
+    s.pop("_cells_catalog", None)
+    db_items_stale()
+    s["_db_cards"] = None
+    s.pop("_cells_fitted", None)
+    holder = od_holder()
+    if holder is not None:
+        holder["cards_at"] = 0
+    db_touch()
+
+
+def cells_edit_save(store, changed, confirmed_pair=None):
+    """One structural edit at a time; normal metadata edits remain batched."""
+    s = st.session_state
+    active = None
     try:
-        # what they all said before, first of all: a rename cannot be
-        # typed back from memory once the old ID is gone
-        cells_remember(
-            store, "rename" if any(c.get("rename") for c in changed)
-            else "edit",
-            [c["cell"] for c in changed] + [c["rename"] for c in changed
-                                            if c.get("rename")],
-            note=", ".join(sorted(c["cell"] for c in changed)[:6]))
-        # the renames first: a renamed row's card is written by the move
-        # itself, and its later field edits have to land on the new ID.
-        cards_now = db_cards()
-        every = (cards_now["cell"].astype(str).tolist()
-                 if cards_now is not None
-                 and not getattr(cards_now, "empty", True)
-                 and "cell" in cards_now else [])
-        problems = cells_rename_problems(changed, every)
-        renamed = []
-        for one in changed:
-            if not one.get("rename") or one["cell"] in problems:
-                continue
-            if not hasattr(store, "merge_cells"):
-                problems[one["cell"]] = (
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive: upload the latest one in GitHub beside "
-                    "app.py and reboot the app")
-                continue
-            got = store.merge_cells(one["cell"], one["rename"]) or {}
-            one["now"] = one["rename"]
-            one["card"] = dict(got.get("card") or {})
-            renamed.append(f"{one['cell']} → {one['rename']}")
-        cards = []
-        for one in changed:
-            if one["cell"] in problems:
-                continue
-            if one.get("now") and not one["edits"]:
-                continue          # the move already wrote this card
-            card = dict(one.get("card") or db_card(one["cell"]) or {})
-            card["cell"] = one.get("now") or one["cell"]
-            card.update(one["edits"])
-            cards.append(card)
-        if not cards:
-            n, slow = 0, ""
-        elif hasattr(store, "save_many_cells"):
-            n = store.save_many_cells(cards)
-            slow = ""
+        require_admin()
+        if store is None:
+            raise RuntimeError("OneDrive is not connected.")
+        # Read actual IDs on Save, not a stale card-only snapshot. Folder
+        # checks in the store are definitive too.
+        every = store.cell_names()
+        pairs = cells_edit_merge_pair(changed, every)
+        structural = [c for c in changed if c.get("rename")]
+        if structural:
+            cells_require_merge_store(store)
+            if len(changed) != 1 or len(structural) != 1:
+                raise RuntimeError("Save ordinary card edits separately, then rename or merge one cell at a time.")
+            one = structural[0]
+            old = str(one["cell"])
+            if pairs:
+                pair = pairs[0]
+                if confirmed_pair != pair:
+                    raise RuntimeError(f"{pair[1]} already exists. Explicitly confirm merging the two IDs.")
+                keep = pair[1]
+                rename = False
+            else:
+                problems = cells_rename_problems(changed, every)
+                if problems:
+                    raise RuntimeError(next(iter(problems.values())))
+                keep = one["rename"]
+                rename = True
+            active = (old, keep, rename, one["edits"])
+            # Optional backup never substitutes for the persisted move plan.
+            cells_remember(store, "rename" if rename else "merge", [old, keep], note=f"{old} → {keep}")
+            with st.status(f"{'Renaming' if rename else 'Merging'} {old} → {keep}", expanded=True) as box:
+                got = store.merge_cells(old, keep, progress=lambda text: box.update(label=text),
+                    rename=rename, require_existing=not rename, source_edits=one["edits"])
+            cells_after_merge(old, keep, got)
+            s["_cells_edit_note"] = (f"✅ {old} {'renamed to' if rename else 'merged into'} {keep}. "
+                                    "Files and saved analyses follow the retained ID.")
         else:
-            for card in cards:
-                store.save_cell_info(card)
-            n = len(cards)
-            slow = (" (one at a time: update onedrive_store.py to save "
-                    "them in one go)")
-        db_cards(refresh=True)
-        st.session_state.pop("_cells_catalog", None)
-        lost = cells_edit_lost(
-            store, [c for c in changed if c["cell"] not in problems])
-        done = []
-        if renamed:
-            done.append(f"{len(renamed)} renamed ({', '.join(renamed[:4])}"
-                        + ("…" if len(renamed) > 4 else "") + ")")
-        if n:
-            done.append(f"{n} card(s) saved{slow}")
-        if done:
-            # something was written, so the rows may be in a new order:
-            # start the grid empty rather than replay the old typing
+            cells_remember(store, "edit", [c["cell"] for c in changed])
+            cards = [dict(cell=one["cell"], **one["edits"]) for one in changed]
+            n = store.save_many_cells(cards)
             s["_cells_editor_ver"] = int(s.get("_cells_editor_ver", 0) or 0) + 1
-        s["_cells_edit_note"] = (
-            ("✅ " + ", ".join(done) + ". The list below is as it now "
-             "stands." if done else "Nothing was written.")
-            + lost
-            + ("".join(f"  \n⚠ **{cell}** was left as it was: {why}."
-                       for cell, why in sorted(problems.items()))))
+            db_cards(refresh=True)
+            s.pop("_cells_catalog", None)
+            s["_cells_edit_note"] = f"✅ {n} card(s) saved." + cells_edit_lost(store, changed)
     except Exception as exc:
+        if active:
+            old, keep, rename, edits = active
+            cells_merge_failure(old, keep, exc, rename=rename, source_edits=edits)
         s["_cells_edit_note"] = f"⚠ Could not save: {exc}"
-    app_rerun_here()
+    # A full rerun updates all dependent cell pickers and clears stale editor rows.
+    st.rerun()
 
 
 def cells_edit_lost(store, changed):
@@ -50040,6 +51308,9 @@ def cells_catalog():
     if fitted is not None and not fitted.empty and "cell_id" in fitted:
         ordered = fitted.sort_values("saved_at") if "saved_at" in fitted else fitted
         fit_map = {str(r["cell_id"]): r for r in ordered.to_dict("records")}
+        for row in ordered.to_dict("records"):
+            if str(row.get("onedrive_path") or "").rstrip("/").rsplit("/", 1)[-1].casefold() == cells_id_key(row["cell_id"]):
+                fit_map[str(row["cell_id"])] = row
     rows = []
     grouped = ({str(k): v for k, v in items.groupby(items["cell"].astype(str), sort=False)}
                if items is not None and not items.empty and "cell" in items else {})
@@ -50091,6 +51362,7 @@ def cells_catalog():
             **afm, "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
+            **{label: str(card.get(field) or "") for label, field in CELL_BIOLOGY_FIELDS.items()},
             "Type of Loading": str(card.get("loading_type") or ""),
             "Sample": str(card.get("sample") or ""),
             "Condition": str(card.get("condition") or ""),
@@ -50108,7 +51380,7 @@ def cells_catalog():
     return frame
 
 
-CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment")
+CELLS_MODES = ("🗂 All cells", "🧫 One cell", "📝 New experiment", "🔧 Cantilevers")
 # a cell's pictures shown at first in its own view (then: Show all)
 CELLS_PICTURES_SHOWN = 12
 CELLS_NO_PICTURE = (
@@ -50352,7 +51624,6 @@ def cells_gallery(catalog):
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     if is_admin():
         cells_merge_two(catalog)
-        cells_merge_report_box()
         cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
@@ -50383,6 +51654,18 @@ def cells_gallery(catalog):
     cells_bulk_controls(store, catalog, experiments)
     loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
     shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
+    with st.expander("Biological filters"):
+        filters = st.columns(4)
+        for label, col, slot in zip(("Cell source", "Mouse / donor ID", "Genetic status", "Passage"),
+                                    ("Cell source", "Mouse / donor ID", "Genetic status", "Passage"), filters):
+            options_bio = sorted({str(v) for v in catalog[col] if str(v).strip()}, key=str.casefold)
+            bio_key = "afm_bio_filter_" + CELL_BIOLOGY_FIELDS[col]
+            opts = ["All", *options_bio]
+            if s.get(bio_key) not in opts:
+                s[bio_key] = "All"
+            chosen = slot.selectbox(label, opts, key=bio_key)
+            if chosen != "All":
+                shown = shown[shown[col].astype(str) == chosen]
     grid_area, navigator = st.columns([4, 1.25], gap="medium")
     samples = catalog["Sample"].fillna("").astype(str)
     options = ["All cells", "Unassigned", *sorted(set(samples) - {""} | set(experiments))]
@@ -50552,7 +51835,7 @@ def cells_card_box(store, cell, open_it=None):
     defaults = {"name": card.get("name") or "",
                 "date": row.get("Date") or "",
                 "cantilever": card.get("cantilever") or "",
-                "k": card.get("k") or row.get("k (N/m)") or "",
+                "k": card.get("k") or (row.get("k (N/m)") if not card.get("cantilever") else "") or "",
                 "cell_type": card.get("cell_type") or "",
                 "loading_type": card.get("loading_type") or "",
                 "sample": card.get("sample") or "",
@@ -50561,6 +51844,7 @@ def cells_card_box(store, cell, open_it=None):
                 "cover": card.get("cover") or "",
                 "video": card.get("video") or ""}
     defaults.update({field: card.get(field) or "" for field in CELL_AFM_FIELDS.values()})
+    defaults.update({field: card.get(field) or "" for field in CELL_BIOLOGY_FIELDS.values()})
     # Fill the boxes from the card again when the card itself has
     # changed since they were filled.
     #
@@ -50609,19 +51893,37 @@ def cells_card_box(store, cell, open_it=None):
         a1.text_input("Date", key=key("date"), placeholder="YYYY-MM-DD",
                       help="When the cell was recorded. Taken from its ID "
                            "when that holds a date.")
-        a2.text_input("Cantilever", key=key("cantilever"),
-                      placeholder="e.g. MLCT-BIO C")
+        registry = cells_cantilevers(store)
+        a2.selectbox("Cantilever ID", cells_cantilever_options(registry, [s.get(key("cantilever"), "")]),
+                     key=key("cantilever"), format_func=lambda x: cells_cantilever_label(registry, x),
+                     on_change=cells_cantilever_apply, args=(registry, key("cantilever"), key("k")))
+        selected_cal = cells_cantilever_record(registry, s.get(key("cantilever")))
         a3.text_input("Spring constant k (N/m)", key=key("k"),
-                      placeholder="e.g. 0.01",
-                      help="Filled from its analyses' k when they had one.")
+                      placeholder="e.g. 0.01", disabled=bool(selected_cal),
+                      help="Selecting a registered calibration fills k. Existing measurements are not changed.")
+        if selected_cal:
+            try:
+                matches = float(s.get(key("k")) or 0) == float(selected_cal["k"])
+            except ValueError:
+                matches = False
+            if not matches:
+                st.warning(f"Recorded k is missing or differs from {selected_cal['id']}'s registered {selected_cal['k']} N/m. The card is unchanged unless you explicitly apply the registry value.")
+                st.button("Apply registered k to this card", key=f"afm_apply_k_{cell}",
+                          on_click=cells_cantilever_apply, args=(registry, key("cantilever"), key("k")))
+        if s.get("_afm_cantilevers_error"):
+            st.caption("Cantilever registry temporarily unavailable; current card values are retained.")
+        elif not registry:
+            st.caption("Register a calibration under Cells → Cantilevers.")
         b1, b2, b3 = st.columns(3)
         b1.text_input("Cell type", key=key("cell_type"),
                       placeholder="e.g. hiPSC-CM")
-        b2.text_input("Sample", key=key("sample"),
-                      placeholder="dish, well, passage…")
+        b2.text_input("Sample / experiment ID", key=key("sample"),
+                      placeholder="Experiment notebook ID")
         b3.text_input("Condition", key=key("condition"),
                       placeholder="control, drug, stretched…",
                       help="What 📊 Across cells can group the cells by.")
+        st.markdown("**Biological identity**")
+        cells_biology_inputs(defaults, f"card_{cell}", state_key=key, dynamic=True)
         st.selectbox("Type of Loading", loading_options(s.get(key("loading_type"))), key=key("loading_type"))
         st.text_area("Notes", key=key("notes"), height=70)
         st.markdown("**AFM measurements**")
@@ -50671,7 +51973,7 @@ def cells_save_card(cell, names):
     info = {k: v for k, v in (db_card(cell) or {}).items()
             if k not in ("updated_at",)}
     info["cell"] = cell
-    info.update({name: str(s.get(f"cellcard_{name}_{cell}") or "").strip()
+    info.update({name: str(s.get(f"cellcard_{name}_{cell}", info.get(name, "")) or "").strip()
                  for name in names})
     if info.get("date"):
         try:
@@ -51017,6 +52319,117 @@ def cells_picture_src(cell, picture, height=170, make=True):
     return cells_local_thumb(cell, picture, height) or ""
 
 
+def cells_file_move_refresh(source, target):
+    """Invalidate the two file lists and media/tag views after any attempt."""
+    s = st.session_state
+    for cell in (source, target):
+        s.pop(f"_cells_files_{cell}", None)
+        s.pop(f"_cells_tags_{cell}", None)
+        (s.get("_db_pics") or {}).pop(cell, None)
+        for key in list(s.keys()):
+            if str(key).startswith(f"cellstag_{cell}_") or str(key) in (
+                    f"cellcard_cover_{cell}", f"cellcard_video_{cell}"):
+                s.pop(key, None)
+    for key in ("_cells_catalog", "_cells_picbytes", "_cells_localthumb",
+                "_cells_video_preview", "_cells_video_tables"):
+        s.pop(key, None)
+    s["_db_cards"] = None
+    holder = od_holder()
+    if holder is not None:
+        holder["cards_at"] = 0
+    s["_afm_grid_generation"] = int(s.get("_afm_grid_generation", 0)) + 1
+    s["_afm_file_move_generation"] = int(s.get("_afm_file_move_generation", 0)) + 1
+    db_touch()
+
+
+def cells_file_move_run(source, target, files):
+    s = st.session_state
+    try:
+        require_admin()
+        store = cell_store()
+        if store is None or not hasattr(store, "move_cell_files"):
+            raise RuntimeError("Upload the updated onedrive_store.py and reboot the app.")
+        with st.status("Moving selected files in OneDrive…", expanded=True) as status:
+            got = store.move_cell_files(source, target, files,
+                                        progress=lambda message: status.write(message))
+            status.update(label="File move complete", state="complete")
+        s.pop("_afm_file_move_retry", None)
+        entries = got["files"]
+        renamed = [f"{f['name']} → {f['new_name']}" for f in entries if f["name"] != f["new_name"]]
+        s["_cells_note"] = (f"✅ Moved {len(entries)} file(s) from {source} to {target}."
+                            + (" Renamed to avoid conflicts: " + "; ".join(renamed) if renamed else "")
+                            + " Saved analyses have not been moved.")
+    except Exception as exc:
+        s["_afm_file_move_retry"] = {"source": source, "target": target, "files": files,
+                                      "error": str(exc)}
+        s["_cells_note"] = f"⚠️ File move paused: {exc}"
+    cells_file_move_refresh(source, target)
+    st.rerun()
+
+
+def cells_file_move_check(cell):
+    try:
+        require_admin()
+        store = cell_store()
+        if store is None or not hasattr(store, "pending_file_move"):
+            raise RuntimeError("Upload the updated onedrive_store.py and reboot the app.")
+        pending = store.pending_file_move(cell)
+        if pending is None:
+            if st.session_state.get("_afm_file_move_retry", {}).get("source") == cell:
+                st.session_state.pop("_afm_file_move_retry", None)
+            st.session_state["_cells_note"] = f"✅ No unfinished file move was found in {cell}."
+        else:
+            st.session_state["_afm_file_move_retry"] = dict(pending, files=None, error="")
+    except Exception as exc:
+        st.session_state["_cells_note"] = f"⚠️ Could not check file moves: {exc}"
+
+
+def cells_file_move_report_box():
+    if not is_admin():
+        return
+    s = st.session_state
+    pending = s.get("_afm_file_move_retry")
+    if not pending:
+        return
+    with st.container(border=True):
+        st.warning(f"File move: {pending['source']} → {pending['target']}")
+        if pending.get("error"):
+            st.caption(pending["error"])
+        st.caption("Resume the original move. Files already moved are verified by OneDrive ID; no cell or analysis is merged. If another operation is blocking this one, open the source cell and use Check unfinished file moves.")
+        a, b = st.columns(2)
+        if a.button("Resume / retry file move", key="afm_resume_file_move", type="primary", **STRETCH):
+            cells_file_move_run(pending["source"], pending["target"], pending["files"])
+        if b.button("Hide reminder", key="afm_hide_file_move", **STRETCH):
+            s.pop("_afm_file_move_retry", None)
+            st.rerun()
+
+
+def cells_move_files_box(cell, files, scope):
+    """Admin-only, multi-selection of raw files or photos/videos."""
+    if not is_admin() or not files:
+        return
+    store = cell_store()
+    if store is None or not hasattr(store, "move_cell_files"):
+        return
+    options = {(str(f.get("folder", "Files")), str(f["name"])): f for f in files}
+    prefix = f"afm_move_{scope}_{cell}_{st.session_state.get('_afm_file_move_generation', 0)}"
+    with st.expander("↗ Move files to another cell"):
+        st.caption("Select misplaced files and the correct cell. Existing files are never replaced; duplicates get a new name. Saved analyses stay here.")
+        selected = st.multiselect("Files to move", list(options),
+                                  format_func=lambda k: f"{k[1]} ({k[0] or 'cell folder'})" if scope == "media" else k[1],
+                                  key=f"{prefix}_files")
+        choices = sorted({str(c) for c in db_cells() if cells_id_key(c) != cells_id_key(cell)}, key=str.lower)
+        cards = db_cards()
+        names = dict(zip(cards["cell"].astype(str), cards["name"].fillna("").astype(str))) if cards is not None and "cell" in cards and "name" in cards else {}
+        target = st.selectbox("Destination cell", [""] + choices,
+                              format_func=lambda c: "Choose an existing cell…" if not c else (f"{c} — {names[c]}" if names.get(c) else c),
+                              key=f"{prefix}_target")
+        if st.button(f"Move {len(selected)} selected file(s)", key=f"{prefix}_go",
+                     disabled=not selected or not target, type="primary", **STRETCH):
+            entries = [dict(options[k], folder=k[0], name=k[1]) for k in selected]
+            cells_file_move_run(cell, target, entries)
+
+
 def cells_pictures_box(cell):
     """🖼 A cell's photos and videos (its folder, Files and Pictures), four
     in a row, each opening in OneDrive, ⭐ to show it for the cell; and
@@ -51047,6 +52460,7 @@ def cells_pictures_box(cell):
             + (", and would not list them the quick way either"
                if st.session_state.get("_db_pics_plain") else "")
             + ", so the app is showing the files themselves.")
+    cells_move_files_box(cell, pictures, "media")
     cells_thumb_budget(reset=True)
     cells_video_box(cell, pictures)
     cover = cells_cover(db_card(cell), pictures)
@@ -51638,152 +53052,109 @@ def cells_twins(cell, every):
             if str(c) != str(cell) and cells_same_cell(c) == mine]
 
 
-def cells_merge_run(other, keep):
-    """
-    The merge itself, in the page, saying where it has got to.
-
-    It used to happen inside the button's click handler, which cannot
-    draw: the page simply sat there for as long as it took and then
-    came back changed, or not, with no way to tell which part had run.
-    Here each step is written out as it finishes and the box turns
-    green when there is nothing left over.
-    """
+def cells_merge_run(other, keep, *, rename=False, source_edits=None):
+    """Use only the resumable store operation; never retry a TypeError blindly."""
     s = st.session_state
     s.pop("_cells_merge_go", None)
     s.pop("_cells_merge_open", None)
     s.pop("_cells_merge_report", None)
     store = cell_store()
     try:
-        with st.status(f"Merging {other} into {keep}…", expanded=True) as box:
+        cells_require_merge_store(store)
+        with st.status(f"{'Renaming' if rename else 'Merging'} {other} → {keep}…", expanded=True) as box:
             def say(text):
                 box.update(label=f"{other} → {keep}: {text}")
-                st.write(f"• {text}")
-
-            if store is None:
-                raise RuntimeError("OneDrive is not connected.")
-            if not hasattr(store, "merge_cells"):
-                raise RuntimeError(
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive. Upload the latest one beside app.py "
-                    "and reboot the app (⋮ → Reboot)")
-
-            say("keeping both cards as they are, so this can be undone")
-            cells_remember(store, "merge", [other, keep],
+            cells_remember(store, "rename" if rename else "merge", [other, keep],
                            note=f"{other} into {keep}")
-            try:
-                got = store.merge_cells(other, keep, progress=say) or {}
-            except TypeError:
-                # an onedrive_store.py from before progress was added
-                say("merging (this copy cannot report its progress)")
-                got = store.merge_cells(other, keep) or {}
-
-            folder = str(got.get("folder")
-                         or onedrive_store.safe_name(other))
-            s["_db_merged_away"] = sorted(
-                set(s.get("_db_merged_away") or ()) | {folder})
-            holder = od_holder()
-            if holder is not None:
-                holder["merged_away"] = sorted(
-                    set(holder.get("merged_away") or ()) | {folder})
-
-            left = []
-            if afm_merge_check is not None:
-                say("checking it against OneDrive")
-                report = afm_merge_check.inspect(store, other, keep)
-                left = report.get("left") or []
-                for good, line in report.get("lines", []):
-                    if good is not True:
-                        st.write(("⚠️ " if good is False else "• ") + line)
-            say("reading the cells again")
-            cells_read_again()
-
-            moved = int(got.get("moved", 0) or 0)
-            summary = (f"{moved} folder(s) and file(s) moved over"
-                       + (f", {len(got['renamed'])} renamed where the name "
-                          "was taken" if got.get("renamed") else ""))
-            if left:
-                box.update(
-                    label=f"⚠️ {other} → {keep} did not finish",
-                    state="error", expanded=True)
-                s["_cells_merge_report"] = dict(
-                    afm_merge_check.inspect(store, other, keep),
-                    pair=(other, keep))
-            else:
-                box.update(
-                    label=f"✅ {other} is part of {keep} now · {summary}",
-                    state="complete", expanded=False)
-                s["_cells_note"] = (
-                    f"✅ {other} is part of {keep} now: {summary}. Its "
-                    "folder is in OneDrive's recycle bin, and ↩️ Recent "
-                    "changes puts the cards back.")
+            got = store.merge_cells(other, keep, progress=say, rename=rename,
+                require_existing=not rename, source_edits=source_edits)
+            cells_after_merge(other, keep, got)
+            summary = f"{got.get('planned', got.get('moved', 0))} file/folder moves verified"
+            if got.get("renamed"):
+                summary += f"; {len(got['renamed'])} names changed to avoid collisions"
+            box.update(label=f"✅ {keep}: {summary}", state="complete", expanded=False)
+            s["_cells_note"] = f"✅ {other} {'renamed to' if rename else 'merged into'} {keep}. {summary}."
+            if got.get("fit_archive"):
+                s["_cells_note"] += " A second legacy fitted record is retained in " + got["fit_archive"].rsplit("/",1)[-1] + "."
     except Exception as exc:
-        note = f"⚠️ Could not merge them: {exc}"
-        if "410" in str(exc) and od_store_gap():
-            note += ("  \n**This one is already fixed.** The "
-                     "onedrive_store.py loaded reads 410 as a failure "
-                     "rather than as “already gone”, which is exactly "
-                     "what a folder recycled by an earlier attempt "
-                     "answers. Upload the newest onedrive_store.py into "
-                     "GitHub beside app.py, on the same branch, then "
-                     "reboot the app (⋮ at the top right → Reboot).")
-        s["_cells_note"] = note
-    app_rerun_here()
+        cells_merge_failure(other, keep, exc, rename=rename, source_edits=source_edits)
+        s["_cells_note"] = f"⚠️ Merge or rename paused: {exc}"
+    st.rerun()
 
 
 def cells_merge_pending(only=None):
-    """
-    Run the merge the button asked for, if there is one.
-
-    There used to be a second button here: press merge, then answer
-    "yes, merge them". One thing the person had decided, asked twice.
-    What that question said is worth knowing, so it is said beside the
-    button instead, before it is pressed, rather than after. The merge
-    itself still happens here and not in the click handler, because a
-    click handler cannot draw and this one has a status box to show.
-    """
     going = st.session_state.get("_cells_merge_go")
+    if going and not is_admin():
+        st.session_state.pop("_cells_merge_go", None)
+        return
     if going and (only is None or going[1] == only):
         cells_merge_run(*going)
 
 
-def cells_merge_report_box():
-    """What the last merge actually did, read back from OneDrive."""
+def cells_merge_switch(pending):
+    """Explicit destination switch: restore the old pre-commit plan first."""
     s = st.session_state
-    got = s.get("_cells_merge_report")
-    if not got:
+    other, saved, requested = pending["other"], pending["keep"], pending["requested"]
+    store = cell_store()
+    try:
+        cells_require_merge_store(store)
+        with st.status(f"Checking whether {other} can safely switch to {requested}…", expanded=True) as box:
+            result = store.prepare_merge_redirect(other, saved, requested,
+                rename=pending.get("requested_rename", False),
+                progress=lambda text: box.update(label=text))
+            box.update(label=f"Previous move plan safely cleared; {result['restored']} file/folder moves restored.",
+                       state="complete", expanded=False)
+    except Exception as exc:
+        # Do not turn this into a retry of the wrong pair. Retain both
+        # choices and the detailed verification failure.
+        s["_cells_retry_merge"] = dict(pending, error=str(exc))
+        s["_cells_note"] = f"⚠️ Safe switch paused: {exc}"
+        db_items_stale()
+        s["_db_cards"] = None
+        s.pop("_cells_catalog", None)
+        db_touch()
+        st.rerun()
         return
-    other, keep = got.get("pair", ("", ""))
+    s.pop("_cells_retry_merge", None)
+    # The old journal is gone only because every original ID was restored.
+    # Normal merge handling now owns any failures of the new operation.
+    cells_merge_run(other, requested, rename=pending.get("requested_rename", False),
+                    source_edits=pending.get("requested_edits"))
+
+
+def cells_merge_report_box():
+    """Display the actual saved pair, not merely the most recent request."""
+    if not is_admin():
+        return
+    s = st.session_state
+    pending = s.get("_cells_retry_merge")
+    if not pending:
+        return
     with st.container(border=True):
-        if got.get("done"):
-            st.success(f"Checked against OneDrive: {other} is merged into "
-                       f"{keep}, and nothing is left over.", icon="✅")
-        elif got.get("done") is None:
-            st.warning(f"{other} → {keep}: the merge could not be checked.",
-                       icon="⚠️")
+        st.warning(f"Unfinished operation: {pending['other']} → {pending['keep']}")
+        st.caption(pending.get("error", ""))
+        if pending.get("conflict"):
+            requested = pending["requested"]
+            st.info(f"Requested destination: {requested}. This differs from the saved destination {pending['keep']}.")
+            st.caption("Switching checks the saved item IDs and restores only the previous merge's own file moves before starting the new pair. It stops if database changes have already begun, a file is missing, or a name is occupied. Do not resume the original pair if it is the wrong biological cell.")
+            if st.button(f"Verify and switch to {requested}", key="cellsb_mergeswitch", type="primary", **STRETCH):
+                cells_merge_switch(pending)
+            import hashlib
+            token = hashlib.sha256(json.dumps([pending["other"], pending["keep"], requested]).encode()).hexdigest()[:16]
+            confirm_old = st.checkbox(f"Actually keep the original destination {pending['keep']}",
+                                      key=f"cellsb_resume_old_confirm_{token}")
+            if st.button(f"Resume original merge into {pending['keep']}", key="cellsb_mergefinish",
+                         disabled=not confirm_old, **STRETCH):
+                cells_merge_run(pending["other"], pending["keep"])
         else:
-            st.error(f"{other} → {keep} did not finish. What is left is "
-                     "below; **Finish it** does the rest.", icon="⚠️")
-        for good, line in got.get("lines", []):
-            st.caption(("✅ " if good else "⚠️ " if good is False else "• ")
-                       + line)
-        b1, b2 = st.columns(2)
-        if not got.get("done") and b1.button(
-                "🔧 Finish it", key="cellsb_mergefinish", type="primary",
-                **STRETCH):
-            store = cell_store()
-            n, said = afm_merge_check.finish(store, other, keep)
-            s["_cells_note"] = ("✅ " if n else "ℹ️ ") + said
-            try:
-                s["_cells_merge_report"] = dict(
-                    afm_merge_check.inspect(store, other, keep),
-                    pair=(other, keep))
-            except Exception:
-                s.pop("_cells_merge_report", None)
-            cells_read_again()
-            app_rerun_here()
-        if b2.button("Hide this", key="cellsb_mergehide", **STRETCH):
-            s.pop("_cells_merge_report", None)
-            app_rerun_here()
+            st.caption("Retry the same pair once OneDrive is available. The saved move plan prevents overwriting existing files. Do not edit or delete either cell while finishing.")
+            if st.button("Resume merge / rename", key="cellsb_mergefinish", type="primary", **STRETCH):
+                cells_merge_run(pending["other"], pending["keep"],
+                                rename=pending.get("rename", False),
+                                source_edits=pending.get("source_edits"))
+        if st.button("Hide reminder", key="cellsb_mergehide", **STRETCH):
+            s.pop("_cells_retry_merge", None)
+            st.rerun()
 
 
 def cells_history_box():
@@ -51829,68 +53200,38 @@ def cells_history_box():
 
 
 def cells_rename_one(old):
-    """
-    ✏️ One cell's ID and its name, changed together.
-
-    The two boxes are read here rather than passed in: a button's args
-    are fixed when the button is drawn, which is before the typing, so
-    passing them would have renamed it to whatever was in the boxes on
-    the run before.
-
-    The ID is the folder everything hangs on, so changing it is the same
-    move merge uses: into a free ID, which renames rather than merges.
-    An ID another cell holds is refused, because that would be a merge
-    and nobody types one of those by accident.
-    """
+    """Callback: rename into a free ID or save only its display name."""
     s = st.session_state
     old = str(old).strip()
     new_id = str(s.get(f"cellsr_id_{old}", old) or "").strip()
     new_name = str(s.get(f"cellsr_name_{old}", "") or "").strip()
+    active = False
     try:
+        require_admin()
         store = cell_store()
         if store is None:
-            raise RuntimeError("OneDrive is not connected")
-        moving = new_id and cells_id_key(new_id) != cells_id_key(old)
-        if moving:
-            taken = {cells_id_key(c): str(c) for c in db_cells()
-                     if str(c).strip() != old}
-            clash = taken.get(cells_id_key(new_id))
-            if clash:
-                s["_cells_note"] = (
-                    f"⚠️ {clash} already uses that ID, so {old} was left "
-                    "as it was. Tick both and merge them if that is what "
-                    "you meant.")
-                return
-            if not hasattr(store, "merge_cells"):
-                raise RuntimeError(
-                    "this copy of onedrive_store.py cannot move folders "
-                    "in OneDrive. Upload the latest one beside app.py")
-        cells_remember(store, "rename", [old, new_id] if moving else [old],
-                       note=f"{old} → {new_id}" if moving else old)
-        now = old
-        if moving:
-            got = store.merge_cells(old, new_id) or {}
-            folder = str(got.get("folder")
-                         or onedrive_store.safe_name(old))
-            s["_db_merged_away"] = sorted(
-                set(s.get("_db_merged_away") or ()) | {folder})
-            holder = od_holder()
-            if holder is not None:
-                holder["merged_away"] = sorted(
-                    set(holder.get("merged_away") or ()) | {folder})
-            now = new_id
-        card = dict(db_card(now) or db_card(old) or {})
-        card["cell"] = now
-        card["name"] = str(new_name).strip()
-        store.save_cell_info(card)
-        s["_cells_note"] = (
-            (f"✅ {old} is {now} now" if moving else f"✅ {now} saved")
-            + (f", named “{card['name']}”" if card["name"] else "")
-            + ". ↩️ Recent changes puts it back."
-            + (" Its old folder is in OneDrive's recycle bin."
-               if moving else ""))
-        cells_read_again()
+            raise RuntimeError("OneDrive is not connected.")
+        if not new_id:
+            raise ValueError("The cell needs an ID.")
+        if new_id != old and cells_id_key(new_id) == cells_id_key(old):
+            raise ValueError("OneDrive treats these IDs as the same folder. Use a genuinely distinct ID.")
+        if cells_id_key(new_id) != cells_id_key(old):
+            cells_require_merge_store(store)
+            if any(cells_id_key(c) == cells_id_key(new_id) for c in store.cell_names()):
+                raise ValueError(f"{new_id} already exists. Select both cells and confirm Merge.")
+            active = True
+            cells_remember(store, "rename", [old, new_id], note=f"{old} → {new_id}")
+            got = store.merge_cells(old, new_id, rename=True, source_edits={"name": new_name})
+            cells_after_merge(old, new_id, got)
+            s["_cells_note"] = f"✅ {old} renamed to {new_id}."
+        else:
+            cells_remember(store, "edit", [old])
+            store.save_cell_info({"cell": old, "name": new_name})
+            cells_read_again()
+            s["_cells_note"] = f"✅ {old} saved."
     except Exception as exc:
+        if active:
+            cells_merge_failure(old, new_id, exc, rename=True, source_edits={"name": new_name})
         s["_cells_note"] = f"⚠️ Could not rename it: {exc}"
 
 
@@ -51931,8 +53272,11 @@ def cells_merge_two(catalog):
         picks = catalog[["Cell", "Name", "Analyses", "Saved", "Date"]].copy()
         picks.insert(1, "", ["👀" if str(c) in look else ""
                              for c in picks["Cell"]])
+        import hashlib
+        pick_id = hashlib.sha256(json.dumps(every).encode()).hexdigest()[:16]
+        pick_key = f"cellsm_pick_{s.get('_cells_merge_selection_ver', 0)}_{pick_id}"
         chosen = st.dataframe(
-            picks, hide_index=True, key="cellsm_pick", height=260,
+            picks, hide_index=True, key=pick_key, height=260,
             on_select="rerun", selection_mode="multi-row", **STRETCH,
             column_config={"": st.column_config.TextColumn(
                 width="small", help="Looks like another cell here.")})
@@ -51991,12 +53335,12 @@ def cells_merge_two(catalog):
                 f"**{other}** goes into **{keep}**: everything it holds "
                 f"moves over, and {other}'s own folder goes to OneDrive's "
                 "recycle bin, where it can be restored. Analyses keep "
-                "their names and settings, and ↩️ Recent changes puts "
-                "the cards back.")
-            k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
-                      type="primary", **STRETCH,
-                      on_click=lambda: s.update(
-                          _cells_merge_go=(other, keep)))
+                "their display names and settings. This is not a full file undo.")
+            confirmation = st.checkbox(f"Confirm keeping {keep} and merging {other}",
+                key="cellsm_confirm_" + hashlib.sha256(json.dumps([other, keep, s.get("_cells_merge_selection_ver", 0)]).encode()).hexdigest()[:16])
+            if k2.button(f"🔗 Merge {other} into {keep}", key="cellsm_go",
+                         type="primary", disabled=not confirmation, **STRETCH):
+                cells_merge_run(other, keep)
             for cell in (a, b):
                 row = catalog[catalog["Cell"].astype(str) == cell]
                 if row.empty:
@@ -52044,14 +53388,12 @@ def cells_merge_box(cell, every):
                      format_func=lambda c: f"{c} (looks like the same cell)"
                      if c in twins else c)
         other = str(s.get(key) or "")
-        m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
-                  type="primary",
-                  on_click=lambda: s.update(_cells_merge_go=(other, cell)),
-                  disabled=not other,
-                  help=f"Everything in it moves into {cell} and its own "
-                       "folder goes to OneDrive's recycle bin, where it "
-                       "can be restored. ↩️ Recent changes puts the cards "
-                       "back.")
+        import hashlib
+        confirm = st.checkbox(f"Confirm merging {other} into {cell}",
+            key="cellsmb_confirm_" + hashlib.sha256(json.dumps([other, cell, s.get("_cells_merge_selection_ver", 0)]).encode()).hexdigest()[:16])
+        if m2.button("🔗 Merge it in", key=f"cellsmb_{cell}", **STRETCH,
+                     type="primary", disabled=not other or not confirm):
+            cells_merge_run(other, cell)
         catalog = cells_catalog()
         his = catalog[catalog["Cell"] == other]
         if not his.empty:
@@ -52933,6 +54275,7 @@ def cells_files_panel(cell, files):
     if not files:
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
+    cells_move_files_box(cell, [dict(f, folder="Files") for f in files], "raw")
     tags = cells_tags(cell)
     used = sorted({str(v) for v in tags.values() if str(v).strip()})
     for n, f in enumerate(files[:40]):
@@ -53085,7 +54428,10 @@ def cells_one(store, items):
              f"🔧 {card.get('cantilever')}" if card.get("cantilever")
              else "", f"k {card.get('k')} N/m" if card.get("k") else "",
              card.get("cell_type") or "", card.get("sample") or "",
-             card.get("condition") or ""]
+             card.get("condition") or "", card.get("cell_source") or "",
+             f"Mouse/donor {card['mouse_donor_id']}" if card.get("mouse_donor_id") else "",
+             card.get("genetic_status") or "", card.get("genotype") or "",
+             f"Passage {card['passage']}" if card.get("passage") else ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
     if not mine.empty:
@@ -53109,6 +54455,10 @@ def cells_one(store, items):
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
     cells_delete_box(cell)
+    if is_admin():
+        st.button("Check unfinished file moves", key=f"afm_check_file_move_{cell}",
+                  on_click=cells_file_move_check, args=(cell,),
+                  help="Recover a previously interrupted file move from OneDrive, even after the app was restarted.")
     fresh = (not rows and not files and f"_cells_files_{cell}" in s
              and not s.get("_db_read_error"))
     if fresh:
@@ -53178,6 +54528,7 @@ def cells_read_again():
     if s.get("_db_read_error"):
         return
     s.pop("_nb_experiments", None)
+    s.pop("_afm_cantilevers_cache", None)
     s.pop("_workspace_figures", None)
     s.pop("_cells_figs", None)
     s.pop("_cells_localthumb", None)
@@ -53197,6 +54548,7 @@ def cells_experiment_notebook(store):
     if not is_admin():
         return
     s = st.session_state
+    registry = cells_cantilevers(store)
     st.subheader("Experiment notebook")
     st.caption("Create an experiment once, then add individual cells as you work. Files can be attached later.")
     if s.get("_db_read_error"):
@@ -53253,8 +54605,15 @@ def cells_experiment_notebook(store):
         title = st.text_input("Experiment title", value=record.get("title", ""))
         a, b = st.columns(2)
         k = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
-        probe = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+        probe_options = cells_cantilever_options(registry, [record.get("probe", "")])
+        probe = b.selectbox("Cantilever / calibration ID", probe_options,
+                            index=probe_options.index(str(record.get("probe") or "")),
+                            format_func=lambda x: cells_cantilever_label(registry, x))
+        st.caption("Registered cantilever IDs set k automatically when saved.")
         notes = st.text_area("Experiment description / general notes", value=record.get("notes", ""), height=220)
+        st.markdown("**Biological defaults for new cells in this experiment**")
+        default_cell_type = st.text_input("Default cell type / cell line", value=record.get("default_cell_type", ""), placeholder="VCM or C2C12")
+        bio_defaults = cells_biology_inputs(record.get("biology_defaults") or {}, key+"_biology")
         # Named for what it will do, so a selection quietly lost cannot
         # look like saving while it is making another record.
         save = st.form_submit_button(
@@ -53262,11 +54621,11 @@ def cells_experiment_notebook(store):
             type="primary")
     if save:
         try:
-            if k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
+            if not cells_cantilever_record(registry, probe) and k.strip() and (not np.isfinite(float(k)) or float(k) <= 0):
                 raise ValueError("Spring constant must be positive and finite.")
             import uuid
             eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
-            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes)
+            updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes, default_cell_type=default_cell_type, biology_defaults=bio_defaults)
             store.save_experiment(updated)
             # Clear the shared cache, not just this copy: it still held
             # the list from before, so the next refresh brought back a
@@ -53296,17 +54655,21 @@ def cells_experiment_notebook(store):
                 opts = loading_options(row.get("loading_type", ""))
                 loading = st.selectbox("Type of Loading", opts, index=opts.index(str(row.get("loading_type") or "")))
                 ck = a.text_input("Spring constant (N/m)", value=str(row.get("k", "")))
-                cp = b.text_input("Cantilever / probe", value=str(row.get("cantilever", "")))
+                cp_options = cells_cantilever_options(registry, [row.get("cantilever", "")])
+                cp = b.selectbox("Cantilever / calibration ID", cp_options,
+                                 index=cp_options.index(str(row.get("cantilever") or "")),
+                                 format_func=lambda x: cells_cantilever_label(registry, x))
+                bio = cells_biology_inputs(row.to_dict(), "nb9_child_bio_"+cell)
                 cn = st.text_area("Cell observations, protocol and planned file names", value=str(row.get("notes", "")), height=180)
                 edit = st.form_submit_button("Save cell notes")
             if edit:
                 try:
-                    if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                    if not cells_cantilever_record(registry, cp) and ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
                         raise ValueError("Spring constant must be positive and finite.")
                     current = store.load_cell_info(cell)
                     if current is None:
                         raise ValueError("Could not read the current cell card; no changes saved.")
-                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn)
+                    current.update(name=name, cell_type=typ, condition=condition, loading_type=loading, k=ck, cantilever=cp, notes=cn, **bio)
                     store.save_cell_info(current)
                     db_cards(refresh=True)
                     st.success("Cell notes saved.")
@@ -53318,11 +54681,15 @@ def cells_experiment_notebook(store):
             cell = st.text_input("Unique cell ID")
             name = st.text_input("Cell title (optional)")
             a, b = st.columns(2)
-            typ = a.text_input("Cell type")
+            typ = a.text_input("Cell type", value=record.get("default_cell_type", ""))
             condition = b.text_input("Condition / treatment")
             loading = st.selectbox("Type of Loading", LOADING_TYPES)
             ck = a.text_input("Spring constant (N/m)", value=record.get("k", ""))
-            cp = b.text_input("Cantilever / probe", value=record.get("probe", ""))
+            cp_options = cells_cantilever_options(registry, [record.get("probe", "")])
+            cp = b.selectbox("Cantilever / calibration ID", cp_options,
+                             index=cp_options.index(str(record.get("probe") or "")),
+                             format_func=lambda x: cells_cantilever_label(registry, x))
+            bio = cells_biology_inputs(record.get("biology_defaults") or {}, "nb9_add_bio_"+selected)
             cn = st.text_area("Cell observations and protocol", height=160)
             files = st.text_area("Planned files / recording details")
             add = st.form_submit_button("Add cell to experiment", type="primary")
@@ -53331,11 +54698,11 @@ def cells_experiment_notebook(store):
                 cell = cell.strip()
                 if not cell or onedrive_store.safe_name(cell) != cell:
                     raise ValueError("Enter a valid unique cell ID.")
-                if ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
+                if not cells_cantilever_record(registry, cp) and ck.strip() and (not np.isfinite(float(ck)) or float(ck) <= 0):
                     raise ValueError("Spring constant must be positive and finite.")
                 if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
                     raise ValueError("That cell ID already exists; choose a unique ID.")
-                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else "")))
+                store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else ""), **bio))
                 db_cards(refresh=True)
                 st.rerun()
             except Exception as exc:
@@ -53377,6 +54744,9 @@ def cells_tab():
         (st.success if note.startswith("✅") else st.warning)(note)
     od_old_store_note("a cell's own name, merging two cells and the "
                       "figures' tags")
+    if is_admin():
+        cells_merge_report_box()
+        cells_file_move_report_box()
     db_warm()
     db_items()
     db_cards()
@@ -53413,6 +54783,9 @@ def cells_tab():
                 st.success("Indexes rebuilt.")
             except Exception as exc:
                 st.error(f"Repair did not complete: {exc}")
+    if s["cells_mode"] == CELLS_MODES[3]:
+        cells_cantilever_registry(store)
+        return
     if s["cells_mode"] == CELLS_MODES[2]:
         cells_experiment_notebook(store)
         return
@@ -53444,19 +54817,20 @@ XC_EACH = ("Every analysis", "Each cell's mean", "Each cell's latest")
 XC_VIEWS = ("📦 By group", "📅 Over time", "🔗 Cell by cell",
             "✳️ Against another")
 # what the dots can be grouped by: (its name, its column in xc_frame)
+XC_BIOLOGY = tuple((label, "_" + field) for label, field in CELL_BIOLOGY_FIELDS.items())
 XC_GROUPS = (("Nothing (all together)", ""), ("Condition", "_condition"),
              ("🏷 Tag (before, after…)", "Tag"),
              ("Cell type", "_cell_type"), ("Sample", "_sample"),
              ("Cantilever", "_cantilever"), ("Spring constant k", "_k"),
              ("Date recorded", "_date"), ("Month recorded", "_month"),
-             ("Cell", "cell"), ("Analysed by", "_by"))
+             ("Cell", "cell"), ("Analysed by", "_by"), *XC_BIOLOGY)
 # what the cells can be chosen by
 XC_FILTERS = (("Condition", "_condition"), ("🏷 Tag", "Tag"),
               ("Cell type", "_cell_type"),
               ("Sample", "_sample"), ("Cantilever", "_cantilever"),
-              ("Analysed by", "_by"))
+              ("Analysed by", "_by"), *XC_BIOLOGY)
 XC_CARD = ("_date", "_month", "_cantilever", "_k", "_cell_type", "_sample",
-           "_condition", "_by", "Tag")
+           "_condition", "_by", "Tag", *(col for _, col in XC_BIOLOGY))
 XC_META = {"item_id", "cell", "kind", "name", "analysed_by", "saved_at",
            "notes", "source", "file", "onedrive_path", "folder_url",
            "video_url", "date", "cell_type", "cell_id"}
@@ -53552,7 +54926,7 @@ def xc_frame(kind):
     for name, column in (("_date", "Date"), ("_cantilever", "Cantilever"),
                          ("_k", "k (N/m)"), ("_cell_type", "Cell type"),
                          ("_sample", "Sample"),
-                         ("_condition", "Condition")):
+                         ("_condition", "Condition"), *((col, label) for label, col in XC_BIOLOGY)):
         frame[name] = (xc_text(frame["cell"].map(card[column]))
                        if column in card else "")
     if kind == XC_FITTING:
