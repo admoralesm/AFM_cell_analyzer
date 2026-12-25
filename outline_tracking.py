@@ -7,6 +7,8 @@ Image-supported and model-reconstructed measurements are kept separate.
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import numpy as np
 from scipy import ndimage as ndi, signal
 
@@ -43,6 +45,26 @@ def _grow(mask, radius):
     out=np.zeros_like(mask)
     out[b:d,a:c]=ndi.distance_transform_edt(~mask[b:d,a:c]) <= float(radius)
     return out
+
+
+def _fill_holes(mask):
+    """Exact binary_fill_holes with its default 4-neighbour connectivity.
+    Background connected to any image edge is exterior; all others are holes.
+    Connected-component labelling avoids repeated morphological propagation."""
+    labels,n=ndi.label(~mask)
+    exterior=np.zeros(n+1,dtype=bool)
+    exterior[labels[0,:]]=True
+    exterior[labels[-1,:]]=True
+    exterior[labels[:,0]]=True
+    exterior[labels[:,-1]]=True
+    exterior[0]=False  # foreground already present
+    return ~exterior[labels]
+
+
+def _close3(mask):
+    """Exact 3x3 square closing, preserving the zero boundary convention."""
+    return ndi.minimum_filter(ndi.maximum_filter(mask,size=3,mode="constant",cval=0),
+                              size=3,mode="constant",cval=0)
 
 
 def _shift(mask, dy, dx):
@@ -230,17 +252,25 @@ class OutlineTracker:
         b,_noise=_mad(feat[outside])
         level=self.sign*(feat-b)-self.threshold
         fg=(level>=0)&~occ
-        fg=ndi.binary_closing(fg, structure=np.ones((3,3),bool)) & ~occ
-        fg=ndi.binary_fill_holes(fg)&~occ
+        fg=_close3(fg) & ~occ
+        fg=_fill_holes(fg)&~occ
         templ=self.mask[y0:y1,x0:x1].astype(np.float32)
         a=float(templ.sum())
         if min(fg.shape[i]-templ.shape[i] for i in (0,1))<0:
             return self.missing()
         # Compare the whole previous shape at each candidate position. The
         # denominator excludes hidden pixels, avoiding a lock onto the ball.
-        match=signal.correlate(fg.astype(np.float32),templ,mode="valid",method="fft")
-        avail=signal.correlate((~occ).astype(np.float32),templ,mode="valid",method="fft")
-        extras=signal.correlate(fg.astype(np.float32),np.ones_like(templ),mode="valid",method="fft")
+        # All three FFTs are independent. Keep the same arrays, correlation
+        # algorithm and result order; the tracker itself is still sequential.
+        fg32=fg.astype(np.float32)
+        pairs=((fg32,templ),((~occ).astype(np.float32),templ),(fg32,np.ones_like(templ)))
+        def correlate(pair):
+            return signal.correlate(*pair,mode="valid",method="fft")
+        executor=getattr(self,"correlation_executor",None)
+        if executor is None:
+            match,avail,extras=map(correlate,pairs)
+        else:
+            match,avail,extras=executor.map(correlate,pairs)
         match=np.clip(match,0,a); avail=np.clip(avail,0,a)
         dice=(2*match/np.maximum(avail+extras,1.))*np.sqrt(avail/max(a,1.))
         yy,xx=np.indices(dice.shape)
@@ -279,7 +309,7 @@ class OutlineTracker:
             combined=visible|hidden
             # Interior holes can be filled in the reconstructed region,
             # but not invented in visible background.
-            combined |= ndi.binary_fill_holes(combined)&occ&zone
+            combined |= _fill_holes(combined)&occ&zone
             hidden=combined&occ
             g=geometry(combined,level,~occ)
         except ValueError:
@@ -391,7 +421,8 @@ def _sample_outline(mask,hidden,cv2):
 
 
 def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
-            probe_diameter_um=30.,progress_callback=None,preview_callback=None,quick_fps=None):
+            probe_diameter_um=30.,progress_callback=None,preview_callback=None,quick_fps=None,
+            parallelism=1):
     """Video adapter: reuse the existing decoder/probe localisation; all
     measurements use the whole-outline tracker above."""
     import cv2
@@ -406,6 +437,7 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         raise ValueError("Enter the sphere's known diameter.")
     start,end=int(start_frame),int(end_frame)
     cap=RobustCapture(video_path)
+    workers=ExitStack()
     try:
         if not cap.isOpened():
             raise ValueError("The video could not be opened.")
@@ -437,6 +469,14 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         base=np.asarray(probe["mask"],bool)|disk
         base=_grow(base,max(2.,min(6.,.035*r))) # blurred rim is not cell
         tracker=OutlineTracker(ref,mask.astype(bool),base)
+        parallelism=max(1,min(3,int(parallelism)))
+        # Bound prefetch to one decoded sample and one normalised sample.
+        # Large images avoid the extra buffer; nothing is kept per source frame.
+        if parallelism>1:
+            tracker.correlation_executor=workers.enter_context(ThreadPoolExecutor(
+                max_workers=parallelism,thread_name_prefix="afm-fft"))
+        decoder=(workers.enter_context(ThreadPoolExecutor(max_workers=1,
+                   thread_name_prefix="afm-decode")) if parallelism>1 and frame.nbytes+ref.nbytes<=32*1024**2 else None)
         quick=quick_fps is not None
         if quick and (not np.isfinite(quick_fps) or not 5<=float(quick_fps)<=60):
             raise ValueError("Quick analysis rate must be between 5 and 60 frames/s.")
@@ -445,6 +485,8 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         if quick and frames[-1]!=end:
             frames=np.append(frames,np.int64(end))
         n=len(frames)
+        if progress_callback is not None and progress_callback(0,n):
+            return None
         status=np.zeros(n,np.uint8);lengths=np.full(n,np.nan);widths=lengths.copy()
         areas=lengths.copy();occluded=lengths.copy();confidence=lengths.copy()
         centers=np.full((n,2),np.nan);axes=centers.copy();ends=np.full((n,2,2),np.nan)
@@ -453,22 +495,35 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
         saved_frames=[];saved_points=[];saved_hidden=[]
         prev_x,prev_y=cx,cy
         live_reference=None
+        def read_sample(i):
+            # Only this function accesses the decoder after the reference.
+            # No random seeks, no synthesized frames and no skipped damage checks.
+            for _ in range(int(frames[i]-frames[i-1])):
+                good,picture=cap.read()
+                if not good or picture is None:
+                    return None
+            stamp=float(cap.get(cv2.CAP_PROP_POS_MSEC))/1000.
+            bad=bool(getattr(cap,"last_was_bad",False))
+            norm=None if bad else A.norm_gray(picture)[0]
+            return picture,stamp,bad,norm
+        stamp=float(cap.get(cv2.CAP_PROP_POS_MSEC))/1000.
+        pending=decoder.submit(read_sample,1) if decoder and n>1 else None
+        processed=0
         for i in range(n):
             if i:
-                # Keep the robust sequential decoder and physical frame IDs.
-                # Skip segmentation (not necessarily decoding) for intervening
-                # frames in quick mode. Detailed mode still reads all frames.
-                for _ in range(int(frames[i]-frames[i-1])):
-                    ok,frame=cap.read()
-                    if not ok or frame is None:
-                        break
-                if not ok or frame is None:
+                sample=pending.result() if decoder else read_sample(i)
+                if sample is None:
+                    # Do not silently advertise an unreadable suffix as a
+                    # successful full-range scientific measurement.
                     break
-            times[i]=float(cap.get(cv2.CAP_PROP_POS_MSEC))/1000.
-            if getattr(cap,"last_was_bad",False):
+                frame,stamp,bad,norm=sample
+                pending=decoder.submit(read_sample,i+1) if decoder and i+1<n else None
+            else:
+                bad=False;norm=ref
+            times[i]=stamp
+            if bad:
                 got=tracker.missing()
             else:
-                norm,_=A.norm_gray(frame)
                 reliable=True
                 if i:
                     try:
@@ -497,6 +552,7 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
             # first directly observed frame is outside the recent window.
             if preview_callback is not None and live_reference is None and status[i]==MEASURED and np.isfinite(lengths[i]) and lengths[i]>0:
                 live_reference=float(lengths[i])
+            processed=i+1
             if i%10==0 or i==n-1:
                 if preview_callback is not None:
                     try:
@@ -510,6 +566,10 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
                         pass
                 if progress_callback is not None and progress_callback(i+1,n):
                     return None
+        if processed<n:
+            raise ValueError(f"Video decoding stopped at frame {int(frames[processed]):,}; "
+                             f"{processed:,} of {n:,} selected frames were processed. "
+                             "Try a shorter range or a repaired copy of the video.")
         # Camera timestamps when usable (retain frame indices for fusion);
         # nominal frame time otherwise. Missing images remain missing.
         nominal=frames/fps
@@ -547,4 +607,7 @@ def analyze(video_path,start_frame,end_frame,cell_outline,probe_circle,
                           effective_sample_fps=float(fps/frame_step),source_frame_count=end-start+1)
         return result
     finally:
-        cap.release()
+        try:
+            workers.close()  # the decoder must stop before its capture is released
+        finally:
+            cap.release()

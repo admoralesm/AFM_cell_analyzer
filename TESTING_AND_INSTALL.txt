@@ -1,0 +1,47 @@
+AFM AUTOMATIC VIDEO TRACKING RESTORE — 24 December 2026
+Source: GitHub admoralesm/AFM_cell_analyzer, main commit
+91c36dc8edf0b825509a281fdd12d5375ddc455d (November 25, 2026).
+The original auto_analysis.py (VERSION 1.9.7) is included under the name
+classic_auto_analysis.py; only its two imports of cell_tracking were renamed.
+classic_cell_tracking.py is byte-for-byte the November source.
+The current December app is retained, with a separate default classic video
+task; old and recent results are not deleted. Current modern analysis files
+are included to make the worker fingerprint identical on website and Mac.
+Relay: 5, engine fingerprint: 4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915
+
+INSTALL: cancel previously queued experimental jobs using Analysis Manager,
+stop the Mac worker with Control-C, unzip, upload the nine .py files together
+to the existing performance-optimization branch (same folder as app.py).
+Do not upload this note or any secrets. Reboot the Streamlit app.
+On the Mac:
+  cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
+  AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
+The launcher pulls the branch; no second manual source copy is needed.
+Website: Analysis Manager > Mac worker > Check Mac worker.
+Video > Automatic cell tracking (Nov 25). Use a short range first;
+mark the known sphere and confirm diameter (editable default 30 um).
+Press Run Automatic Analysis, then Collect completed analysis.
+Inspect the contour and valid-frame count, shortening and speed.
+Toggle Prepare original CSV exports and save options, then Prepare analysis
+for saving to cell, to save via the existing researcher analysis permissions.
+The classic output contains original signed length change and speed; negative
+length change is shortening. The saved compatible trace additionally has
+positive shortening_pct; unmeasurable values remain missing.
+This is not a direct sarcomere-length measurement unless resolved striations
+are actually measured. The classic engine reports that separately.
+A single Mac worker processes one video at a time in every mode.
+Existing queued jobs remain; cancel old jobs explicitly before restarting.
+
+VALIDATION
+- 21 tests passed: source version, synthetic numeric speed, mock OneDrive
+  queue-to-worker result round-trip, stale worker rejection, old request
+  compatibility, deployment loader, single-job limit, saved trace adapter.
+- Nine Python source files parse/compile. Archive checked for corruption.
+- Exact November calculation code verified, with only import renaming.
+- No OpenCV or Streamlit runtime in this test environment; actual WMV decoding,
+  detection, under-probe contour reconstruction, UI rendering, OneDrive access,
+  Mac hardware throughput and user-specific scientific accuracy not tested.
+- The app was not deployed or connected to the user's OneDrive.
+- The old engine does not provide the newer per-frame width/area calculations
+  or manual under-probe interval override. Those remain in the later automatic
+  analysis mode, not mixed into the November calculation.

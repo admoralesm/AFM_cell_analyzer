@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-MODES={"balanced":1,"performance":2,"overnight":3}
+MODES={"balanced":1,"performance":1,"overnight":1}
 MIB=1024*1024
 
 class SerializedStore:
@@ -79,10 +79,17 @@ class Resources:
             if raw.isdigit():
                 rss=int(raw)/1024
             self._cached=dict(mode=self.mode,configured_slots=self.limit,logical_cores=os.cpu_count(),
-                              cpu_pct=round(usage,1),rss_mib=round(rss,1) if rss is not None else None,
+                              cpu_pct=round(usage,1),cpu_total_pct=round(usage/max(1,os.cpu_count() or 1),1),
+                              fft_threads_per_job=self.parallelism(),rss_mib=round(rss,1) if rss is not None else None,
                               memory_mib=round(ram,1) if ram is not None else None,free_memory_pct=free)
             self._sample_at=now
             return dict(self._cached)
+    def parallelism(self):
+        """Independent FFTs per video, budgeted across configured job slots."""
+        if self.mode=="balanced":
+            return 1
+        return max(1,min(3,(os.cpu_count() or 2)//self.limit-1))
+
     def slots(self, sample=None):
         """Conservative Mac admission control. Never cancel running jobs."""
         s=self.snapshot() if sample is None else sample

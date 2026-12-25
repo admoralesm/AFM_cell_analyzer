@@ -25,8 +25,14 @@ import onedrive_store as od
 from afm_permissions import analysis_write
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 3
-SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline"))
+CELL_TRACKING_RELAY_VERSION = 5
+# The immediately preceding engine used exactly these scientific methods and
+# result schemas. Resume its queued requests on the new implementation and
+# allow collection of its already-finished results. No arbitrary version bypass.
+PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6"))
+HISTORY_LIMIT = 120
+SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (
     "Upload the complete Cell Tracking update to GitHub. Reboot Streamlit, restart Start_AFM_GitHub_Worker.command on your Mac, then check the worker."
 )
@@ -46,7 +52,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -161,6 +167,8 @@ class Relay:
             engine = engine_version()
         except FileNotFoundError as exc:
             raise RuntimeError("A matching analysis file is missing. " + CELL_TRACKING_UPDATE) from exc
+        if kind == "classic_automatic":
+            self.verify_cell_tracking_worker(engine)
         if kind == "outline":
             if tracking_mode not in ("quick","detailed"):
                 raise ValueError("Unknown Cell Tracking mode.")
@@ -172,7 +180,7 @@ class Relay:
             if after_id is not None:
                 earlier=self.read(self.job_path(str(after_id))+"/request.json")
                 if (not isinstance(earlier,dict) or earlier.get("kind")!="outline" or
-                    earlier.get("tracking_mode")!="quick" or earlier.get("source")!=source or earlier.get("engine")!=engine):
+                    earlier.get("tracking_mode")!="quick" or earlier.get("source")!=source or earlier.get("engine") not in ({engine} | PREVIOUS_ENGINES)):
                     raise ValueError("Detailed Analysis dependency is not a matching Quick Analysis job.")
         self.ensure()
         if len(self.store._children(self.inbox)) >= MAX_PENDING:
@@ -206,7 +214,7 @@ class Relay:
         request = self.read(self.job_path(ident) + "/request.json")
         if not request or request.get("id") != ident or request.get("protocol") != PROTOCOL:
             raise ValueError("No matching saved Mac job was found.")
-        if request.get("engine") != engine_version():
+        if request.get("engine") not in ({engine_version()} | PREVIOUS_ENGINES):
             raise ValueError("This job used a different analysis version. Keep the original application version to collect it.")
         _source_valid(request.get("source"))
         if request.get("kind") not in SUPPORTED_TASKS:
@@ -498,7 +506,7 @@ def make_live_preview(frame, got, frames, statuses, lengths, baseline, fps, sphe
     return item
 
 
-def compute(kind, video_path, settings, progress, preview=None, quick_fps=None):
+def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, parallelism=1):
     """Only these fixed calls can be executed by the worker."""
     import cell_tracking as ct
     if kind == "outline":
@@ -511,7 +519,16 @@ def compute(kind, video_path, settings, progress, preview=None, quick_fps=None):
             options["preview_callback"]=preview
         if quick_fps is not None:
             options["quick_fps"]=quick_fps
+        if parallelism>1:
+            options["parallelism"]=parallelism
         return analyze(video_path, progress_callback=progress, **settings, **options)
+    if kind == "classic_automatic":
+        from classic_auto_analysis import AutoCellAnalysis
+        allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",
+                   "hint_xy", "probe_hint", "cell_outline"}
+        if not isinstance(settings, dict) or set(settings) != allowed:
+            raise ValueError("Invalid November automatic-analysis settings.")
+        return AutoCellAnalysis.analyze(video_path, progress_callback=progress, **settings)
     if kind == "automatic":
         from auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",

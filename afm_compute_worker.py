@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
-# Stable, modest threading for a laptop; no Streamlit import here.
+# Parallelism is allocated by our video pipeline, not multiplied by BLAS
+# thread pools inside small matrix-vector products. Must precede NumPy import.
 for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-    os.environ.setdefault(key, "2")
+    os.environ[key] = "1"
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -98,8 +99,13 @@ class Worker:
         started = time.time()
         done = total = 0
         cancelled = False
-        last_poll = -1e9
         first_tick = None
+        progress_lock = threading.Lock()
+        monitor_stop = threading.Event()
+        monitor_wake = threading.Event()
+        last_advance = time.monotonic()
+        history = []
+        monitor = None
         latest_preview = None
         last_preview = -1e9
         input_started=None
@@ -110,9 +116,9 @@ class Worker:
         def observe_preview(*args):
             nonlocal latest_preview, last_preview
             now = time.monotonic()
-            # No extra reads or writes. Generate a preview only on a regular
-            # progress publication tick, at most every 30 seconds.
-            if now-last_poll < rp.POLL_SECONDS or now-last_preview < rp.PREVIEW_SECONDS or MANAGER.remaining()>0:
+            # No extra reads or writes. Generate a preview at most every
+            # 30 seconds for the next regular progress publication.
+            if now-last_preview < rp.PREVIEW_SECONDS or MANAGER.remaining()>0:
                 return
             last_preview = now
             try:
@@ -122,61 +128,114 @@ class Worker:
                 pass
 
         def status(state, error=None, final=False):
+            # Snapshot local counters once. No network access under the lock.
+            now=time.monotonic()
+            with progress_lock:
+                n, target, first, advance, preview = done,total,first_tick,last_advance,latest_preview
             elapsed = time.time() - started
-            eta = None
-            if state == "Processing" and first_tick and done > first_tick[1] and total > done:
-                eta = (time.monotonic() - first_tick[0]) * (total - done) / (done - first_tick[1])
-            data = {"id": ident, "state": state, "done": done, "total": total,
-                    "elapsed": elapsed, "eta": eta, "at": time.time()}
-            if state=="Processing" and latest_preview is not None:
-                data["preview"]=latest_preview
+            eta = rate = None
+            if first and n > first[1]:
+                rate=(n-first[1])/max(.001,now-first[0])
+                if state=="Processing" and target>n and rate>0:
+                    eta=(target-n)/rate
+            data={"id":ident,"state":state,"done":n,"total":target,
+                  "elapsed":elapsed,"eta":eta,"at":time.time(),
+                  "engine":self.engine,"seconds_since_progress":round(max(0.,now-advance),1)}
+            if state=="Processing" and preview is not None:
+                data["preview"]=preview
             if download_s is not None:
                 data["input_s"]=round(download_s,1)
             if compute_s is not None:
                 data["compute_s"]=round(compute_s,1)
             if returning_started is not None and final:
-                data["return_s"]=round(time.monotonic()-returning_started,1)
-            if state in ("Downloading","Processing","Returning result"):
-                data["resources"]=self.resource_status()
-                if first_tick and done>first_tick[1]:
-                    data["frames_per_s"]=round((done-first_tick[1])/max(.001,time.monotonic()-first_tick[0]),2)
+                data["return_s"]=round(now-returning_started,1)
+            if state in ("Downloading","Processing","Returning result") or final:
+                resources=self.resource_status()
+                data["resources"]=resources
+                if rate is not None:
+                    data["frames_per_s"]=round(rate,2)
+                if target>0:
+                    # Every sample uses the same existing small status file.
+                    # Keep the start plus the last 119 samples, no history reads.
+                    previous=history[-1] if history else None
+                    point={"elapsed":round(elapsed,1),"done":n,"total":target,
+                           "cpu_total_pct":resources.get("cpu_total_pct"),
+                           "rss_mib":resources.get("rss_mib")}
+                    if previous and point["elapsed"]>previous["elapsed"]:
+                        point["rate"]=round(max(0,n-previous["done"])/(point["elapsed"]-previous["elapsed"]),2)
+                    else:
+                        point["rate"]=None
+                    if not previous or point["elapsed"]>previous["elapsed"]:
+                        history.append(point)
+                    elif n!=previous["done"]:
+                        # On very short jobs preserve the actual final count.
+                        point["rate"]=previous["rate"]
+                        history[-1]=point
+                    if len(history)>rp.HISTORY_LIMIT:
+                        del history[1:len(history)-rp.HISTORY_LIMIT+1]
+                    data["history"]=list(history)
             if error:
                 data["error"] = str(error)[:700]
             if final:
                 data["finished"] = time.time()
                 return self._retry_publish(lambda: self.relay.write(status_path, data))
             self.relay.write(status_path, data)
+            if state=="Processing" and target:
+                log(f"Job {ident[:8]}: {n:,}/{target:,} ({100*n/target:.1f}%)"
+                    + (f" · {rate:.1f}/s" if rate is not None else "")
+                    + (f" · ETA {eta/60:.1f} min" if eta is not None else ""))
 
         def check_cancel():
             data = self.relay.read(job_path + "/cancel.json")
             return bool(data and data.get("id") == ident)
 
         def progress(n, n_total):
-            nonlocal done, total, cancelled, last_poll, first_tick
+            nonlocal done,total,first_tick,last_advance
             if self.stop_event.is_set():
                 raise WorkerStopped()
-            done, total = int(n), int(n_total)
-            now = time.monotonic()
-            if first_tick is None:
-                first_tick = (now, done)
-            if now - last_poll >= rp.POLL_SECONDS:
-                last_poll = now
+            now=time.monotonic()
+            with progress_lock:
+                if int(n)>done:
+                    last_advance=now
+                done,total=int(n),int(n_total)
+                if first_tick is None:
+                    first_tick=(now,done)
+                    monitor_wake.set()
+                return cancelled
+
+        def monitor_progress():
+            nonlocal cancelled
+            # Network waits must not interrupt decoding or contour tracking.
+            # One monitor per job; it writes at most once per previous cadence.
+            monitor_wake.wait(rp.POLL_SECONDS)
+            while not monitor_stop.is_set():
                 try:
-                    cancelled = check_cancel()
-                    if not cancelled:
+                    if MANAGER.remaining()<=0:
+                        if check_cancel():
+                            with progress_lock:
+                                cancelled=True
+                            break
                         status("Processing")
-                    self.heartbeat("Processing")
+                        self.heartbeat("Processing")
                 except Exception:
-                    # A temporary status-write failure must not stop analysis.
+                    # OneDrive may be briefly unavailable; local computation
+                    # continues. Age of last publication is visible in the UI.
                     pass
-            return cancelled
+                if monitor_stop.wait(rp.POLL_SECONDS):
+                    break
+
+        def stop_monitor():
+            monitor_stop.set()
+            monitor_wake.set()
+            if monitor is not None:
+                monitor.join()
 
         try:
             if request is None:
                 request=self.request_for(entry)
             if not request or request.get("id") != ident or request.get("protocol") != rp.PROTOCOL:
                 raise ValueError("Invalid processing request.")
-            if request.get("engine") != self.engine:
+            if request.get("engine") not in ({self.engine} | rp.PREVIOUS_ENGINES):
                 raise ValueError("The Mac and website have different analysis files. Update both copies together.")
             source = request["source"]
             rp._source_valid(source)
@@ -209,15 +268,22 @@ class Worker:
                                 options["quick_fps"]=float(request.get("quick_fps",20.))
                             if request.get("live_preview") is True:
                                 options["preview"]=observe_preview
-                        # SciPy's FFT operations are independent within each
-                        # frame. Keep sequential tracker state and bound the
-                        # FFT threads to avoid oversubscribing the laptop.
+                        parallelism=(self.resources.parallelism() if hasattr(self.resources,"parallelism") else 1)
+                        if request["kind"]=="outline" and parallelism>1:
+                            options["parallelism"]=parallelism
                         from scipy import fft
                         compute_started=time.monotonic()
-                        with fft.set_workers(2 if self.resources.mode=="performance" else 1):
-                            result=rp.compute(request["kind"],str(video),request["settings"],progress,**options)
-                        compute_s=time.monotonic()-compute_started
-                        cancelled=cancelled or check_cancel()
+                        monitor=threading.Thread(target=monitor_progress,name="afm-status-"+ident[:8],daemon=True)
+                        monitor.start()
+                        try:
+                            with fft.set_workers(1):
+                                result=rp.compute(request["kind"],str(video),request["settings"],progress,**options)
+                            compute_s=time.monotonic()-compute_started
+                        finally:
+                            # Join before publishing result/terminal status so
+                            # a delayed progress update cannot overwrite it.
+                            stop_monitor()
+                        cancelled=cancelled or self._retry_publish(check_cancel)
                         if not cancelled:
                             if result is None:
                                 raise RuntimeError("The analysis did not produce a result.")
@@ -225,9 +291,10 @@ class Worker:
                             returning_started=time.monotonic()
                             payload=rp.pack_result(result)
                             del result
-                            status("Returning result")
+                            self._retry_publish(lambda:status("Returning result"))
                             self._retry_publish(lambda:self.relay.store.upload(job_path,"result.zip",payload))
-                            done=max(done,total)
+                            # The tracker reports actual processed samples.
+                            # Do not fabricate completion counters.
                             del payload
             status("Cancelled" if cancelled else "Completed", final=True)
             log(f"Job {ident[:8]}: {'Cancelled' if cancelled else 'Completed'}.")
@@ -305,7 +372,11 @@ class Worker:
                                 new_count+=1
                                 if new_count>=4:
                                     break
-                        for entry in self.ready_entries(pending,metadata,active):
+                        ready=self.ready_entries(pending,metadata,active)
+                        if any((metadata.get(k) or {}).get("tracking_mode")=="quick" for k in active) or any(
+                            (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick" for e in ready):
+                            ready=[e for e in ready if (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick"]
+                        for entry in ready:
                             if len(active)>=slots:
                                 break
                             ident=entry["name"].removesuffix(".json")
@@ -338,7 +409,7 @@ def main():
         worker = Worker(rp.Relay(connect(args.secrets)),mode=args.mode)
         try:
             import cv2
-            cv2.setNumThreads(2 if args.mode=="performance" else 1)
+            cv2.setNumThreads(2 if args.mode!="balanced" else 1)
         except Exception:
             pass
         try:
