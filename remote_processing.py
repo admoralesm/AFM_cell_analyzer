@@ -1,0 +1,386 @@
+"""AFM's private OneDrive job relay. No listener, tunnel, pickle, or arbitrary tasks.
+
+The Streamlit process submits a fixed scientific operation on an existing cell
+video. A single trusted Mac worker reads the queue using the same OneDrive
+configuration, runs the existing engines, and returns numeric arrays. Original
+cell files and saved scientific analyses are not modified by this relay.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+import uuid
+import zipfile
+
+import numpy as np
+
+import onedrive_store as od
+from afm_permissions import analysis_write
+
+PROTOCOL = 1
+POLL_SECONDS = 20
+HEARTBEAT_SECONDS = 60
+MAX_INPUT = 500 * 1024 * 1024
+MAX_RESULT = 128 * 1024 * 1024
+MAX_PENDING = 20
+TERMINAL = {"Completed", "Cancelled", "Failed"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".m4v", ".webm", ".mpg", ".mpeg"}
+ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def engine_version():
+    h = hashlib.sha256()
+    for name in ("auto_analysis.py", "cell_tracking.py", "remote_processing.py"):
+        h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
+    return h.hexdigest()
+
+
+def file_origin(path, cell, name, folder, data=None):
+    """Bind a request to the exact bytes previously opened in the browser."""
+    if data is None:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+    else:
+        digest = hashlib.sha256(data).hexdigest()
+    stat = os.stat(path)
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+            "cell": od.safe_name(str(cell)), "name": str(name), "folder": str(folder or ""),
+            "sha256": digest}
+
+
+def origin_for(path, origin):
+    if not isinstance(origin, dict) or origin.get("path") != str(path):
+        raise ValueError("For Mac processing, open a video already saved in a cell in OneDrive (Cells → Pictures/Videos → Open in Video tab).")
+    stat = os.stat(path)
+    if stat.st_size != origin["size"] or stat.st_mtime_ns != origin["mtime_ns"]:
+        raise ValueError("The loaded video changed. Reopen it from the cell before sending it to the Mac.")
+    return {k: origin[k] for k in ("cell", "name", "folder", "size", "sha256")}
+
+
+def _source_valid(source):
+    if not isinstance(source, dict):
+        raise ValueError("Invalid video source.")
+    cell, name, folder = source.get("cell"), source.get("name"), source.get("folder")
+    if not isinstance(cell, str) or not cell or not isinstance(name, str) or not name:
+        raise ValueError("Missing cell or video name.")
+    if not all(not any(c in x for c in ("/", "\\", "\x00")) and x not in (".", "..") for x in (cell, name)):
+        raise ValueError("Invalid cell or video name.")
+    if folder not in ("", "Files", "Pictures") or Path(name).suffix.lower() not in VIDEO_EXTENSIONS:
+        raise ValueError("Only a video in an existing cell can be processed.")
+    if type(source.get("size")) is not int or not 0 < source["size"] <= MAX_INPUT:
+        raise ValueError("Video size outside the 500 MB worker limit.")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256", ""))):
+        raise ValueError("Missing video fingerprint.")
+
+
+def _plain(value):
+    """Only JSON data travels in requests. No callable or path supplied."""
+    if isinstance(value, np.ndarray):
+        return _plain(value.tolist())
+    if isinstance(value, np.generic):
+        return _plain(value.item())
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain(x) for x in value]
+    if value is None or isinstance(value, (str, int, bool, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("A processing setting is not finite.")
+        return value
+    raise TypeError("Unsupported processing setting.")
+
+
+def _json_bytes(value):
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+class Relay:
+    def __init__(self, store):
+        self.store = store
+        self.root = f"{str(store.root_folder).strip('/')}/_afm_processing"
+        self.inbox = self.root + "/inbox"
+        self.jobs = self.root + "/jobs"
+
+    def ensure(self):
+        with analysis_write():
+            self.store.ensure_path(self.inbox)
+            self.store.ensure_path(self.jobs)
+
+    def job_path(self, ident):
+        if not ID_RE.fullmatch(str(ident)):
+            raise ValueError("Invalid job ID.")
+        return self.jobs + "/" + ident
+
+    def read(self, path):
+        try:
+            return json.loads(self.store._download(path).decode("utf-8"))
+        except od.OneDriveError as exc:
+            if od._missing(exc):
+                return None
+            raise
+
+    def write(self, path, value):
+        parent, name = path.rsplit("/", 1)
+        with analysis_write():
+            self.store.upload(parent, name, _json_bytes(value))
+
+    def submit(self, kind, source, settings, label, signature):
+        _source_valid(source)
+        if kind not in ("tracking", "automatic"):
+            raise ValueError("Unknown processing task.")
+        self.ensure()
+        if len(self.store._children(self.inbox)) >= MAX_PENDING:
+            raise RuntimeError("The Mac processing queue is full. Wait for existing jobs.")
+        ident = uuid.uuid4().hex
+        job = self.job_path(ident)
+        with analysis_write():
+            self.store.ensure_folder(ident, self.jobs)
+        request = {"protocol": PROTOCOL, "id": ident, "engine": engine_version(),
+                   "kind": kind, "source": source, "settings": _plain(settings),
+                   "label": str(label)[:240], "created": time.time()}
+        encoded = _json_bytes(request)
+        if len(encoded) > 256 * 1024:
+            raise ValueError("The tracking settings are too large.")
+        self.write(job + "/request.json", request)
+        # Publish the inbox marker last. No duplicate video upload.
+        self.write(f"{self.inbox}/{ident}.json", request)
+        return RemoteJob(self, ident, signature, label, kind, request=request)
+
+    def recover(self, ident):
+        request = self.read(self.job_path(ident) + "/request.json")
+        if not request or request.get("id") != ident or request.get("protocol") != PROTOCOL:
+            raise ValueError("No matching saved Mac job was found.")
+        if request.get("engine") != engine_version():
+            raise ValueError("This job used a different analysis version. Keep the original application version to collect it.")
+        _source_valid(request.get("source"))
+        if request.get("kind") not in ("tracking", "automatic"):
+            raise ValueError("Unknown job type.")
+        return RemoteJob(self, ident, None, request["label"], request["kind"], request=request)
+
+    def heartbeat(self):
+        data = self.read(self.root + "/worker.json")
+        if not data:
+            return "Mac worker has not connected yet."
+        try:
+            age = max(0.0, time.time() - float(data["at"]))
+            if age > 180 or data.get("state") == "Stopped":
+                return "Mac worker is offline or asleep. Queued jobs will wait."
+            if data.get("engine") != engine_version() or data.get("protocol") != PROTOCOL:
+                return "Mac worker version differs. Update both copies together."
+            return "Mac worker online · " + str(data.get("state", "Ready"))
+        except (KeyError, TypeError, ValueError):
+            return "Mac worker sent invalid status."
+
+    def pending(self):
+        return sorted((item for item in self.store._children(self.inbox)
+                       if "file" in item and re.fullmatch(r"[0-9a-f]{32}\.json", str(item.get("name", "")))),
+                      key=lambda x: (x.get("createdDateTime", ""), x["name"]))
+
+    def remove_marker(self, entry, ident):
+        if entry.get("name") != ident + ".json":
+            raise ValueError("Invalid queue marker.")
+        # Remove only the exact queue marker, not any source or result files.
+        item_id = entry.get("id")
+        if not item_id:
+            raise RuntimeError("Cannot verify the queue marker item ID.")
+        url = self.store._merge_id_url(item_id)
+        try:
+            with analysis_write():
+                od._request("DELETE", url, token=self.store.token(),
+                            headers={"If-Match": entry["eTag"]} if entry.get("eTag") else None,
+                            tries=0)
+        except od.OneDriveError as exc:
+            if not od._missing(exc):
+                raise
+
+
+class _Cancel:
+    def __init__(self, job):
+        self.job, self.requested = job, False
+
+    def is_set(self):
+        return self.requested
+
+    def set(self):
+        self.job.relay.write(self.job.relay.job_path(self.job.id) + "/cancel.json",
+                             {"id": self.job.id, "at": time.time()})
+        self.requested = True
+
+
+class RemoteJob:
+    """Interface shared with AnalysisJob; reads only every 20 s, not every rerun."""
+    def __init__(self, relay, ident, signature, label, kind, request=None):
+        self.relay, self.id, self.signature, self.label, self.kind = relay, ident, signature, label, kind
+        request = request or {}
+        self.source = request.get("source")
+        self.created = float(request.get("created", time.time()))
+        self.cancel = _Cancel(self)
+        self._state = {"state": "Queued", "done": 0, "total": 0}
+        self._polled = -1e9
+        self._poll_error = None
+
+    def snapshot(self):
+        now = time.monotonic()
+        if now - self._polled >= POLL_SECONDS and self._state["state"] not in TERMINAL:
+            self._polled = now
+            try:
+                state = self.relay.read(self.relay.job_path(self.id) + "/status.json")
+                if state and state.get("id") == self.id and state.get("state") in (
+                        "Queued", "Downloading", "Processing", "Returning result", *TERMINAL):
+                    self._state = state
+                self._poll_error = None
+            except Exception:
+                # Temporary Graph failure is not evidence of a failed calculation.
+                self._poll_error = "OneDrive status temporarily unavailable; check again shortly."
+        state = self._state
+        now = time.time()
+        elapsed = max(0.0, float(state.get("finished", now)) - self.created)
+        return (state["state"], int(state.get("done", 0)), int(state.get("total", 0)),
+                elapsed, state.get("eta"), state.get("error") or self._poll_error)
+
+    @property
+    def result(self):
+        if self._state["state"] != "Completed":
+            raise RuntimeError("The Mac has not finished this analysis.")
+        body = self.relay.store._download(self.relay.job_path(self.id) + "/result.zip")
+        return unpack_result(body)
+
+
+def pack_result(value):
+    """Preserve NumPy dtype, shape, tuples and non-finite scientific values."""
+    sink = io.BytesIO()
+    size = 0
+    count = 0
+    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+        def encode(x):
+            nonlocal size, count
+            if isinstance(x, np.ndarray):
+                if x.dtype.hasobject:
+                    raise ValueError("Object-dtype output is not permitted.")
+                arr = io.BytesIO()
+                np.save(arr, x, allow_pickle=False)
+                body = arr.getvalue()
+                size += len(body)
+                count += 1
+                if size > MAX_RESULT or count > 2000:
+                    raise ValueError("The job result exceeded its safe size limit.")
+                name = f"a{count}.npy"
+                archive.writestr(name, body)
+                return {"array": name}
+            if isinstance(x, np.generic):
+                return encode(x.item())
+            if isinstance(x, dict):
+                return {"dict": [[encode(k), encode(v)] for k, v in x.items()]}
+            if isinstance(x, tuple):
+                return {"tuple": [encode(v) for v in x]}
+            if isinstance(x, list):
+                return {"list": [encode(v) for v in x]}
+            if isinstance(x, float) and not math.isfinite(x):
+                return {"float": "nan" if math.isnan(x) else "inf" if x > 0 else "-inf"}
+            if x is None or isinstance(x, (str, int, bool, float)):
+                return x
+            raise TypeError(f"Unsupported scientific result type: {type(x).__name__}")
+        meta = _json_bytes({"protocol": PROTOCOL, "result": encode(value)})
+        if size + len(meta) > MAX_RESULT:
+            raise ValueError("The job result exceeded its safe size limit.")
+        archive.writestr("manifest.json", meta)
+    return sink.getvalue()
+
+
+def unpack_result(body):
+    if len(body) > MAX_RESULT:
+        raise ValueError("The job result exceeded its safe size limit.")
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        entries = archive.infolist()
+        names = [i.filename for i in entries]
+        if (len(names) != len(set(names)) or len(names) > 2001
+                or sum(i.file_size for i in entries) > MAX_RESULT
+                or any(n != "manifest.json" and not re.fullmatch(r"a[1-9][0-9]*\.npy", n) for n in names)):
+            raise ValueError("Invalid Mac result archive.")
+        data = json.loads(archive.read("manifest.json"))
+        if data.get("protocol") != PROTOCOL:
+            raise ValueError("The Mac result version is not supported.")
+        def decode(x):
+            if not isinstance(x, dict):
+                if x is None or isinstance(x, (str, int, bool, float)):
+                    return x
+                raise ValueError("Invalid result value.")
+            if len(x) != 1:
+                raise ValueError("Invalid result record.")
+            tag, value = next(iter(x.items()))
+            if tag == "array":
+                if value not in names or not re.fullmatch(r"a[1-9][0-9]*\.npy", value):
+                    raise ValueError("Invalid array reference.")
+                # Never unpickle; numeric arrays only.
+                return np.load(io.BytesIO(archive.read(value)), allow_pickle=False)
+            if tag == "tuple":
+                return tuple(decode(v) for v in value)
+            if tag == "list":
+                return [decode(v) for v in value]
+            if tag == "dict":
+                return {decode(k): decode(v) for k, v in value}
+            if tag == "float" and value in ("nan", "inf", "-inf"):
+                return float(value)
+            raise ValueError("Invalid result field.")
+        result = decode(data["result"])
+        if not isinstance(result, dict):
+            raise ValueError("Expected a scientific result dictionary.")
+        return result
+
+
+def compute(kind, video_path, settings, progress):
+    """Only these fixed calls can be executed by the worker."""
+    import cell_tracking as ct
+    if kind == "automatic":
+        from auto_analysis import AutoCellAnalysis
+        allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",
+                   "hint_xy", "probe_hint", "cell_outline", "under_probe"}
+        if not isinstance(settings, dict) or set(settings) != allowed:
+            raise ValueError("Invalid automatic-analysis settings.")
+        return AutoCellAnalysis.analyze(video_path, progress_callback=progress, **settings)
+    if kind != "tracking":
+        raise ValueError("Unknown job type.")
+    required = {"seeds", "markers", "start_frame", "end_frame", "area_anchored", "corrections",
+                "radius", "contrast", "window_size", "gentle", "anchor", "axis_source"}
+    if not isinstance(settings, dict) or set(settings) != required:
+        raise ValueError("Invalid tracking settings.")
+    seeds = np.asarray(settings["seeds"], dtype=np.float32)
+    markers = np.asarray(settings["markers"], dtype=np.float64)
+    if seeds.shape != (4, 2) or markers.shape != (4, 2) or not np.isfinite(seeds).all() or not np.isfinite(markers).all():
+        raise ValueError("Four valid cell markers are required.")
+    start, end = int(settings["start_frame"]), int(settings["end_frame"])
+    radius, contrast = int(settings["radius"]), float(settings["contrast"])
+    if start < 0 or end < start or not 1 <= radius <= 250 or not 0 < contrast <= 50:
+        raise ValueError("Tracking range or parameters are invalid.")
+    corrections = settings["corrections"]
+    if corrections:
+        anchors = {start: seeds}
+        for f, p in corrections.items():
+            f, p = int(f), np.asarray(p, dtype=np.float64)
+            if not start < f <= end or p.shape != (4, 2) or not np.isfinite(p).all():
+                raise ValueError("Invalid correction point.")
+            anchors[f] = p
+        found = ct.track_points_corrected(video_path, anchors, end_frame=end,
+                                          radius=radius, contrast=contrast, progress=progress)
+    elif settings["area_anchored"]:
+        found = ct.track_points_ref(video_path, seeds, start_frame=start, end_frame=end,
+                                    radius=radius, contrast=contrast, progress=progress)
+    else:
+        found = ct.track_points(video_path, seeds, start_frame=start, end_frame=end,
+                                window_size=int(settings["window_size"]), contrast=contrast,
+                                gentle=bool(settings["gentle"]), anchor=bool(settings["anchor"]),
+                                progress=progress)
+    pair = max(((a, b) for a in range(4) for b in range(a + 1, 4)),
+               key=lambda ij: np.linalg.norm(markers[ij[0]] - markers[ij[1]]))
+    found["long_axis_pair"] = pair
+    found["axis_source"] = str(settings["axis_source"])
+    return found

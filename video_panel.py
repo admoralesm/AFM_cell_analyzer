@@ -376,8 +376,9 @@ def tracking_panel(**given):
                  caption="Current tracking points on the reference frame", **p.STRETCH)
     corrections = get_corrections()
     signature = signature_for(markers, corrections)
+    active_job = s.get("_background_tracking_job") is not None or s.get("_background_auto_job") is not None
     if tracking_launch.button("▶️ Start Automatic Tracking", key="mt_go",
-                              disabled=not ready or span < 2,
+                              disabled=not ready or span < 2 or active_job,
                               type="primary", **p.STRETCH):
         kind = "success"
         if automatic:
@@ -392,6 +393,9 @@ def tracking_panel(**given):
                            end_frame, area_anchored, corrections, signature)
 
     # ---- 7 · the readings ---------------------------------------------
+    collect = getattr(p, "collect_tracking_job", None)
+    if collect is not None:
+        collect(signature)
     result = st.session_state.get("mt_result")
     if result is None:
         return
@@ -420,7 +424,7 @@ def tracking_panel(**given):
         "click its true position and save it as a **✅ Keyframe**. "
         "Re-tracking distributes each offset linearly over the preceding "
         "interval.")
-    if corrections and ready and len(markers) == 4 and st.button(
+    if corrections and ready and not active_job and len(markers) == 4 and st.button(
             f"🔁 Re-track with {len(corrections)} "
             f"correction{'' if len(corrections) == 1 else 's'}",
             key="mt_retrack", type="primary", **p.STRETCH):

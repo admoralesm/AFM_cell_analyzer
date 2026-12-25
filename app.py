@@ -40,6 +40,10 @@ import plotly.io as pio
 import streamlit as st
 from analysis_timing import TimedProgress, timed_spinner, duration as _duration
 from analysis_manager import AnalysisJob
+try:
+    import remote_processing as rp
+except Exception:
+    rp = None
 
 
 def _timed_spinner(text):
@@ -11057,7 +11061,7 @@ def video_stage(path, details):
                 clicked = video_panel.stage_image_click(painted, box, int(frame_no),
                                                         mode, video_signature())
             except Exception as exc:
-                st.warning(f"Image selection unavailable: {exc}. Use the rectangular search area in Automatic tracking.")
+                st.warning(f"Image selection unavailable: {exc}. Update video_panel.py AND cell_roi/index.html beside this app.py. Until then, use the rectangular search area in Automatic tracking.")
                 st.image(painted, **STRETCH)
         else:
             st.image(painted, **STRETCH)
@@ -13621,11 +13625,15 @@ def video_from_cell(cell, name, folder):
     s = st.session_state
     try:
         data = cell_store().cell_file(cell, name, folder)
-        destination = os.path.join(tempfile.gettempdir(),
-                                   f"afm_video_{onedrive_store.safe_name(name)}")
+        video_dir = tempfile.mkdtemp(prefix="afm_cell_video_")
+        destination = os.path.join(video_dir, f"afm_video_{onedrive_store.safe_name(name)}")
         with open(destination, "wb") as f:
             f.write(data)
         s["video_path"], s["video_name"] = destination, name
+        if rp is not None:
+            s["_afm_video_origin"] = rp.file_origin(destination, cell, name, folder, data=data)
+        else:
+            s.pop("_afm_video_origin", None)
         s["video_track"] = None
         s["video_saved_frame"] = s["video_saved_frame_index"] = None
         try:
@@ -16533,6 +16541,66 @@ def auto_outline_panel(path, frame_index, circle=None):
     return points if len(points) >= 3 else None
 
 
+def afm_mac_selected():
+    return st.session_state.get("_afm_processor") == "Mac worker"
+
+
+def afm_submit_mac(kind, path, signature, settings):
+    if rp is None:
+        raise RuntimeError("Upload remote_processing.py beside app.py and reboot.")
+    store = cell_store()
+    if store is None:
+        raise RuntimeError("Connect OneDrive before using the Mac worker.")
+    origin = rp.origin_for(path, st.session_state.get("_afm_video_origin"))
+    return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
+
+
+def afm_recovered_source_matches(job, path):
+    if getattr(job, "signature", "local") is not None or rp is None:
+        return False
+    try:
+        return job.source == rp.origin_for(path, st.session_state.get("_afm_video_origin"))
+    except Exception:
+        return False
+
+
+def afm_collect_tracking(signature):
+    """Poll and collect the Mac's four-marker analysis in the normal panel."""
+    s = st.session_state
+    job = s.get("_background_tracking_job")
+    if job is None:
+        return
+    status, done, total, elapsed, eta, error = job.snapshot()
+    st.caption(f"Mac tracking · {status} · {_duration(elapsed)} elapsed · {job.id[:8]}")
+    if total:
+        st.progress(min(1.0, done/max(1,total)), text=f"{done:,} / {total:,} frames")
+    if error:
+        st.warning(error)
+    if status in ("Failed", "Cancelled"):
+        if st.button("Clear tracking job and retry", key="afm_clear_tracking"):
+            s.pop("_background_tracking_job", None)
+            st.rerun()
+    elif status == "Completed":
+        recovered = afm_recovered_source_matches(job, s.get("video_path"))
+        if recovered:
+            st.info("Recovered results use the original job's settings, not the current selection. Check scale before saving.")
+        if job.signature != signature and not recovered:
+            st.warning("Return to the original video, selected points, range and settings to collect this result.")
+        elif st.button("Collect Mac tracking result", key="afm_collect_tracking", type="primary", **STRETCH):
+            try:
+                found = job.result
+                if not isinstance(found, dict) or "points" not in found or "frames" not in found:
+                    raise ValueError("The Mac did not return a valid tracking result.")
+                s["mt_result"] = found
+                s["mt_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
+                s.pop("mt_cedit", None)
+                s.pop("_background_tracking_job", None)
+                s["_app_toast"] = "✅ Mac tracking complete. Review and save your plots normally."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
+
+
 def auto_panel(path, details, run_slot=None):
     """The 🤖 sub-tab: choose a range, press go, read the result."""
     if aa is None or AUTO_ERROR:
@@ -16706,15 +16774,20 @@ def auto_panel(path, details, run_slot=None):
 
     job = st.session_state.get("_background_auto_job")
     launch = run_slot if run_slot is not None else st
+    launch.caption("Processing on the Mac via OneDrive" if afm_mac_selected()
+                   else "Processing on this Streamlit server")
     if launch.button("▶️ Run Automatic Analysis", key="au_go",
-                     type="primary", disabled=job is not None, **STRETCH):
+                     type="primary", disabled=job is not None or st.session_state.get("_background_tracking_job") is not None, **STRETCH):
         try:
-            st.session_state["_background_auto_job"] = AnalysisJob(
-                aa.AutoCellAnalysis.analyze, path, signature,
-                dict(start_frame=int(start), end_frame=int(end),
+            settings = dict(start_frame=int(start), end_frame=int(end),
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
                      hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
-                     under_probe=under), os.path.basename(path))
+                     under_probe=under)
+            st.session_state["_background_auto_job"] = (
+                afm_submit_mac("automatic", path, signature, settings)
+                if afm_mac_selected() else AnalysisJob(
+                    aa.AutoCellAnalysis.analyze, path, signature, settings,
+                    os.path.basename(path)))
             st.rerun()
         except Exception as exc:
             st.error(str(exc))
@@ -16730,19 +16803,28 @@ def auto_panel(path, details, run_slot=None):
                 st.session_state.pop("_background_auto_job", None)
                 st.rerun()
         elif status == "Completed":
-            if job.signature != signature:
+            recovered = afm_recovered_source_matches(job, path)
+            if recovered:
+                st.info("Recovered results use the original job's settings, not the current selection.")
+            if job.signature != signature and not recovered:
                 st.warning("Return to the original video, range and settings to collect this result.")
             elif st.button("Collect completed analysis", key="au_collect", type="primary"):
-                res = job.result
+                try:
+                    res = job.result
+                    if not isinstance(res, dict) or "length_pct" not in res:
+                        raise ValueError("No valid automatic analysis result was returned.")
+                except Exception as exc:
+                    st.error(f"Could not collect the result: {exc}. Retry when OneDrive is available.")
+                    return
                 res["video_path"] = path
-                if res is not None and um_per_px:
+                if um_per_px and not recovered:
                     res["scale_source"] = {
                         "sphere": f"probe sphere, {probe_um:g} µm wide",
                         "tracking": "the corner-tracking setting",
                         "typed": "typed in",
                     }.get(source, res["scale_source"])
                 st.session_state["au_result"] = res
-                st.session_state["au_signature"] = signature
+                st.session_state["au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
                 st.session_state.pop("_background_auto_job", None)
                 st.rerun()
 
@@ -16815,6 +16897,31 @@ def motion_track(path, frame_bgr, markers, start_frame, end_frame,
                 ct.gray_for_lk(frame_bgr, contrast), seeds)
         except Exception:
             pass
+    if afm_mac_selected():
+        if (st.session_state.get("_background_tracking_job") is not None or
+                st.session_state.get("_background_auto_job") is not None):
+            st.warning("Collect or discard the existing background job first.")
+            return False
+        radius = int(st.session_state.get("mt_radius", 15))
+        mt_warn_on_probe(frame_bgr, seeds, radius, contrast)
+        try:
+            settings = dict(seeds=seeds, markers=markers,
+                            start_frame=int(start_frame), end_frame=int(end_frame),
+                            area_anchored=bool(area_anchored),
+                            corrections={int(f): np.asarray(p, dtype=np.float64)
+                                         for f, p in corrections.items()},
+                            radius=radius, contrast=contrast,
+                            window_size=int(st.session_state.get("mt_window", 41)),
+                            gentle=bool(st.session_state.get("mt_gentle", True)),
+                            anchor=bool(st.session_state.get("mt_anchor", True)),
+                            axis_source=st.session_state.get("mt_seed_source", "Four existing markers"))
+            st.session_state["_background_tracking_job"] = afm_submit_mac(
+                "tracking", path, signature, settings)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not send tracking to the Mac: {exc}")
+        return False
+
     bar = _timed_progress(0.0, text="Tracking…")
     seen = {"at": 0.0}
 
@@ -25838,6 +25945,7 @@ def adopt_video(uploaded, widget_key):
     destination = os.path.join(tempfile.gettempdir(), f"afm_video_{uploaded.name}")
     save_upload(uploaded, destination)
     st.session_state["video_path"] = destination
+    st.session_state.pop("_afm_video_origin", None)
     st.session_state["video_name"] = uploaded.name
     st.session_state["video_track"] = None
     # A frame pinned from the previous video is not a frame of this one.
@@ -27084,14 +27192,55 @@ def onedrive_instructions():
 
 # ================================================================ sidebar ==
 
-def _analysis_manager_panel():
+def _afm_processor_panel():
     st.markdown("### Analysis Manager")
-    job = st.session_state.get("_background_auto_job")
+    s = st.session_state
+    if "_afm_processor" not in s:
+        try:
+            default = str(st.secrets.get("afm_worker", {}).get("default", "server")).lower()
+        except Exception:
+            default = "server"
+        s["_afm_processor"] = "Mac worker" if default == "mac" else "This app server"
+    st.radio("Video processing location", ["Mac worker", "This app server"],
+             key="_afm_processor", help="Mac worker sends automatic video tasks to your Mac through OneDrive. Image/force tools still run on this server.")
+    if afm_mac_selected():
+        st.caption("Mac must be awake and running Start_AFM_Worker.command. Open videos from the cell's OneDrive files.")
+        if st.button("Check Mac worker", key="afm_check_mac_worker"):
+            try:
+                if rp is None or cell_store() is None:
+                    raise RuntimeError("Reconnect OneDrive and upload remote_processing.py.")
+                s["_afm_worker_status"] = rp.Relay(cell_store()).heartbeat()
+            except Exception as exc:
+                s["_afm_worker_status"] = f"Cannot check worker: {exc}"
+        if s.get("_afm_worker_status"):
+            st.caption(s["_afm_worker_status"])
+
+
+def _analysis_manager_panel():
+    s = st.session_state
+    key = "_background_tracking_job" if s.get("_background_tracking_job") is not None else "_background_auto_job"
+    job = s.get(key)
     if job is None:
-        st.caption("No background automatic video analysis running.")
+        st.caption("No background video analysis running.")
+        if afm_mac_selected():
+            with st.expander("Recover a previous Mac job"):
+                ident = st.text_input("Mac queue ID", key="afm_recover_id",
+                                      help="Copy the ID shown while the job runs. Reopen the exact original video before collecting.")
+                if st.button("Recover job", key="afm_recover_go"):
+                    try:
+                        if rp is None or cell_store() is None:
+                            raise RuntimeError("Connect OneDrive and install remote_processing.py.")
+                        job = rp.Relay(cell_store()).recover(ident.strip())
+                        k = "_background_tracking_job" if job.kind == "tracking" else "_background_auto_job"
+                        s[k] = job
+                        st.rerun()
+                    except Exception as exc:
+                        st.warning(str(exc))
         return
     status, done, total, elapsed, eta, error = job.snapshot()
     st.caption(f"{job.label} · {status} · {_duration(elapsed)} elapsed")
+    if hasattr(job, "id"):
+        st.caption(f"Mac queue ID: {job.id}")
     if total:
         st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} frames")
     if eta is not None:
@@ -27100,20 +27249,27 @@ def _analysis_manager_panel():
         st.error(error)
     if status in ("Completed", "Failed", "Cancelled"):
         if status == "Completed":
-            st.caption("Return to Automatic analysis to collect and save your result.")
+            st.caption("Return to the original tracking / analysis panel to collect and save your result.")
+            if st.button("Refresh page to collect result", key="_manager_refresh_result"):
+                st.rerun()
         if st.button("Discard job", key="_manager_discard"):
-            st.session_state.pop("_background_auto_job", None)
+            st.session_state.pop(key, None)
             st.rerun()
     else:
         if st.button("Request cancellation", key="_manager_cancel", disabled=job.cancel.is_set()):
-            job.cancel.set()
+            try:
+                job.cancel.set()
+            except Exception as exc:
+                st.warning(f"Cancellation was not sent: {exc}")
         if not hasattr(st, "fragment"):
             st.button("Refresh progress", key="_manager_refresh")
 
 
 with st.sidebar:
+    _afm_processor_panel()
     if hasattr(st, "fragment"):
-        st.fragment(run_every=2 if st.session_state.get("_background_auto_job") else None)(_analysis_manager_panel)()
+        _manager_job = st.session_state.get("_background_tracking_job") or st.session_state.get("_background_auto_job")
+        st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_job else None)(_analysis_manager_panel)()
     else:
         _analysis_manager_panel()
     st.markdown("### ⚙️ Settings")
@@ -31483,6 +31639,7 @@ with tab_motion:
                         sphere_scale=sphere_scale,
                         motion_corrections=motion_corrections,
                         motion_track=motion_track,
+                        collect_tracking_job=afm_collect_tracking,
                         motion_results_panel=motion_results_panel,
                         rerun_keeping_settings=rerun_keeping_settings,
                     )
@@ -31534,6 +31691,7 @@ with tab_video:
                             dest = os.path.join(tempfile.gettempdir(), "afm_linked_video.mp4")
                             va.fetch_video(st.session_state["video_link"], dest, box_token=token)
                         st.session_state["video_path"] = dest
+                        st.session_state.pop("_afm_video_origin", None)
                         st.session_state["video_name"] = "linked video"
                         st.session_state["video_info"] = va.probe(dest)
                         st.session_state["video_track"] = None

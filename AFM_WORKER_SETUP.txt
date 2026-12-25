@@ -1,0 +1,74 @@
+AFM CELL ANALYZER — DEDICATED MAC PROCESSING WORKER
+==================================================
+This update corrects a mixed-version video selection component and introduces
+a private OneDrive relay for automatic video analysis and four-point tracking.
+
+1. Stop the local Streamlit server with Control+C in its Terminal window.
+   You no longer need the local browser application for these two calculations.
+2. Download and extract this ZIP. Copy all included files into the Mac folder
+   that already contains app.py and .streamlit/secrets.toml, preserving the
+   cell_roi and cell_grid subfolder paths. Replace matching files, do not
+   replace the entire destination folder. Do not alter your secrets or
+   .afm-py314 environment. No credentials are included in this update.
+3. Upload the matching files to the GitHub branch that your existing online
+   Streamlit app actually deploys. Preserve the cell_roi/index.html and
+   cell_grid/index.html paths. Commit replacements, not duplicate folders.
+   Start_AFM_Worker.command and this text file can stay on your Mac only.
+   The other files are safe application code. Reboot the existing Cloud app.
+4. In a Mac Terminal, run:
+       cd "/Users/david/Downloads/AFM_cell_analyzer-performance-optimization"
+       bash Start_AFM_Worker.command
+   The script uses the Python environment you already installed, checks that
+   the needed modules are available and configures trusted SSL certificates.
+   Wait for "Mac processing server connected." Keep this Terminal open.
+5. Visit your REGULAR online Streamlit app (not localhost). In the sidebar
+   Analysis Manager, select Video processing location > Mac worker.
+   Click Check Mac worker. It should say online after the worker's heartbeat.
+   This setting defaults to the existing Streamlit server unless you select
+   Mac worker. Optionally, add a separate [afm_worker] TOML section with
+   default = "mac" to the online Streamlit secrets to choose Mac by default.
+6. Open an EXISTING OneDrive video from a cell's Pictures/Videos area, in the
+   Video tab. This is important: direct local uploads and external link videos
+   are not supported by the Mac relay until first saved and reopened from the
+   cell. Select a cell outline or rectangular region and run Automatic Tracking,
+   or choose Automatic Analysis. A reference to the original video (not a
+   duplicate upload) is placed in a queue. The worker fetches the video,
+   verifies its bytes, runs the existing AFM calculation and returns arrays.
+7. Browse other cells while the worker runs. When the Analysis Manager reports
+   Completed, return to the original video settings and click Collect result.
+   Review the usual plots and save them into the cell in the usual way.
+8. If the browser session is lost, note the Mac queue ID and use Recover a
+   previous Mac job, then reopen the exact original cell video. Recovered
+   results are identified as original-job settings; verify the scale and
+   conditions before saving. Only one processing job at a time per browser
+   session and one Mac worker installation is supported.
+
+NOTES
+- For the reported "stage_image_click" error, the matching video_panel.py
+  AND cell_roi/index.html are included. They must accompany app.py.
+- No inbound network port or tunnel is needed. The worker uses existing
+  OneDrive credentials; scientific results remain in your private OneDrive.
+- The Mac must be awake and online. Closing the laptop lid can stop jobs.
+  Interrupted requests remain queued, and if the worker restarts an unfinished
+  scientific job may start again. Cancellation is checked periodically.
+- Progress is updated approximately every 20 seconds to limit API calls.
+- This initial relay offloads the long VIDEO calculations only. Plot creation,
+  previews, AFM image analysis, force processing and fitting still run in the
+  existing web app. OneDrive Graph throttling is still possible.
+- Queue files are in _afm_processing inside the configured OneDrive root.
+  Completed queue markers are removed; request/result files remain for
+  recovery. They are not automatically saved as scientific cell analyses.
+  Do not delete a queue job folder while running or before collecting its
+  results. You may remove old, collected job folders manually if desired.
+- The original scientific model and tracking engine were not changed.
+  The worker and cloud enforce matching engine code; update both together.
+  Existing cell edits, experiments, merges, tags and researcher saves remain
+  on the previous application version's code paths.
+
+TESTING: 16 simulated tests passed (queue dispatch, result serialization,
+cancellation, source fingerprint, version check, recovery, error handling,
+bounded status polling, algorithm dispatch and ROI component checks).
+99 existing OneDrive regression checks passed. Python syntax checks and ZIP
+integrity validated. This execution environment does not have OpenCV or
+Streamlit installed: real video calculations, the browser UI and live Microsoft
+Graph/Mac-to-cloud operation have not been tested. Start with a short video.
