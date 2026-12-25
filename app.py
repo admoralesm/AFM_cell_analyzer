@@ -27266,12 +27266,6 @@ def _analysis_manager_panel():
 
 
 with st.sidebar:
-    _afm_processor_panel()
-    if hasattr(st, "fragment"):
-        _manager_job = st.session_state.get("_background_tracking_job") or st.session_state.get("_background_auto_job")
-        st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_job else None)(_analysis_manager_panel)()
-    else:
-        _analysis_manager_panel()
     st.markdown("### ⚙️ Settings")
     hint("These apply everywhere in the app.")
 
@@ -27988,6 +27982,17 @@ with head_right:
         st.button("🧹 Clear everything", type="primary",
                   key="app_new_cell_go", on_click=app_new_cell, **STRETCH)
     app_admin_box()
+    # The fitting sidebar is hidden on every other tab. Keep the processing
+    # controls in the global header so all researchers can select the worker
+    # and follow their jobs without leaving the current cell or analysis.
+    with st.popover("🖥️ Analysis Manager", **STRETCH,
+                    help="Choose where videos are processed and monitor jobs."):
+        _afm_processor_panel()
+        if hasattr(st, "fragment"):
+            _manager_job = st.session_state.get("_background_tracking_job") or st.session_state.get("_background_auto_job")
+            st.fragment(run_every=(20 if hasattr(_manager_job, "id") else 2) if _manager_job else None)(_analysis_manager_panel)()
+        else:
+            _analysis_manager_panel()
 if st.session_state.get("ui_compact", True):
     st.markdown(COMPACT_CSS, unsafe_allow_html=True)
 
