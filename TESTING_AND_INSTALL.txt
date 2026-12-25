@@ -1,89 +1,84 @@
-AFM CELL ANALYZER — Cell Tracking, saved runs and Mac capacity update (v8)
-Target: performance-optimization branch, existing v6 or v7 deployment.
-Relay version 8. Expected engine: 914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a
+AFM CELL ANALYZER — Version 9: Durable Queue + Automatic Analysis Saves
+Engine: aa64f54849084fe454edbe16eab717da0bc22f2a1bf83db8000a5460eb99ad34
 
 INSTALL
-1. Let the active Mac analysis finish and save any result you want to keep.
-   Then press Control-C in the Mac worker Terminal.
-2. Extract this ZIP. Upload the six .py files directly into the GitHub
-   performance-optimization branch root (beside app.py), replacing existing
-   names and adding video_run_history.py. This text file is instructions only.
-   Keep all other files, the existing requirements and all existing Secrets.
-   Do not upload .streamlit/secrets.toml or private data.
-3. Commit all six files together and reboot the Streamlit app.
-4. On your Mac:
+1. Let an existing active job finish and collect/save its result if it was
+   submitted on the older website. Stop your Mac worker with Control-C.
+2. Extract this ZIP. Upload all 12 Python files together to the root of
+   the performance-optimization branch of admoralesm/AFM_cell_analyzer.
+   GitHub replaces existing files with the same path. Do not upload a
+   containing folder, the ZIP, your secrets or this instructions file.
+   The complete version-matched engine set is included to avoid mismatch.
+3. Reboot the Streamlit app (Manage app -> Reboot).
+4. In Terminal:
    cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
-   git -C .afm-github-code fetch origin performance-optimization
-   git -C .afm-github-code reset --hard FETCH_HEAD
-   (cd .afm-github-code && ../.afm-py314/bin/python -c 'import remote_processing as r; print("Version:", r.CELL_TRACKING_RELAY_VERSION); print("Engine:", r.engine_version()[:12])')
-   Expected: Version: 8; Engine: 914f536cbed5.
    AFM_WORKER_MODE=performance bash Start_AFM_GitHub_Worker.command
-   Leave Terminal open. The hidden checkout is only the GitHub code copy;
-   reset --hard discards any local tracked edits in that checkout.
-5. On the website, Analysis Manager -> Mac worker -> Check Mac worker.
-   Confirm "Mac worker online" and matching Deployment version 8.
+   Keep the worker terminal open. It downloads the GitHub branch.
+5. On website: Analysis Manager -> Check Mac worker. Version 9 must match.
+   Admin -> unlock, Analysis Manager -> load/refresh Mac settings; select
+   Maximum single-video capacity, CPU gas pedal 9 or 10, buffer 1536 MiB;
+   Apply Mac settings. The safety limits may reduce actual workers/buffer.
+   Settings apply before the next video, not to an already running job.
+6. Test one short video before submitting a long queue. Close the website,
+   reopen/unlock Admin and select Analysis Manager -> Load / refresh all
+   jobs. Select the job to see its live progress and shortening chart.
+   Verify the final run appears in the original cell -> Saved video analyses.
+   Refresh saved runs if you were looking at an already-open cell.
 
-USE
-- Video task: Cell Tracking. Open a video already in the cell's OneDrive
-  files. Mark the cell outline and probe sphere if needed, confirm the
-  probe diameter (30 micrometres is the editable starting value) and time
-  range. Start Cell Tracking. The prior November 25 engine follows a cell
-  reference contour and end-motion profiles, not a newly segmented full
-  contour at each frame. It produces shortening, speed, sarcomere and
-  probe-motion outputs; Clip video remains a separate non-tracking task.
-  Recovery options for previously queued tracking jobs appear only when
-  those jobs exist. No new Quick/Detailed jobs are needed.
-- Once the shortening graph appears and the job finishes, click Load
-  full-resolution results and save options. Expand Save this analysis run,
-  give it a name and notes, and save a full version. Researcher saves
-  create new analysis folders; repeated names do not replace older runs.
-- Saved analyses for this video (in Cell Tracking) lists exact source-file
-  matches. Saved video analyses and comparison (in the cell workspace)
-  also lists legacy analyses. Select a saved run, optionally a second,
-  and Load saved results to compare their traces, settings and summary
-  measurements. Open full-resolution run in Cell Tracking restores data,
-  event edits and speed smoothing without tracking again. Older CSV-only
-  analyses can show their trace but do not have recoverable raw arrays or
-  exact video/settings provenance. Save versioned runs for new work.
-- As administrator, select a run and click Publish measurements to Cells
-  list. Reference length, mean local baseline (relaxed) and peak
-  (contracted) length, mean shortening in length units, and contraction
-  amplitude (% of reference length) populate the main Cells list.
-  Missing contractions return no amplitude, not artificial zero. Earlier
-  records are kept, and existing values are picked using the catalog's
-  newest-per-measurement logic. Check the outline/calibration and quality
-  before publishing. Pixel values remain labelled px when no calibration
-  is available. Cell shortening is not identical to direct sarcomere
-  shortening; sarcomere estimates are a separate output.
-- To change capacity, unlock Admin, select Mac worker in Analysis Manager,
-  expand Mac processing capacity, Load / refresh Mac settings, choose
-  Maximum single-video capacity (Turbo), 8 calculation workers and
-  1024 MiB working-buffer budget, Apply Mac settings. Check Mac worker
-  again when idle. Settings apply between videos; no need to restart the
-  Mac for future adjustments. The frame budget is not total RAM usage.
-  The worker keeps one job active and reduces admitted capacity when
-  memory pressure is high or unknown. macOS unified memory also serves
-  other apps. More RAM in use is not itself a speed or accuracy metric.
-- Existing results/AFM/experiment/navigation/admin features are retained
-  in the app; no database migration or deletion is performed.
+BEHAVIOR
+- New Mac Cell Tracking requests use durable OneDrive inbox markers.
+  Multiple videos can be queued, but only one is analyzed at a time.
+  Browser closure and logout do not cancel work. The Mac must stay awake,
+  connected and running; if stopped mid-computation the job remains queued
+  and resumes from the beginning on restart, not from the last frame.
+- Admin can load the persistent queue/history across sessions. Pending
+  requests appear first; completed/failed/cancelled jobs remain accessible.
+  Six rows per page; only explicit catalog refresh reads the full listing.
+  Select a job for its graphs; row status is last observed, so refresh the
+  list whenever necessary. Researchers can follow jobs submitted in their
+  own session and see saved runs in the shared cell history.
+- New successful whole-cell tracking jobs save automatically in the exact
+  original cell as a new Data analysis (stable ID per job). Original event
+  detection, full raw array archive, settings, summary measurements,
+  tags, signed length change and positive percent-shortening traces,
+  speed/sarcomere values, and the original CSV/report exports when
+  available. Auto-saved results are marked Not reviewed (or Needs
+  reanalysis if all lengths are invalid). There is no automatic overwrite
+  of previous analyses or publication to the main cell measurements.
+  Admin can still explicitly publish reviewed measurements. Manual
+  editing/review and saving new versions are retained.
+- Earlier jobs (submitted before version 9), other legacy video tasks,
+  and server-only analysis continue to use the existing manual save.
+- The worker checkpoints the computed arrays to a private local spool
+  beside secrets.toml before trying to save to OneDrive. A failed upload/
+  index save stays pending and retries; other queued requests may proceed
+  during the retry cooldown. The saved item ID is deterministic, so retry
+  repairs an existing item rather than creating another run. Do not delete
+  the private .afm-result-spool directory while there are pending saves.
+  If the original cell was deleted/renamed, restore it before retrying.
+  Avoid moving/renaming/deleting the original cell while jobs are active.
+  The existing shared CSV index is not a distributed transactional
+  database. Concurrent writes in different app processes may still make
+  an index entry disappear; the canonical item remains saved and admin
+  can choose Repair saved analysis listing in the job manager.
+- Queue is capped at 20 pending requests; source limit 500 MB, relay
+  result archive limit 128 MiB, local pending spool 512 MiB.
+- Max/Turbo uses up to 9 calculation workers by default, with an admin
+  slider up to 10, constrained by logical cores and memory pressure.
+  Independent profile extraction and local correlation blocks run in
+  parallel. Ordered decoding, cell and probe tracking state chains
+  remain chronological; no fake CPU/RAM load or sample skipping.
+  Buffer is a working-frame budget, not a target or process RAM limit.
+  Low CPU usage can still occur in serial decode, I/O and final stages.
+  No claim of a measured M5 speedup.
 
 TESTING AND LIMITATIONS
-- All 48 automated tests passed. The suite covers modeled capture, old versus new numeric arrays
-  with parallel batches and clipped/missing sphere, cancellation, speed
-  and sarcomere calculations, source fingerprint, relay mismatch/recovery,
-  saved result archive and CSV export, comparison filtering, run settings,
-  administrator access, memory-pressure limits, and catalog publication.
-- In synthetic tests the full numerical output was unchanged, and the
-  spectral stage used several subprocesses (4.813 s vs 1.457 s, 3.30x in the synthetic benchmark). A Linux test is not a
-  measurement of real MacBook M5 performance; no end-to-end acceleration
-  factor is guaranteed. Larger buffers do not change frame sampling or
-  numerical precision.
-- Real Mac, real experimental videos, OpenCV video decoding, live
-  Streamlit UI, and live authenticated OneDrive weren't available in
-  the test environment. The tests used simulated capture and storage.
-  First run a short video range and inspect the trace and outline,
-  compare saved runs and check the published units; then use a full video.
-- A full result archive must fit the existing 128 MiB safe archive limit.
-  Save/reload uses OneDrive and explicit export/restore may take time.
-  Original desktop CSV/report retains its original speed smoothing;
-  the new timeseries.csv and saved run summary use the chosen smoothing.
+- 62-test final full regression suite passed. Includes real scientific
+  export, synthetic restart and index interruption tests.
+- Numerical tests compare the original November-style tracking outputs
+  with parallel outputs; preserve frame timestamps, missing frames,
+  occluded probe coordinates, contraction and sarcomere outputs.
+- Tested with simulated OneDrive and synthetic capture in Linux. Not
+  tested on your actual Mac M5, real private OneDrive, or Streamlit Cloud.
+  A real end-to-end short video is required after deployment.
+- No user videos, secrets, credentials or scientific data are in this ZIP.

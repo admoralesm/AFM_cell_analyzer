@@ -284,7 +284,7 @@ def _parallel_sarcomere_rows(raw,pmax,w,min_run,nfft,lo,hi,parallelism):
     from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import get_context
     from collections import deque
-    workers = max(1,min(8,int(parallelism)))
+    workers = max(1,min(10,int(parallelism)))
     if workers == 1 or len(raw) < 12000:
         return _sarcomere_chunk(raw,pmax,w,min_run,nfft,lo,hi)
     sl = np.full(len(raw),np.nan)
@@ -958,16 +958,17 @@ class AutoCellAnalysis:
     def _local_shifts(P: np.ndarray, ref: np.ndarray, centers, hw: int,
                       maxs: int, parallelism: int = 1) -> Tuple[np.ndarray, np.ndarray]:
         n = P.shape[0]
-        if n <= 4096:
+        workers = max(1, min(10, int(parallelism)))
+        if n <= 4096 and workers==1:
             return AutoCellAnalysis._local_shifts_block(P, ref, centers, hw, maxs)
-        # Keep a bounded number of independent 4096-row blocks in flight.
+        # Distribute independent correlation rows across the available cores.
         from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(8, int(parallelism)))
+        block = 4096 if workers==1 else min(4096,max(256,(n+workers*4-1)//(workers*4)))
         shifts = np.empty((n,len(centers)),float)
         scores = np.empty_like(shifts)
-        starts = range(0,n,4096)
+        starts = range(0,n,block)
         def work(i):
-            return AutoCellAnalysis._local_shifts_block(P[i:i+4096],ref,centers,hw,maxs)
+            return AutoCellAnalysis._local_shifts_block(P[i:i+block],ref,centers,hw,maxs)
         if workers == 1:
             for i in starts:
                 a,b = work(i)
@@ -1470,7 +1471,7 @@ class AutoCellAnalysis:
             dark_frac = float(Config.AUTO_PROBE_DARK_FRAC)
             conf = float(Config.AUTO_CELL_MATCH_CONF)
             n_done = 0
-            workers = max(1, min(8, int(parallelism)))
+            workers = max(1, min(10, int(parallelism)))
 
             def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
@@ -1478,8 +1479,16 @@ class AutoCellAnalysis:
                                    interpolation=cv2.INTER_AREA)
                 return nrm, small
 
+            def measure_profile(i,nrm,small):
+                prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
+                pmask = small < dark_frac
+                yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),0,pmask.shape[0]-1)
+                xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),0,pmask.shape[1]-1)
+                overlap[i] = float(pmask[yy,xx].mean())
+
             def follow_cells(batch):
                 nonlocal ldx, ldy
+                measurements=[]
                 # This state chain is strictly chronological, as before.
                 for i, stamp, (nrm, small) in batch:
                     t_ms[i] = stamp
@@ -1492,13 +1501,11 @@ class AutoCellAnalysis:
                     if nf > 0:
                         ldx, ldy = ndx, ndy
                     cdx[i], cdy[i], cscore[i] = ldx, ldy, sc
-                    prof[i] = A._strip(nrm, cell, geo, cdx[i], cdy[i]).mean(axis=1)
-                    pmask = small < dark_frac
-                    yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),
-                                 0, pmask.shape[0] - 1)
-                    xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),
-                                 0, pmask.shape[1] - 1)
-                    overlap[i] = float(pmask[yy, xx].mean())
+                    if prep_pool is None:
+                        measure_profile(i,nrm,small)
+                    else:
+                        measurements.append(prep_pool.submit(measure_profile,i,nrm,small))
+                return measurements
 
             def follow_probe(batch):
                 nonlocal prev_small, pcx, pcy, tracking_probe
@@ -1551,8 +1558,10 @@ class AutoCellAnalysis:
                         cell_work=tracker_pool.submit(follow_cells,batch)
                         probe_work=tracker_pool.submit(follow_probe,batch)
                         upcoming=next(batches,None)
-                        cell_work.result()
+                        measurements=cell_work.result()
                         probe_work.result()
+                        for future in measurements:
+                            future.result()
                     for i, _stamp, _frame in batch:
                         if probe is not None and np.isfinite(pxs[i]):
                             dmin = float(np.min(np.hypot(

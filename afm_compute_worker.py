@@ -15,6 +15,8 @@ from pathlib import Path
 import threading
 import time
 import tomllib
+import tempfile
+import afm_auto_archive as archive
 
 import onedrive_store as od
 from afm_request_manager import MANAGER
@@ -43,7 +45,7 @@ def log(message):
 
 
 class Worker:
-    def __init__(self, relay, mode="balanced", resources=None, cache=None):
+    def __init__(self, relay, mode="balanced", resources=None, cache=None, spool_dir=None):
         self.relay = relay
         if not isinstance(relay.store, SerializedStore):
             relay.store = SerializedStore(relay.store)
@@ -55,6 +57,8 @@ class Worker:
         self.stop_event = threading.Event()
         self.active_jobs=0
         self._settings_checked=-1e9
+        self._temp_spool = tempfile.TemporaryDirectory(prefix="afm-spool-") if spool_dir is None else None
+        self.spool_dir = Path(spool_dir or self._temp_spool.name)
 
     def refresh_settings(self,force=False):
         # Configuration is read at most once/minute while idle and once
@@ -115,9 +119,11 @@ class Worker:
         ident = entry["name"].removesuffix(".json")
         job_path = self.relay.job_path(ident)
         status_path = job_path + "/status.json"
+        spool=self.spool_dir / (archive.item_id(ident)+".zip")
         old = self.relay.read(status_path)
         if old and old.get("id") == ident and old.get("state") in rp.TERMINAL:
             self.relay.remove_marker(entry, ident)
+            spool.unlink(missing_ok=True)
             return
         started = time.time()
         done = total = 0
@@ -137,6 +143,8 @@ class Worker:
         compute_s=None
         returning_started=None
         job_capacity=None
+        saved_item=None
+        saving=False
 
         def observe_preview(*args):
             nonlocal latest_preview, last_preview
@@ -182,7 +190,7 @@ class Worker:
                   "engine":self.engine,"seconds_since_progress":round(max(0.,now-advance),1)}
             if state=="Processing" and preview is not None:
                 data["preview"]=preview
-            if shortening is not None and state in ("Processing","Returning result","Completed"):
+            if shortening is not None and state in ("Processing","Returning result","Saving to cell","Save pending","Completed"):
                 data["shortening_preview"] = shortening
             if download_s is not None:
                 data["input_s"]=round(download_s,1)
@@ -190,7 +198,7 @@ class Worker:
                 data["compute_s"]=round(compute_s,1)
             if returning_started is not None and final:
                 data["return_s"]=round(now-returning_started,1)
-            if state in ("Downloading","Processing","Returning result") or final:
+            if state in ("Downloading","Processing","Returning result","Saving to cell","Save pending") or final:
                 resources=self.resource_status()
                 if job_capacity is not None:
                     resources.update(job_capacity)
@@ -217,6 +225,8 @@ class Worker:
                     if len(history)>rp.HISTORY_LIMIT:
                         del history[1:len(history)-rp.HISTORY_LIMIT+1]
                     data["history"]=list(history)
+            if saved_item is not None:
+                data["saved_item"]=saved_item
             if error:
                 data["error"] = str(error)[:700]
             if final:
@@ -284,6 +294,21 @@ class Worker:
                 raise ValueError("The Mac and website have different analysis files. Update both copies together.")
             source = request["source"]
             rp._source_valid(source)
+            autosave=request.get("kind")=="classic_automatic" and request.get("auto_save") is True
+            if autosave and spool.exists():
+                saving=True
+                result, checkpoint_engine, job_capacity=archive.read_checkpoint(spool,request)
+                done=total=len(result.get("t",[]))
+                if "t" in result and "length_pct" in result:
+                    observe_shortening(result["t"],result["length_pct"])
+                status("Saving to cell")
+                saved_item=archive.save_archive(self.relay.store,request,result,
+                              checkpoint_engine,job_capacity)
+                status("Completed",final=True)
+                self.relay.remove_marker(entry,ident)
+                spool.unlink(missing_ok=True)
+                log(f"Job {ident[:8]}: saved to {source['cell']}.")
+                return
             cancelled = check_cancel()
             if not cancelled:
                 input_started=time.monotonic()
@@ -343,11 +368,28 @@ class Worker:
                             # Join before publishing result/terminal status so
                             # a delayed progress update cannot overwrite it.
                             stop_monitor()
-                        cancelled=cancelled or self._retry_publish(check_cancel)
+                        # A completed automatic result is checkpointed before
+                        # any further network access. Cancellation observed
+                        # during measurement still stops the job.
+                        if not autosave:
+                            cancelled=cancelled or self._retry_publish(check_cancel)
                         if not cancelled:
                             if result is None:
                                 raise RuntimeError("The analysis did not produce a result.")
                             result.pop("video_path",None)
+                            if autosave:
+                                # Checkpoint before any network writes. Keep it until
+                                # the immutable result and terminal receipt are durable.
+                                saving=True
+                                archive.checkpoint(self.spool_dir,ident,result,request,self.engine,job_capacity or {})
+                                returning_started=time.monotonic()
+                                status("Saving to cell")
+                                saved_item=archive.save_archive(self.relay.store,request,result,self.engine,job_capacity or {})
+                                status("Completed",final=True)
+                                self.relay.remove_marker(entry,ident)
+                                spool.unlink(missing_ok=True)
+                                log(f"Job {ident[:8]}: saved to {source['cell']}.")
+                                return
                             returning_started=time.monotonic()
                             self._retry_publish(lambda:status("Returning result"))
                             try:
@@ -375,6 +417,14 @@ class Worker:
         except Exception as exc:
             # Infrastructure failures should keep the request queued for
             # retry rather than misreport a scientific failure.
+            if saving:
+                log(f"Job {ident[:8]} save pending: {exc}")
+                try:
+                    status("Save pending",error=exc)
+                except Exception:
+                    pass
+                # Retain inbox marker and checkpoint; retry after normal poll.
+                return
             if isinstance(exc, od.OneDriveError):
                 raise
             status("Failed", error=exc, final=True)
@@ -410,6 +460,7 @@ class Worker:
             return
         active={}
         metadata={}
+        retry_after={}
         pool=ThreadPoolExecutor(max_workers=self.resources.limit,thread_name_prefix="afm-job")
         try:
             while not self.stop_event.is_set():
@@ -419,6 +470,7 @@ class Worker:
                         metadata.pop(ident,None)
                         try:
                             future.result()
+                            retry_after[ident]=time.monotonic()+120
                         except Exception as exc:
                             log(f"Queue task paused: {type(exc).__name__}: {exc}")
                 self.active_jobs=len(active)
@@ -427,6 +479,7 @@ class Worker:
                     self.heartbeat("Ready" if not active else "Processing",force=changed)
                     pending=self.relay.pending()
                     ids={e["name"].removesuffix(".json") for e in pending}
+                    retry_after={k:v for k,v in retry_after.items() if k in ids}
                     for key in list(metadata):
                         if key not in ids and key not in active:
                             metadata.pop(key,None)
@@ -442,7 +495,7 @@ class Worker:
                                 new_count+=1
                                 if new_count>=4:
                                     break
-                        ready=self.ready_entries(pending,metadata,active)
+                        ready=[e for e in self.ready_entries(pending,metadata,active) if time.monotonic()>=retry_after.get(e["name"].removesuffix(".json"),0)]
                         if any((metadata.get(k) or {}).get("tracking_mode")=="quick" for k in active) or any(
                             (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick" for e in ready):
                             ready=[e for e in ready if (metadata.get(e["name"].removesuffix(".json")) or {}).get("tracking_mode")=="quick"]
@@ -479,7 +532,8 @@ def main():
             fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("A worker is already running from this AFM installation.")
-        worker = Worker(rp.Relay(connect(args.secrets)),mode=args.mode)
+        worker = Worker(rp.Relay(connect(args.secrets)),mode=args.mode,
+                        spool_dir=Path(args.secrets).resolve().parent/".afm-result-spool")
         try:
             import cv2
             cv2.setNumThreads(1)  # Avoid oversubscription with our frame/FFT workers.

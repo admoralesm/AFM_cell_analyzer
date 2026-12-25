@@ -839,10 +839,11 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 8
+AFM_EXPECTED_RELAY_VERSION = 9
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
-                    "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py")
+                    "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
+                    "video_review.py", "afm_auto_archive.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -940,7 +941,7 @@ def app_new_cell():
 if st.session_state.pop("_app_new_cell", False):
     _kept = {k: st.session_state[k] for k in (
         "onedrive_store", "_od_tried", "ui_compact", "ui_transparent",
-        "db_who", "_afm_outline_jobs", "_afm_processor", "_background_auto_job", "_background_tracking_job") if k in st.session_state}
+        "db_who", "_afm_outline_jobs", "_afm_processor", "_afm_classic_jobs", "_background_auto_job", "_background_tracking_job") if k in st.session_state}
     for _k in list(st.session_state.keys()):
         del st.session_state[_k]
     st.session_state.update(_kept)
@@ -16713,6 +16714,9 @@ def afm_submit_mac(kind, path, signature, settings, live_preview=False, tracking
     try:
         if kind == "outline":
             return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature, live_preview=live_preview, tracking_mode=tracking_mode, quick_fps=quick_fps, after_id=after_id, priority=priority)
+        if kind=="classic_automatic":
+            return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature,
+                         auto_save=True,analyst=str(st.session_state.get("db_analyst") or ""))
         return rp.Relay(store).submit(kind, origin, settings, origin["name"], signature)
     except ValueError as exc:
         if kind == "outline" and "Unknown processing task" in str(exc):
@@ -16749,7 +16753,7 @@ def afm_collect_tracking(signature):
         recovered = afm_recovered_source_matches(job, s.get("video_path"))
         if recovered:
             st.info("Recovered results use the original job's settings, not the current selection. Check scale before saving.")
-        if job.signature != signature and not recovered:
+        if job.signature != signature and not recovered and not afm_job_matches_video(job,path):
             st.warning("Return to the original video, selected points, range and settings to collect this result.")
         elif st.button("Collect Mac tracking result", key="afm_collect_tracking", type="primary", **STRETCH):
             try:
@@ -17020,6 +17024,12 @@ def classic_save_run_panel(res, path):
     """Explicit new immutable run, including exact raw arrays and original CSVs."""
     import uuid
     import video_run_history as history
+    try:
+        from video_review import REVIEW_LEVELS, add_review_metadata
+    except ImportError:
+        REVIEW_LEVELS=()
+        add_review_metadata=None
+        st.caption("Analysis tags require video_review.py beside app.py. The existing save operation is still available.")
     s=st.session_state
     provenance=res.get("_afm_run_provenance") or {}
     source=provenance.get("source")
@@ -17034,6 +17044,12 @@ def classic_save_run_panel(res, path):
         st.caption(f"Source: {source['cell']} · {source['name']}. Each save creates a new run; previous runs are not overwritten.")
         with st.form("classic_run_save_form"):
             title=st.text_input("Run name",value="Cell Tracking")
+            review_level=tags_text=""
+            if REVIEW_LEVELS:
+                review_level=st.selectbox("Visual review depth",REVIEW_LEVELS,
+                           help="A self-reported review label; this does not change the tracking engine or frame sampling.")
+                tags_text=st.text_input("Additional tags",placeholder="e.g. Pre-compression, baseline, control",
+                           help="Optional comma-separated labels.")
             notes=st.text_area("Notes / what changed",height=80)
             save=st.form_submit_button("Save full analysis to cell",type="primary")
         if save:
@@ -17052,6 +17068,7 @@ def classic_save_run_panel(res, path):
                     if k in ("fft_threads_per_job","frame_buffer_mib","config_revision","mode")}
                 sp=A.speed_series(edited,smooth)
                 history.add_output_metrics(record,edited,sp)
+                labels=add_review_metadata(record,edited,review_level,tags_text) if add_review_metadata else []
                 raw={k:v for k,v in res.items() if k not in ("video_path","_afm_run_provenance")}
                 try:
                     archive=rp.pack_result({"raw":raw,"meta":record["video_run"]})
@@ -17086,6 +17103,8 @@ def classic_save_run_panel(res, path):
                         "Video analysis · "+title.strip(),notes,str(s.get("db_analyst") or ""),item_id=ident)
                 s["_classic_last_saved"]=(source["cell"],str(saved.get("item_id") or ident))
                 st.success("Saved a new analysis run, including full results, settings, trace and original CSVs.")
+                if labels:
+                    st.caption("Tags: "+" · ".join(labels))
             except Exception as exc:
                 st.error(f"Could not save the full run: {exc}")
         if is_admin() and s.get("_classic_last_saved",("",))[0]==source["cell"]:
@@ -17162,6 +17181,19 @@ def classic_restore_run(cell,item,path,source):
         s.pop(key,None)
 
 
+def saved_analysis_tags(row):
+    try:
+        from video_review import tag_text
+        return tag_text(row)
+    except ImportError:
+        # Older deployments can display existing labels without new helper.
+        for key in ("video_analysis_tags","tag"):
+            value=row.get(key)
+            if value is not None and str(value) not in ("","nan","None","<NA>"):
+                return str(value)
+        return ""
+
+
 def classic_history_panel(cell,mine,scope,source=None,path=None):
     """Index-only history, load up to two small previews on explicit request."""
     rows=classic_run_rows(mine,source)
@@ -17176,7 +17208,7 @@ def classic_history_panel(cell,mine,scope,source=None,path=None):
     display=[]
     for r in rows:
         unit=clean(r.get("video_length_unit"))
-        display.append({"Run":r.get("name"),"Video":clean(r.get("video_source_name")) or "Legacy / unknown",
+        display.append({"Run":r.get("name"),"Tags":saved_analysis_tags(r),"Video":clean(r.get("video_source_name")) or "Legacy / unknown",
             "Saved":clean(r.get("saved_at")),"By":clean(r.get("analysed_by")),"Mode":clean(r.get("video_mode")),
             "Start frame":clean(r.get("video_start_frame")),"End frame":clean(r.get("video_end_frame")),
             "Reference length":clean(r.get("video_reference_length")),"Unit":unit,
@@ -17189,9 +17221,13 @@ def classic_history_panel(cell,mine,scope,source=None,path=None):
             "Scale (µm/px)":clean(r.get("video_scale_um_per_px")),"Sphere (µm)":clean(r.get("video_probe_diameter_um")),
             "Outline points":clean(r.get("video_outline_vertices")),"Event edits":clean(r.get("video_edits_count")),
             "Settings ID":str(clean(r.get("video_settings_hash")))[:10],"Engine":str(clean(r.get("video_engine")))[:12]})
-    st.dataframe(pd.DataFrame(display),hide_index=True,height=min(280,70+35*len(display)),**STRETCH)
+    st.dataframe(pd.DataFrame(display),hide_index=True,height=min(280,70+35*len(display)),
+                 column_config={"Tags":st.column_config.TextColumn("Analysis tags",width="large")},**STRETCH)
     item=st.selectbox("Saved analysis",list(recs),format_func=lambda i:str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],
                       key=f"{scope}_selected")
+    tags=saved_analysis_tags(recs[item])
+    if tags:
+        st.caption("Tags: "+tags)
     choices=[i for i in recs if i!=item]
     other=st.selectbox("Compare with (optional)",["",*choices],format_func=lambda i:"None" if not i else str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],key=f"{scope}_compare")
     selected=[item]+([other] if other else [])
@@ -17312,7 +17348,9 @@ def classic_keep_box(res, sp, files, stem):
                 "Automatic video analysis", summary, extra_files=keep,
                 record={"method":"November 25, 2026 · AutoCellAnalysis 1.9.7",
                         "video":stem,"contractions":int(res.get("n_events",0)),
-                        "scale_um_per_px":scale,"valid_frames":int(good.sum())},
+                        "scale_um_per_px":scale,"valid_frames":int(good.sum()),
+                        "tag":f"CSV-only · Native-frame tracking · {100*float(good.mean()):.1f}% valid length · "
+                              + ("Calibrated" if scale else "Pixels only")},
                 said="Original November automatic tracking; signed length change and original CSV exports.",
                 button_text="Save video analysis to cell")
 
@@ -17536,10 +17574,172 @@ def classic_shortening_chart(preview,key,early=False):
         st.caption("These are the measured length changes, not a second quick-tracking pass. Other calculations and full-resolution files may still be preparing.")
 
 
+@st.cache_data(show_spinner=False, max_entries=4, ttl=180)
+def classic_review_frame(path, signature, frame):
+    """A small, short-lived local frame cache; no network or tracking."""
+    import video_review
+    return video_review.read_checked_frame(path, int(frame), ct.cv2)
+
+
+def classic_tracking_inspector(res):
+    """Scroll saved frame measurements independently of the rest of the page."""
+    s=st.session_state
+    if not st.toggle("Inspect tracking frame by frame",key="classic_inspect",value=False):
+        s.pop("_classic_review_flags",None)
+        s.pop("_classic_review_hidden",None)
+        return
+    try:
+        import video_review as review
+    except ImportError:
+        st.warning("Upload video_review.py beside app.py to enable the tracking inspector.")
+        return
+    frames=np.asarray(res.get("frames",[]),dtype=np.int64)
+    if not len(frames):
+        st.info("This result has no saved frame positions.")
+        return
+    path=res.get("video_path")
+    if not path or not os.path.isfile(path):
+        st.info("Open the original video from the cell before inspecting individual frames.")
+        return
+    try:
+        stat=os.stat(path)
+        file_sig=(stat.st_size,stat.st_mtime_ns)
+        provenance=res.get("_afm_run_provenance") or {}
+        if provenance.get("source"):
+            if rp.origin_for(path,s.get("_afm_video_origin"))!=provenance["source"]:
+                raise ValueError("The original video no longer matches the saved analysis.")
+    except (OSError,ValueError) as exc:
+        st.warning(str(exc))
+        return
+    lo,hi=int(frames[0]),int(frames[-1])
+    if res.get("start_frame") is not None:lo=min(lo,int(res["start_frame"]))
+    if res.get("end_frame") is not None:hi=max(hi,int(res["end_frame"]))
+    runkey=(id(res),path,file_sig,lo,hi,s.get("_classic_loaded_run"))
+    slider_key="classic_review_slider"
+    number_key="classic_review_number"
+    if s.get("_classic_review_identity")!=runkey:
+        s["_classic_review_identity"]=runkey
+        s[slider_key]=lo
+        s[number_key]=lo
+        s["_classic_review_flags"]=(runkey,review.flag_indices(res))
+        s.pop("_classic_review_hidden",None)
+    if not s.get("_classic_review_flags") or s["_classic_review_flags"][0]!=runkey:
+        s["_classic_review_flags"]=(runkey,review.flag_indices(res))
+    flags=s["_classic_review_flags"][1]
+    def set_frame(at):
+        if at is not None:
+            n=max(lo,min(hi,int(at)))
+            s[slider_key]=n
+            s[number_key]=n
+    def sync_slider():set_frame(s.get(slider_key,lo))
+    def sync_number():set_frame(s.get(number_key,lo))
+    current=max(lo,min(hi,int(s.get(slider_key,lo))))
+    st.markdown("#### Tracking inspector")
+    st.caption("Review original video frames and the positions recorded by Cell Tracking. No re-analysis or OneDrive transfer is required.")
+    jumps=st.columns(5)
+    jumps[0].button("First",key="classic_review_first",on_click=set_frame,args=(lo,),disabled=current<=lo,**STRETCH)
+    jumps[1].button("−1 frame",key="classic_review_prev",on_click=set_frame,args=(current-1,),disabled=current<=lo,**STRETCH)
+    jumps[2].button("+1 frame",key="classic_review_next",on_click=set_frame,args=(current+1,),disabled=current>=hi,**STRETCH)
+    peak=res.get("peak_frame")
+    jumps[3].button("Peak",key="classic_review_peak",on_click=set_frame,args=(peak,),disabled=peak is None,**STRETCH,
+                    help="Jump to the original detected largest contraction.")
+    jumps[4].button("Last",key="classic_review_last",on_click=set_frame,args=(hi,),disabled=current>=hi,**STRETCH)
+    if lo<hi:
+        slider_col,number_col=st.columns([4,1])
+        slider_col.slider("Video frame",lo,hi,step=1,key=slider_key,on_change=sync_slider)
+        number_col.number_input("Go to frame",min_value=lo,max_value=hi,step=1,key=number_key,on_change=sync_number)
+    else:
+        st.caption(f"Frame {lo:,}")
+    at=int(s.get(slider_key,lo))
+    available_flags={k:v for k,v in flags.items() if len(v)}
+    if available_flags:
+        flag_col,prev_col,next_col=st.columns([2,1,1],vertical_alignment="bottom")
+        reason=flag_col.selectbox("Find frames to review",list(available_flags),
+                format_func=lambda name:f"{name} ({len(available_flags[name]):,})",key="classic_review_flag")
+        flagged=available_flags[reason]
+        prev_at=review.seek_flag(flagged,at,-1)
+        next_at=review.seek_flag(flagged,at,1)
+        prev_col.button("Previous flagged",key="classic_review_prev_flag",on_click=set_frame,args=(prev_at,),
+                        disabled=prev_at is None,**STRETCH)
+        next_col.button("Next flagged",key="classic_review_next_flag",on_click=set_frame,args=(next_at,),
+                        disabled=next_at is None,**STRETCH)
+    opts=st.columns(3)
+    zoom=opts[0].checkbox("Zoom to tracking region",value=True,key="classic_review_zoom")
+    show_area=opts[1].checkbox("Show sampling area",value=True,key="classic_review_area")
+    show_ref=opts[2].checkbox("Show reference sphere",value=False,key="classic_review_ref")
+    shot,problem=classic_review_frame(path,file_sig,at)
+    if shot is None:
+        st.warning(problem or "This frame cannot be decoded.")
+        return
+    ref=res.get("ref_u8")
+    if ref is not None and tuple(np.asarray(ref).shape[:2])!=tuple(shot.shape[:2]):
+        problem="The decoded frame dimensions differ from the tracking reference. Overlay withheld."
+    if problem:
+        st.warning(problem)
+        st.image(shot,channels="BGR",caption="Decoded image — requested frame not confirmed",**STRETCH)
+        return
+    state=review.frame_status(res,at,shot.shape)
+    if state["unread"]:
+        st.warning("Original analysis could not decode this frame. Measurements are unavailable.")
+    elif state["row"] is None:
+        st.info("This frame has no saved measurement (for example, a repeated frame omitted by the engine). No neighboring frame's tracking is substituted.")
+    elif not state["cell_ok"]:
+        st.warning("Cell match was unavailable or below the tracking threshold. The cell boundary and sampling area are withheld.")
+    elif state["length_pct"] is None:
+        st.warning("Cell location matched, but the end measurements did not support a valid length for this frame.")
+    if res.get("probe") and not state["sphere_ok"]:
+        st.warning("Sphere center unavailable or outside the visible frame. No measured sphere circle is drawn.")
+    if zoom and not state["cell_ok"]:
+        st.caption("Zoom falls back to the reference region because the current cell location is unavailable.")
+    hidden=[]
+    if state["cell_ok"]:
+        # Compute the under-probe boundary once per result, not per scrub.
+        # The original routine memoizes in its input, so use a shallow copy
+        # to avoid mutating the scientific result.
+        cached_hidden=s.get("_classic_review_hidden")
+        if cached_hidden is None or cached_hidden[0]!=runkey:
+            cached_hidden=(runkey,classic_video_engine().AutoCellAnalysis.hidden_contours(dict(res["cell"])))
+            s["_classic_review_hidden"]=cached_hidden
+        hidden=cached_hidden[1]
+    raw,overlay=review.inspection_images(shot,res,state,hidden,show_area=show_area,show_reference=show_ref,zoom=zoom)
+    a,b=st.columns(2)
+    a.image(raw,caption=f"Original · frame {at:,}",**STRETCH)
+    b.image(overlay,caption="Tracking overlay · same frame and crop",**STRETCH)
+    st.caption("Green: translated reference outline (not a newly segmented boundary). Orange dashed: region reconstructed under the probe. Cyan markers: measured longitudinal end positions; blue dashed/purple: sampling strip and end windows. Yellow: observed sphere center with the fixed reference radius."
+               + (" Gray dashed: reference sphere location, not a measurement of this frame." if show_ref else ""))
+    def fmt(value,suffix="",digits=2):
+        return "—" if value is None else f"{value:.{digits}f}{suffix}"
+    length=state["length_pct"]
+    radius=state["sphere_radius"]
+    scale=review.number(res.get("um_per_px"))
+    dpx=2*radius if radius is not None else None
+    diameter=fmt(dpx," px",1)
+    if dpx is not None and scale is not None and scale>0:
+        diameter+=f" / {dpx*scale:.2f} µm"
+    c1,c2,c3,c4=st.columns(4)
+    c1.metric("Shortening",fmt(-length if length is not None else None," %"))
+    c2.metric("Cell match",fmt(state["cell_score"]))
+    c3.metric("End match",fmt(state["end_score"]))
+    c4.metric("Sphere shift",fmt(state["sphere_shift"]," px",1))
+    st.caption(f"Time: {fmt(state['time_s'],' s',3)} · Fixed sphere diameter: {diameter} · "
+               + ("Sphere position recorded" if state["sphere_ok"] else "Sphere position unavailable")
+               + ". Match scores are correlation scores, not independent accuracy estimates.")
+    if st.toggle("Show reference picture",key="classic_review_picture",value=False):
+        reference=dict(res,cell=dict(res["cell"]))
+        cached_hidden=s.get("_classic_review_hidden")
+        if cached_hidden is not None and cached_hidden[0]==runkey:
+            reference["cell"]["hidden_contours"]=cached_hidden[1]
+        st.image(classic_auto_overlay(reference),caption="Reference image used by the engine; often an average of the initial frames.",**STRETCH)
+
+
 def classic_auto_results_panel(res):
     """Primary chart first. Do not build any expensive details on ordinary reruns."""
     preview=classic_video_engine().make_shortening_preview(res["t"],res["length_pct"])
     classic_shortening_chart(preview,"classic_final_shortening")
+    if hasattr(st,"fragment"):
+        st.fragment(classic_tracking_inspector)(res)
+    else:
+        classic_tracking_inspector(res)
     if not st.toggle("Show detailed results, additional graphs and save options",key="classic_show_details",value=False):
         return
     classic_auto_details_panel(res)
@@ -17673,41 +17873,6 @@ def classic_auto_details_panel(res):
         if res.get("probe") is None:
             st.caption("No probe was found in the picture.")
 
-    if st.toggle("Show cell outline and sphere inspection images",key="classic_inspect",value=False):
-        if res is not found and res.get("peak_u8") is None \
-                and res.get("peak_frame") is not None:
-            shot = motion_frame(res["video_path"], video_signature(),
-                                int(res["peak_frame"]))
-            if shot is not None:
-                res["peak_u8"] = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
-        p1, p2 = st.columns(2)
-        with p1:
-            st.image(classic_auto_overlay(res),
-                     caption="Reference picture: the cell (green), the part "
-                             "rebuilt under the probe (dashed orange), the long "
-                             "axis and the probe tip (yellow).", **STRETCH)
-        with p2:
-            if res.get("peak_u8") is not None:
-                row = A.index_of_frame(res, res["peak_frame"])
-                st.image(classic_auto_overlay(res, row=row, picture=res["peak_u8"]),
-                         caption=(f"The largest contraction, frame {res['peak_frame']}."
-                                  + (" Sphere not reliably visible." if classic_probe_overlay_position(res,row,res["peak_u8"].shape) is None else "")), **STRETCH)
-            else:
-                frames = res["frames"]
-                st.session_state["au_show"] = clamp_int(
-                    st.session_state.get("au_show", int(frames[0])),
-                    int(frames[0]), int(frames[-1]))
-                at = st.slider("Frame", int(frames[0]), int(frames[-1]),
-                               key="au_show")
-                row = A.index_of_frame(res, int(at))
-                shot = motion_frame(res["video_path"], video_signature(),
-                                    int(frames[row]))
-                if shot is not None:
-                    gray = ct.cv2.cvtColor(shot, ct.cv2.COLOR_BGR2GRAY)
-                    st.image(classic_auto_overlay(res, row=row, picture=gray),
-                             caption=(f"Frame {int(frames[row])}."
-                                      + (" Sphere not reliably visible." if classic_probe_overlay_position(res,row,gray.shape) is None else "")), **STRETCH)
-
 
     if events:
         table = classic_auto_events_table(res, sp)
@@ -17748,7 +17913,7 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
     """Poll at the existing cadence without rerunning navigation or video decoding."""
     status, done, total, elapsed, eta, error = job.snapshot()
     recovered = afm_recovered_source_matches(job,path)
-    matching = job.signature==signature or recovered
+    matching = job.signature==signature or recovered or afm_job_matches_video(job,path)
     if matching and hasattr(job,"shortening_preview"):
         chart=job.shortening_preview()
         if chart is not None:
@@ -17767,9 +17932,15 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
         if error:
             st.error(f"Automatic analysis failed: {error}")
         if st.button("Clear job and retry", key="au_retry"):
-            st.session_state.pop("_background_auto_job", None)
+            if hasattr(job,"id"):
+                st.session_state.get("_afm_classic_jobs",{}).pop(job.id,None)
+            if st.session_state.get("_background_auto_job") is job:
+                st.session_state.pop("_background_auto_job", None)
             st.rerun()
     elif status == "Completed":
+        receipt=getattr(job,"_state",{}).get("saved_item")
+        if receipt:
+            st.success("Automatically saved to cell "+receipt["cell"]+".")
         recovered = afm_recovered_source_matches(job, path)
         if recovered:
             st.info("Recovered results use the original job's settings, not the current selection.")
@@ -17786,7 +17957,7 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
             res["video_path"] = path
             st.session_state.pop("au_ev_edits", None)
             st.session_state.pop("_au_ev_hist", None)
-            if um_per_px and not recovered:
+            if um_per_px and job.signature==signature and not recovered:
                 res["scale_source"] = {
                     "sphere": f"probe sphere, {probe_um:g} µm wide",
                     "tracking": "the corner-tracking setting",
@@ -17801,10 +17972,17 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
                     "engine":getattr(job,"_state",{}).get("engine") or rp.engine_version() if rp is not None else "local",
                     "mode":getattr(job,"_state",{}).get("resources",{}).get("mode") or "server",
                     "capacity":getattr(job,"_state",{}).get("resources",{})}
-            st.session_state.pop("_classic_loaded_run",None)
+            if receipt:
+                st.session_state["_classic_loaded_run"]=receipt["item_id"]
+                db_items_stale()
+            else:
+                st.session_state.pop("_classic_loaded_run",None)
             st.session_state["classic_au_result"] = res
             st.session_state["classic_au_signature"] = ("Recovered Mac job " + job.id) if recovered else signature
-            st.session_state.pop("_background_auto_job", None)
+            if hasattr(job,"id"):
+                st.session_state.get("_afm_classic_jobs",{}).pop(job.id,None)
+            if st.session_state.get("_background_auto_job") is job:
+                st.session_state.pop("_background_auto_job", None)
             st.rerun()
 
 
@@ -17983,12 +18161,25 @@ def classic_auto_panel(path, details, run_slot=None):
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
     signature += "|november25"
 
-    job = st.session_state.get("_background_auto_job")
+    s=st.session_state
+    remote_jobs=s.setdefault("_afm_classic_jobs",{})
+    def matching_job():
+        try:
+            origin=rp.origin_for(path,s.get("_afm_video_origin"))
+        except Exception:
+            return None
+        matches=[j for j in remote_jobs.values() if j.source==origin]
+        # A selected job can be reopened without blocking any other video.
+        return matches[-1] if matches else None
+    job = matching_job() or s.get("_background_auto_job")
+    local_busy=s.get("_background_auto_job") is not None and not hasattr(s.get("_background_auto_job"),"id")
     launch = run_slot if run_slot is not None else st
-    launch.caption("Processing on the Mac via OneDrive" if afm_mac_selected()
+    launch.caption("Mac queue · automatically saved to the original cell · one video at a time" if afm_mac_selected()
                    else "Processing on this Streamlit server")
     if launch.button("▶️ Start Cell Tracking", key="au_go",
-                     type="primary", disabled=job is not None or st.session_state.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values()), **STRETCH):
+                     type="primary", disabled=(local_busy or (job is not None and hasattr(job,"id") and
+                      job.signature==signature and afm_cached_state(job) not in ("Completed","Cancelled","Failed")))
+                     if afm_mac_selected() else (job is not None or s.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values())), **STRETCH):
         try:
             settings = dict(start_frame=int(start), end_frame=int(end),
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
@@ -18003,14 +18194,27 @@ def classic_auto_panel(path, details, run_slot=None):
                     new_job.source=rp.origin_for(path,st.session_state.get("_afm_video_origin"))
                 except Exception:
                     new_job.source=None
-            st.session_state["_background_auto_job"] = new_job
+            if hasattr(new_job,"id"):
+                s.pop("_classic_loaded_run",None)
+                remote_jobs[new_job.id]=new_job
+                # Bound only session references, never the persistent queue.
+                while len(remote_jobs)>40:
+                    remote_jobs.pop(next(iter(remote_jobs)))
+                s["_durable_queue_refresh"]=True
+            else:
+                s["_background_auto_job"]=new_job
             st.rerun()
         except Exception as exc:
             st.error(str(exc))
-    job = st.session_state.get("_background_auto_job")
+    job = matching_job() or s.get("_background_auto_job")
     if job is not None and getattr(job, "kind", None) != "classic_automatic":
         st.info("Another analysis is in progress. Use Analysis Manager or the corresponding video task to finish or cancel it.")
         return
+    if job is not None and s.get("_classic_loaded_run") and (s.get("classic_au_result") or {}).get("video_path")==path:
+        if st.button("Show queued / latest job",key="classic_show_queued"):
+            s.pop("_classic_loaded_run",None)
+            st.rerun()
+        job=None
     if job is not None:
         if hasattr(st,"fragment") and hasattr(job,"id"):
             interval = 20 if getattr(job,"_state",{}).get("state") not in ("Completed","Failed","Cancelled") else None
@@ -18298,7 +18502,7 @@ def afm_progress_graph(job, snapshot, key):
     unit="samples" if getattr(job,"tracking_mode","detailed")=="quick" else "frames"
     resources,rate=job.telemetry() if hasattr(job,"telemetry") else ({},None)
     resources=resources if isinstance(resources,dict) else {}
-    active=state in ("Downloading","Processing","Returning result")
+    active=state in ("Downloading","Processing","Returning result","Saving to cell","Save pending")
     if total:
         fraction=min(1.,max(0.,done/max(1,total)))
         st.progress(fraction,text=f"{fraction*100:.1f}% · {done:,} / {total:,} {unit}")
@@ -18309,6 +18513,10 @@ def afm_progress_graph(job, snapshot, key):
         st.caption("Reading the original video from OneDrive or the local cache.")
     elif state=="Returning result":
         st.caption("Measurements finished. Packaging and returning the result.")
+    elif state=="Saving to cell":
+        st.caption("Measurements finished. The Mac is saving this analysis to its original cell.")
+    elif state=="Save pending":
+        st.caption("A completed result is awaiting a successful save. The queue will retry.")
     elif state=="Processing" and raw.get("shortening_preview"):
         st.caption("Cell shortening is ready. Completing the additional measurements on the Mac.")
     elif state=="Processing" and total and done>=total:
@@ -29007,7 +29215,7 @@ def _afm_capacity_panel():
         defaults=POLICY_PRESETS[mode]
         w0=value.get("workers") if mode==mode0 else defaults[0]
         b0=value.get("buffer_mib") if mode==mode0 else defaults[1]
-        workers=st.slider("Maximum CPU calculation workers",1,8,int(w0 or defaults[0]),
+        workers=st.slider("CPU gas pedal · maximum calculation workers",1,10,int(w0 or defaults[0]),
                           key=f"afm_capacity_workers_{gen}_{mode}")
         buffer=st.select_slider("Frame working-buffer budget (MiB)",options=[128,256,384,512,768,1024,1280,1536],
                     value=min([128,256,384,512,768,1024,1280,1536],key=lambda x:abs(x-int(b0 or defaults[1]))),
@@ -29219,6 +29427,8 @@ def _afm_queue_recovery():
                 if job.kind=="outline":
                     afm_outline_queue()[job.id]=job
                     s["_afm_queue_focus_next"]=job.id
+                elif job.kind=="classic_automatic":
+                    s.setdefault("_afm_classic_jobs",{})[job.id]=job
                 else:
                     k="_background_tracking_job" if job.kind=="tracking" else "_background_auto_job"
                     if s.get(k) is not None:
@@ -29229,8 +29439,124 @@ def _afm_queue_recovery():
                 st.warning(str(exc))
 
 
+def _durable_queue_panel():
+    """Admin can recover all persisted work; researchers see their submitted jobs."""
+    s=st.session_state
+    local=s.setdefault("_afm_classic_jobs",{})
+    admin=is_admin()
+    st.markdown("#### Video analysis queue")
+    st.caption("Jobs stay in OneDrive when this browser closes. The Mac processes one video at a time and saves completed Cell Tracking runs into their original cells.")
+    if not admin:
+        jobs=list(local.values())
+        if not jobs:
+            st.caption("New jobs submitted here will appear in this list. Saved results are available in the cell.")
+            return
+        ids=[j.id for j in reversed(jobs)]
+        cache=local
+    else:
+        # No network scan just for opening another page or widget reruns.
+        refresh=st.button("Load / refresh all jobs",key="durable_queue_refresh")
+        if refresh or s.pop("_durable_queue_refresh",False):
+            try:
+                store=cell_store()
+                if store is None:raise RuntimeError("Connect OneDrive first.")
+                ids,pending=rp.Relay(store).job_catalog()
+                s["_durable_queue_ids"]=ids
+                s["_durable_queue_pending"]=pending
+                s["_durable_queue_cache"]={}
+                db_items_stale()
+            except Exception as exc:
+                st.warning(f"Queue could not refresh: {exc}")
+        ids=s.get("_durable_queue_ids",[])
+        cache=s.setdefault("_durable_queue_cache",{})
+        if not ids:
+            st.caption("Load the queue to see current and previous jobs, including jobs from closed sessions.")
+            return
+    size=6
+    pages=max(1,(len(ids)+size-1)//size)
+    page=st.selectbox("Queue page",range(1,pages+1),key="durable_queue_page") if pages>1 else 1
+    visible=ids[(page-1)*size:page*size]
+    rows=[]
+    for ident in visible:
+        try:
+            job=cache.get(ident) or (local.get(ident) if not admin else None)
+            if job is None:
+                job=rp.Relay(cell_store()).recover(ident)
+                cache[ident]=job
+                if admin and len(cache)>40:
+                    for old_id in list(cache):
+                        if old_id not in visible:
+                            cache.pop(old_id,None)
+                            if len(cache)<=40:break
+            state=job._state
+            # Poll each row at most once per explicit page load. The selected
+            # job below has its own bounded live status poll.
+            if not getattr(job,"_durable_row_loaded",False):
+                job.snapshot()
+                job._durable_row_loaded=True
+                state=job._state
+            receipt=state.get("saved_item")
+            source=job.source or {}
+            rows.append({"Cell":source.get("cell",""),"Video":source.get("name",job.label),
+                         "Status":state.get("state","Queued"),
+                         "Frames":f"{state.get('done',0):,} / {state.get('total',0):,}",
+                         "Save":"Saved to cell" if receipt else "Automatic" if job.auto_save else "Manual",
+                         "Job":ident[:8]})
+        except Exception as exc:
+            rows.append({"Cell":"","Video":"","Status":"Unavailable — retry refresh","Job":ident[:8]})
+    st.caption("Queue rows show last observed status; select a job for live graphs. Refresh all jobs to update the list.")
+    st.dataframe(pd.DataFrame(rows),hide_index=True,**STRETCH)
+    selected=st.selectbox("Inspect job / graphs",visible,format_func=lambda ident:(
+        ((cache.get(ident) or local.get(ident)).source or {}).get("cell","")+" · "+
+        ((cache.get(ident) or local.get(ident)).source or {}).get("name","")+" · "+ident[:8])
+        if (cache.get(ident) or local.get(ident)) else ident[:8],key="durable_queue_selected")
+    job=cache.get(selected) or local.get(selected)
+    if job is None:return
+    status=job.snapshot()
+    st.caption(f"{status[0]} · {_duration(status[3])} elapsed · {job.id[:8]}")
+    if status[5]:st.warning(str(status[5]))
+    if job.kind=="classic_automatic":
+        preview=job.shortening_preview()
+        if preview is not None:
+            classic_shortening_chart(preview,"durable_queue_shortening",early=status[0]!="Completed")
+        afm_progress_graph(job,status,"durable_queue_progress")
+    elif status[2]:
+        st.progress(min(1.,status[1]/status[2]))
+    receipt=job._state.get("saved_item")
+    if receipt:
+        st.success("Saved to "+receipt["cell"]+" · Saved video analyses. Open the cell to load full results and review the tracking.")
+        if not getattr(job,"_durable_saved_seen",False):
+            db_items_stale()
+            job._durable_saved_seen=True
+        if admin and st.button("Repair saved analysis listing",key="durable_queue_repair",
+                               help="If a saved run is missing from the Cells table, restore its index entry without changing the result."):
+            try:
+                require_admin()
+                record=cell_store().load_item(receipt["cell"],"data",receipt["item_id"])
+                if not record or record.get("job_id")!=job.id:
+                    raise ValueError("The original saved analysis no longer exists.")
+                cell_store().append_to_items_index(record)
+                db_items_stale()
+                st.success("Saved analysis listing refreshed.")
+            except Exception as exc:st.warning(str(exc))
+    elif status[0]=="Save pending":
+        st.warning("The worker retains the result on the Mac and will retry the save. Keep the original cell and the Mac checkpoint folder intact.")
+    elif status[0]=="Completed":
+        st.caption("Earlier job: open the exact original video to collect and save its result.")
+    if status[0] not in ("Completed","Failed","Cancelled","Saving to cell","Save pending"):
+        if st.button("Cancel this job",key="durable_queue_cancel",disabled=job.cancel.is_set()):
+            try:job.cancel.set()
+            except Exception as exc:st.warning(str(exc))
+    if job.kind=="classic_automatic" and st.button("Follow in video workspace",key="durable_queue_follow"):
+        local[job.id]=job
+        st.success("Open "+str((job.source or {}).get("cell"))+" and its original video. This job will appear there.")
+    if st.button("Refresh selected progress",key="durable_queue_poll"):
+        st.rerun()
+
+
 def _analysis_manager_panel():
     s=st.session_state
+    _durable_queue_panel()
     _afm_queue_monitor()
     _afm_queue_recovery()
     key="_background_tracking_job" if s.get("_background_tracking_job") is not None else "_background_auto_job"
@@ -30004,8 +30330,11 @@ with head_right:
                               else getattr(_manager_job, "status", None))
             _manager_active = _manager_job is not None and _manager_state not in ("Completed", "Failed", "Cancelled")
             _queue_active = any(afm_cached_state(j) not in ("Completed","Failed","Cancelled") for j in afm_outline_queue().values())
+            _durable_active=any(afm_cached_state(j) not in ("Completed","Failed","Cancelled") for j in
+                list(st.session_state.get("_afm_classic_jobs",{}).values())+
+                (list(st.session_state.get("_durable_queue_cache",{}).values()) if is_admin() else []))
             _manager_interval = (2 if _manager_active and not hasattr(_manager_job,"id") else 20
-                                 if _manager_active or _queue_active else None)
+                                 if _manager_active or _queue_active or _durable_active else None)
             st.fragment(run_every=_manager_interval)(_analysis_manager_panel)()
         else:
             _analysis_manager_panel()
@@ -55336,6 +55665,9 @@ def cells_items_panel(cell, rows, title, key, empty, filed=None):
                     f"<span style='font-size:0.8rem;opacity:0.7'>"
                     f"{html.escape(CELL_KINDS.get(kind, kind))} · {when}"
                     "</span>", unsafe_allow_html=True)
+        tags=saved_analysis_tags(row)
+        if tags:
+            i1.caption(tags)
         i2.button("📂", key=f"cellsi_{key}_{n}", on_click=cells_open,
                   args=(cell, kind, str(row.get("item_id"))),
                   help=f"Open it on {CELL_KINDS.get(kind, kind)}, with its "
@@ -55535,8 +55867,9 @@ def cells_workspace_panel(store, cell, rows):
         st.caption("No saved analyses yet.")
         return
     st.dataframe(pd.DataFrame([{"Analysis": str(r.get("name") or ""),
-        "Type": str(r.get("kind") or ""), "Saved": str(r.get("saved_at") or ""),
+        "Tags":saved_analysis_tags(r),"Type": str(r.get("kind") or ""), "Saved": str(r.get("saved_at") or ""),
         "Source": str(r.get("source") or "")} for r in records.values()]),
+        column_config={"Tags":st.column_config.TextColumn("Analysis tags",width="large")},
         hide_index=True, height=220, **STRETCH)
     choices = st.multiselect("Open plots in workspace", list(records),
         format_func=lambda x: str(records[x].get("name") or x),

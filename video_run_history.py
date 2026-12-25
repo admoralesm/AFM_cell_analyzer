@@ -31,15 +31,22 @@ def _stats(a):
     if not len(a):return None,None
     return float(a.mean()),float(a.std(ddof=1)) if len(a)>1 else None
 
-def run_metrics(res):
+def run_metrics(res,allow_invalid=False):
     scale=finite(res.get("um_per_px"))
     if scale is None or scale<=0:scale=None
     ref=finite(res.get("cell",{}).get("length_px"))
     pct=np.asarray(res["length_pct"],float)
     base=np.asarray(res["baseline_pct"],float)
     valid=np.isfinite(pct)
-    if ref is None or ref<=0 or not valid.any() or pct.ndim!=1 or base.shape!=pct.shape:
-        raise ValueError("No valid cell length measurements to save.")
+    if ref is None or ref<=0 or pct.ndim!=1 or base.shape!=pct.shape:
+        raise ValueError("Invalid cell length arrays.")
+    if not valid.any():
+        if not allow_invalid:
+            raise ValueError("No valid cell length measurements to save.")
+        return {"length_unit":"µm" if scale else "px","reference_length":None,
+                "scale_um_per_px":scale,"valid_frames":0,"total_frames":int(len(pct)),
+                "contractions":0,"measured_contractions":0,
+                **{k:None for k in ("relaxed_length","contracted_length","shortening_length","shortening_pct")}}
     L=ref*(scale or 1.)
     out={"length_unit":"µm" if scale else "px","reference_length":L,
          "scale_um_per_px":scale,"valid_frames":int(valid.sum()),
@@ -65,7 +72,7 @@ def settings_digest(settings):
     return hashlib.sha256(json.dumps(settings,sort_keys=True,ensure_ascii=False,
                                      separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
-def make_record(res,source,settings,engine,edits,smoothing,mode=None):
+def make_record(res,source,settings,engine,edits,smoothing,mode=None,allow_invalid=False):
     import remote_processing as rp
     rp._source_valid(source)
     settings=rp._plain(settings or {})
@@ -74,7 +81,7 @@ def make_record(res,source,settings,engine,edits,smoothing,mode=None):
           "settings":settings,"engine":str(engine or "unknown"),"edits":edits,
           "speed_smoothing_frames":int(smoothing),"mode":mode or "unknown","method":METHOD,
           "classic_csv_note":"Original desktop CSV/report retains its original default speed smoothing; timeseries.csv uses this run’s selected smoothing."}
-    metrics=run_metrics(res)
+    metrics=run_metrics(res,allow_invalid=allow_invalid)
     actual_start=int(res["start_frame"]);actual_end=int(res["end_frame"])
     digest=settings_digest({"settings":settings,"edits":edits,"smoothing":int(smoothing)})
     results={"video_run_schema":SCHEMA,"video_source_name":source["name"],

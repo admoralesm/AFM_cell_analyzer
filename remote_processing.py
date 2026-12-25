@@ -25,12 +25,12 @@ import onedrive_store as od
 from afm_permissions import analysis_write, require_admin
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 8
+CELL_TRACKING_RELAY_VERSION = 9
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
 PREVIOUS_ENGINE = "574518f872ff628f0026499739c931667ce2990a984a1a8c866e9efb80438b9c"
-PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
+PREVIOUS_ENGINES = frozenset((PREVIOUS_ENGINE, "914f536cbed5e47e27b21598586d8cbccf91ffe5815ce9a9675c0f103b372e3a", "2a2f95ea882dc7f6cfb4878f04952e48fc8b9164f705c23b1a04a6dbdb8f28b6", "4f160ac527175ae7e7d318829d6996858e491d056f751991dd29091fce34d915", "4f053b2241159a9175d700d905e4d91fae23cc87d36e08188c58678f774db7c4", "e7785a293bd52f174af5f148f0980a2f2c9aa7df086b6a2907e31c418e880053"))
 HISTORY_LIMIT = 120
 SUPPORTED_TASKS = frozenset(("tracking", "automatic", "outline", "classic_automatic"))
 CELL_TRACKING_UPDATE = (
@@ -56,7 +56,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def engine_version():
     h = hashlib.sha256()
-    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py"):
+    for name in ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py", "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py", "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py", "video_review.py", "afm_auto_archive.py"):
         h.update((Path(__file__).resolve().parent / name).read_text(encoding="utf-8").encode("utf-8"))
     return h.hexdigest()
 
@@ -200,7 +200,7 @@ class Relay:
         # A matching offline worker can still take a queued request when awake.
         return True
 
-    def submit(self, kind, source, settings, label, signature, live_preview=False, tracking_mode="detailed", quick_fps=20., after_id=None, priority=False):
+    def submit(self, kind, source, settings, label, signature, live_preview=False, tracking_mode="detailed", quick_fps=20., after_id=None, priority=False, auto_save=False, analyst=""):
         _source_valid(source)
         if kind not in SUPPORTED_TASKS:
             raise ValueError("Unknown processing task.")
@@ -233,6 +233,8 @@ class Relay:
         request = {"protocol": PROTOCOL, "id": ident, "engine": engine,
                    "kind": kind, "source": source, "settings": _plain(settings),
                    "label": str(label)[:240], "created": time.time()}
+        if kind == "classic_automatic" and auto_save is True:
+            request.update(auto_save=True, analyst=str(analyst)[:160])
         if kind == "outline":
             request["tracking_mode"]=tracking_mode
             if live_preview is True:
@@ -286,6 +288,18 @@ class Relay:
                        if "file" in item and re.fullmatch(r"[0-9a-f]{32}\.json", str(item.get("name", "")))),
                       key=lambda x: (x.get("createdDateTime", ""), x["name"]))
 
+    def job_catalog(self):
+        """Persistent queue/history. No session-local registry or index write race."""
+        require_admin()
+        pending=self.pending()
+        active=[x["name"].removesuffix(".json") for x in pending]
+        ids=set(active)
+        history=sorted((x for x in self.store._children(self.jobs)
+                         if "folder" in x and ID_RE.fullmatch(str(x.get("name","")))
+                         and x["name"] not in ids),
+                       key=lambda x:(x.get("createdDateTime",""),x["name"]),reverse=True)
+        return active+[x["name"] for x in history],set(active)
+
     def remove_marker(self, entry, ident):
         if entry.get("name") != ident + ".json":
             raise ValueError("Invalid queue marker.")
@@ -322,6 +336,7 @@ class RemoteJob:
     def __init__(self, relay, ident, signature, label, kind, request=None):
         self.relay, self.id, self.signature, self.label, self.kind = relay, ident, signature, label, kind
         request = request or {}
+        self.auto_save = request.get("auto_save") is True
         self.source = request.get("source")
         self.settings = request.get("settings")
         self.tracking_mode = request.get("tracking_mode","detailed")
@@ -341,7 +356,7 @@ class RemoteJob:
             try:
                 state = self.relay.read(self.relay.job_path(self.id) + "/status.json")
                 if state and state.get("id") == self.id and state.get("state") in (
-                        "Queued", "Downloading", "Processing", "Returning result", *TERMINAL):
+                        "Queued", "Downloading", "Processing", "Returning result", "Saving to cell", "Save pending", *TERMINAL):
                     self._state = state
                 self._poll_error = None
             except Exception:
@@ -401,6 +416,16 @@ class RemoteJob:
     def result(self):
         if self._state["state"] != "Completed":
             raise RuntimeError("The Mac has not finished this analysis.")
+        receipt=self._state.get("saved_item")
+        if receipt:
+            from afm_auto_archive import item_id
+            expected={"cell":self.source["cell"],"kind":"data","item_id":item_id(self.id)}
+            if receipt!=expected:
+                raise ValueError("Saved result does not match its original job.")
+            bundle=unpack_result(self.relay.store.item_file(expected["cell"],"data",expected["item_id"],"full_result.zip"))
+            if (bundle.get("meta") or {}).get("source")!=self.source:
+                raise ValueError("Saved source does not match the job.")
+            return bundle["raw"]
         body = self.relay.store._download(self.relay.job_path(self.id) + "/result.zip")
         return unpack_result(body)
 

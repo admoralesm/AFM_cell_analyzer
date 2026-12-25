@@ -19,9 +19,9 @@ import time
 MODES={"balanced":1,"performance":1,"turbo":1,"overnight":1}
 POLICY_PRESETS={
     "balanced":(1,128), "performance":(6,512),
-    "turbo":(8,1024), "overnight":(6,512),
+    "turbo":(9,1536), "overnight":(6,512),
 }
-MAX_CALC_WORKERS=8
+MAX_CALC_WORKERS=10
 MAX_FRAME_BUFFER_MIB=1536
 
 def validate_policy(mode,workers,buffer_mib):
@@ -29,7 +29,7 @@ def validate_policy(mode,workers,buffer_mib):
     if mode not in POLICY_PRESETS:
         raise ValueError("Unknown Mac processing mode.")
     if type(workers) is not int or not 1<=workers<=MAX_CALC_WORKERS:
-        raise ValueError("Calculation workers must be an integer from 1 to 8.")
+        raise ValueError("Calculation workers must be an integer from 1 to 10.")
     if type(buffer_mib) is not int or not 128<=buffer_mib<=MAX_FRAME_BUFFER_MIB:
         raise ValueError("Frame buffer must be 128–1536 MiB.")
     if mode=="balanced":
