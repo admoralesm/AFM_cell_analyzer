@@ -51,6 +51,10 @@ def serve():
 
 if cmd=='_serve':
     serve()
+elif cmd=='live':
+    log.touch(exist_ok=True)
+    try:subprocess.run(['tail','-n','15','-F',str(log)])
+    except KeyboardInterrupt:print('Live view closed. Worker unchanged.')
 elif cmd=='log':
     subprocess.run(['tail','-n','40',str(log)]) if log.exists() else print('No log yet.')
 elif cmd in ('start','run','stop','status'):
@@ -64,7 +68,7 @@ elif cmd in ('start','run','stop','status'):
                     print('AFM launcher stopped.')
                     break
             else:print('Stop requested. Check afm status and afm log.')
-        else:print('AFM launcher active. Use afm log for progress or Check Mac worker in Streamlit for readiness.')
+        else:print('AFM launcher active. Type afm live to follow progress. Check Mac worker in Streamlit for readiness.')
     elif cmd in ('start','run'):
         if not (root/launcher).is_file():sys.exit('Launcher moved. Run the installer again.')
         guard.close()
@@ -74,9 +78,9 @@ elif cmd in ('start','run','stop','status'):
                                stdout=out,stderr=out,start_new_session=True)
         time.sleep(1)
         if p.poll() is not None:sys.exit('Launcher exited. Type afm log for details.')
-        print('Starting AFM in Turbo mode. Check Mac worker in Streamlit for readiness.')
+        print('Starting AFM in Turbo mode. Type afm live to follow progress. Check Mac worker in Streamlit for readiness.')
     else:print('No AFM launcher started by this shortcut is running.')
-else:print('Use afm start, afm stop, afm status or afm log.')
+else:print('Use afm start, afm stop, afm status, afm live or afm log.')
 PY
 rc="${ZDOTDIR:-$HOME}/.zshrc"
 line='afm() { python3 "$HOME/.afm-shortcuts/control.py" "$@"; }'

@@ -17155,6 +17155,19 @@ def classic_save_run_panel(res, path):
             st.caption("Choose the saved run in Saved video analyses and publish its measurements to the Cells table.")
 
 
+def check_frame_sequence(res):
+    """Verify row coverage separately from decode and tracking success."""
+    f=np.asarray(res.get("frames",[]))
+    count=int(res.get("n_requested",0))
+    start=int(res.get("start_frame",0))
+    if not count or f.ndim!=1 or not len(f):return None
+    t=np.asarray(res.get("t",[]),float)
+    if f.shape!=t.shape or f.shape!=np.shape(res.get("length_pct",[])):return False
+    return bool(len(f)==count and f[0]==start and f[-1]==start+count-1
+                and np.all(np.diff(f)==1) and np.isfinite(t).all() and np.all(np.diff(t)>=0)
+                and not res.get("read_short") and not res.get("n_unread") and not res.get("n_repeats"))
+
+
 def video_summary_panel(res,path):
     """Describe selection coverage and publish only an explicit, verified measurement."""
     import video_run_history as history
@@ -17183,6 +17196,22 @@ def video_summary_panel(res,path):
     full=(start==0 and requested==total)
     st.caption(("Full recording" if full else f"Selected range of {total:,} video frames")+
                f" · Starts at frame {start:,} · {len(pct):,} result rows · {missing:,} unreadable · {removed_repeats:,} repeats removed")
+    complete=check_frame_sequence(res)
+    if complete:
+        st.success(f"Verified consecutive frames {start:,} through {start+requested-1:,} in this result. {valid:,} of {requested:,} have a length measurement.")
+    elif complete is False:
+        st.warning("Complete frame coverage could not be verified. Check decoding, removed repeats, timestamps and the selected range.")
+    if len(pct)>1 and len(res.get("t",[]))==len(pct):
+        dt=np.diff(np.asarray(res["t"],float))
+        jumps=np.abs(np.diff(pct))>1
+        if np.isfinite(dt).all() and np.any(jumps):
+            with st.expander("Check jumps in the shortening graph"):
+                st.caption(f"Frame intervals range from {1000*dt.min():.1f} to {1000*dt.max():.1f} ms. {int(jumps.sum()):,} changes exceed one percentage point. These can include real contractions. Inspect the frames before treating a jump as noise.")
+                ids=np.flatnonzero(jumps)
+                ids=ids[np.argsort(-np.abs(np.diff(pct))[ids])[:20]]
+                st.dataframe(pd.DataFrame({"Time (s)":np.asarray(res["t"])[ids+1],
+                    "Frame":np.asarray(res.get("frames",np.arange(len(pct))+start))[ids+1],
+                    "Interval (ms)":dt[ids]*1000,"Shortening change (pp)":-np.diff(pct)[ids]}),hide_index=True,**STRETCH)
     if read<requested or res.get("read_short"):
         st.warning("Some requested frames were unavailable. Review the frame range and decoding warnings.")
     if valid<len(pct):
@@ -18215,7 +18244,12 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
     if matching and hasattr(job,"shortening_preview"):
         chart=job.shortening_preview()
         if chart is not None:
-            classic_shortening_chart(chart,"classic_early_shortening",early=status!="Completed")
+            if chart.get("display_only"):
+                st.caption(f"Compressed preview · {len(chart['time_s']):,} plotted rows from {int(chart['n_frames']):,} analysis rows. It can omit beats or distort their shape.")
+                with st.expander("Show compressed overview"):
+                    classic_shortening_chart(chart,"classic_early_shortening",early=status!="Completed")
+            else:
+                classic_shortening_chart(chart,"classic_early_shortening",early=status!="Completed")
         elif status not in ("Failed","Cancelled","Completed"):
             st.caption("The shortening graph will appear here as soon as the measured trace is ready.")
     elif not matching:
