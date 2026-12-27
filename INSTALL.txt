@@ -1,0 +1,6 @@
+For the v12 worker and the existing AFM repository
+Keep a copy of your previous app.py. Commit app.py and afm_ui.py together beside the current tracking files. Leave app.py as the Streamlit entry point. Keep all other repository files. No Mac changes are required.
+Reboot the affected Streamlit deployment once after saving any unsaved session work. Wait for it to start.
+If the page is blank, append ?recovery=1 to the app address in a new window. Select Open tools with OneDrive paused. Check Measure, then Resume OneDrive when ready. If even the recovery page stays blank, check cloud logs and resource status.
+Startup logs begin with [AFM]. A missing startup line can indicate a problem before the analyzer starts, though log delivery can also be delayed.
+For future UI edits, update afm_ui.py. Reboot after edits if Streamlit has not picked up changes. To roll back, restore the previous app.py. The old app ignores afm_ui.py.
