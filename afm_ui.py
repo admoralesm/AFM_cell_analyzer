@@ -17976,6 +17976,31 @@ def grouped_shortening(t,values,quiet):
     return times,out
 
 
+def trace_guide(t,y):
+    """Shape-preserving display only. Never extrapolate, cross a gap or alter the input."""
+    from scipy.interpolate import PchipInterpolator
+    t=np.asarray(t,float)
+    y=np.asarray(y,float)
+    ok=np.isfinite(y)&np.isfinite(t)
+    runs=np.flatnonzero(np.diff(np.r_[False,ok,False])).reshape(-1,2)
+    out_x=[];out_y=[]
+    steps=max(1,min(16,50000//max(1,len(t))))
+    for a,b in runs:
+        x=t[a:b]
+        z=y[a:b]
+        if len(x)>=3 and steps>1 and np.all(np.diff(x)>0):
+            grid=np.r_[(x[:-1,None]+np.diff(x)[:,None]*(np.arange(steps)/steps)).ravel(),x[-1]]
+            curve=PchipInterpolator(x,z,extrapolate=False)(grid)
+            curve[::steps]=z
+            x,z=grid,curve
+        if out_x:
+            out_x.append([np.nan])
+            out_y.append([np.nan])
+        out_x.append(x)
+        out_y.append(z)
+    return (np.concatenate(out_x),np.concatenate(out_y)) if out_x else ([],[])
+
+
 def standard_trace_window(res):
     t=np.asarray(res["t"],float)
     if len(t)<2:return
@@ -17984,9 +18009,9 @@ def standard_trace_window(res):
     if quiet is not None and len(quiet)==len(t) and res.get("picture_period"):
         step=int(res["picture_period"])
         st.caption(f"Picture changes often recur every {step} frames. {int(np.sum(quiet)):,} frames show little change within those groups. All frames are retained.")
-        grouped=st.checkbox("Group similar frames for display",value=False,key="standard_group16")
+        grouped=st.checkbox("Smooth display of similar frames",value=True,key="standard_group18")
         if grouped:
-            st.caption("Each group shows its median at the middle time. Brief peaks may appear smaller. Use raw frames to check peaks and timing. Measurements and exports stay unchanged.")
+            st.caption("Blue dots show group medians at their middle times. The curve between them is a visual estimate. Turn this off for raw peak heights and timing. Analysis and exports use the original data.")
     lo=float(t[0]); hi=float(t[-1])
     duration=max(0.,hi-lo)
     widths=[v for v in (1.,2.,5.,10.,15.,30.,60.,120.) if v<duration]+[duration]
@@ -18010,16 +18035,31 @@ def standard_trace_window(res):
     show=st.checkbox("Show measured points",value=False,key="standard_trace_points")
     fig=go.Figure()
     if grouped:
-        gx,gy=grouped_shortening(x,y,np.asarray(quiet)[a:b])
-        fig.add_trace(go.Scatter(x=gx,y=gy,mode="lines+markers" if show or len(gx)==1 else "lines",
-                      connectgaps=False,line=dict(color="#1767BB",width=2,simplify=False),
-                      name="Group median",hovertemplate="%{x:.4f} s · %{y:.3f}%<extra>Grouped view</extra>"))
+        # Group before cropping so dragging the time window cannot change medians.
+        tx,ty=grouped_shortening(t,-np.asarray(res["length_pct"],float),quiet)
+        left=max(0,np.searchsorted(tx,x[0])-2)
+        right=min(len(tx),np.searchsorted(tx,x[-1],side="right")+2)
+        gx,gy=tx[left:right],ty[left:right]
+        sx,sy=trace_guide(gx,gy)
+        fig.add_trace(go.Scatter(x=sx,y=sy,mode="lines",connectgaps=False,
+                      line=dict(color="#1767BB",width=2,simplify=False),
+                      name="Interpolated guide",hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=gx,y=gy,mode="markers",marker=dict(size=5 if len(gx)<200 else 3,color="#14568b"),
+                      name="Group median",hovertemplate="%{x:.4f} s · %{y:.3f}%<extra>Group median</extra>"))
+        if len(x)>1:fig.update_xaxes(range=[float(x[0]),float(x[-1])])
+        if show or not np.any(np.isfinite(gy)&(gx>=x[0])&(gx<=x[-1])):
+            fig.add_trace(go.Scattergl(x=x,y=y,mode="markers",marker=dict(size=4,color="#728598",opacity=.65),
+                        customdata=frames,name="Measured frames",
+                        hovertemplate="Frame %{customdata} · %{x:.4f} s · %{y:.3f}%<extra>Measured</extra>"))
         if xs:
-            add_gap_guides(fig,gx,gy) if options[mode]==float("inf") else None
-            if options[mode]!=float("inf"):
-                st.caption("Limited gap connections are available in the raw view.")
-                xs=[]
-    if xs and not grouped:
+            # Only bridge the gaps authorized in the raw interval report.
+            for k in range(0,len(xs),3):
+                l=np.searchsorted(tx,xs[k],side="right")-1
+                h=np.searchsorted(tx,xs[k+1],side="left")
+                if 0<=l<h<len(tx) and np.isfinite(ty[[l,h]]).all():
+                    xs[k:k+2]=[tx[l],tx[h]]
+                    ys[k:k+2]=[ty[l],ty[h]]
+    if xs:
         fig.add_trace(go.Scatter(x=xs,y=ys,mode="lines",connectgaps=False,
                   line=dict(color="#C66818",width=2,simplify=False),
                   hoverinfo="skip",name="Missing measurements"))
