@@ -1,6 +1,41 @@
-For the v12 worker and the existing AFM repository
-Keep a copy of your previous app.py. Commit app.py and afm_ui.py together beside the current tracking files. Leave app.py as the Streamlit entry point. Keep all other repository files. No Mac changes are required.
-Reboot the affected Streamlit deployment once after saving any unsaved session work. Wait for it to start.
-If the page is blank, append ?recovery=1 to the app address in a new window. Select Open tools with OneDrive paused. Check Measure, then Resume OneDrive when ready. If even the recovery page stays blank, check cloud logs and resource status.
-Startup logs begin with [AFM]. A missing startup line can indicate a problem before the analyzer starts, though log delivery can also be delayed.
-For future UI edits, update afm_ui.py. Reboot after edits if Streamlit has not picked up changes. To roll back, restore the previous app.py. The old app ignores afm_ui.py.
+AFM Cell Analyzer v15 | Update for an existing v14 installation
+
+1. Let active jobs finish. Stop the Mac worker with Control-C.
+2. Extract this ZIP. Commit all 15 Python files together at the root of
+   admoralesm/AFM_cell_analyzer on the branch used by both Streamlit and
+   the Mac worker (normally performance-optimization). Keep other files,
+   secrets and data in place. This is an update, not a standalone repository.
+3. Reboot Streamlit. On your Mac, in Terminal, run these two lines if
+   you still use the original download folder. Otherwise use your own path.
+
+cd "$HOME/Downloads/AFM_cell_analyzer-performance-optimization"
+AFM_WORKER_MODE=turbo bash Start_AFM_GitHub_Worker.command
+
+4. Choose Check Mac worker. Confirm the worker is online and matches
+   the website. Relay 15, engine d532a35997bb. If versions differ, check
+   the branch, both UI files and the complete set of worker files.
+
+Tracking and review
+Open the original OneDrive video under the correct cell. Select Standard
+tracking and the full frame range. Mark the sphere on a clear frame with
+the circle around the bead only. Verify the scale. Start a fresh run.
+Saved results retain the original tracking until reanalyzed.
+The tracker matches the reference tip and widens the search after rapid
+movement. Review the outline and sphere in the inspector during moves.
+Blur, occlusion and similar objects can still mislead tracking.
+The preview is compressed. Load full-resolution results for individual
+frames. Blue shows measured shortening. Orange connects missing intervals
+for display only. Choose Leave gaps open to hide those guides.
+Check Requested frames, Readable frames and Valid lengths separately.
+The worker CPU gauge averages across logical cores. Turbo permits more
+parallel work, subject to device limits. Sequential tracking remains
+ordered and the CPU gauge is not a measure of frame coverage.
+
+Saving
+Unlock Administrator access. In Video measurements, check the destination,
+units and event selection, then choose Save to cell summary. You can also
+publish a versioned recording from Video analysis in the cell overview.
+The button records available reference length, paired mean relaxed and
+contracted lengths, shortening length and shortening percentage. Missing
+metrics leave earlier entries in place. Uncalibrated lengths use pixels.
+Use Save full analysis to cell separately to preserve a complete edited run.

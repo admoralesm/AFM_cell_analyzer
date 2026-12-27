@@ -94,6 +94,8 @@ class SphereTracker:
         n=2*self.half+1
         self.anchor=_crop(reference,*(self.pos-self.half),n,n)
         self.template=self.anchor.copy() if self.anchor is not None else None
+        self.fixed_tip=bool(probe.get("fixed_tip_reference") and self.anchor is not None)
+        self.fraction=self.pos-np.rint(self.pos)
 
     def _contrast(self,image,pos):
         a=self.directions
@@ -140,6 +142,10 @@ class SphereTracker:
         for x,y,ncc in peaks:
             if ncc<(.65 if global_search else .57):continue
             pos=np.array([x+self.half,y+self.half])
+            if self.fixed_tip:
+                pos+=self.fraction
+                if not global_search and np.max(np.abs(pos-seed)) >= pad-1:continue
+                if ncc < (.90 if pad <= self.radius else .78):continue
             edge=self.score(image,pos)
             if edge<.70:continue
             acceptable.append((.65*ncc+.35*edge,pos,ncc,edge))
@@ -149,6 +155,21 @@ class SphereTracker:
         if global_search and len(acceptable)>1 and best[0]-acceptable[1][0]<.07:
             return None  # two convincing circles; don't silently switch objects
         pos=best[1]
+        if self.fixed_tip:
+            # A shaft can drag a darkness centroid far off a correctly
+            # matched tip. Measure sharpness without recentering it.
+            if len(acceptable)>1 and best[0]-acceptable[1][0]<.035:return None
+            sharp=float("nan")
+            if hasattr(self.cv,"Sobel"):
+                tile=_crop(image,*(pos-self.half),*self.anchor.shape[::-1])
+                if tile is not None:
+                    q=self.cv.GaussianBlur(tile,(0,0),1.5)
+                    edge=(q>.35)&(q<.65)
+                    if edge.any():
+                        dx=self.cv.Sobel(q,self.cv.CV_32F,1,0,ksize=3)
+                        dy=self.cv.Sobel(q,self.cv.CV_32F,0,1,ksize=3)
+                        sharp=float(np.hypot(dx[edge],dy[edge]).mean()/8)
+            return pos,sharp,best[3]
         measured=self._geometry(image,pos,self.probe)
         if measured is not None:return measured
         # Appearance-matched centre is an image observation, but not the
@@ -174,7 +195,9 @@ class SphereTracker:
         # After a gap, require a reference appearance match rather than
         # accepting the nearest dark object. During continuous motion,
         # geometry is corroborated by the learned ring contrast.
-        if not self.misses:
+        if self.fixed_tip and not self.misses:
+            candidate=self._appearance(image,predict,max(6,int(.5*self.radius)),False)
+        elif not self.misses:
             candidate=self._geometry(image,predict,self.probe)
             if candidate is not None and self.anchor is not None:
                 patch=_crop(image,*(candidate[0]-self.half),*self.anchor.shape[::-1])

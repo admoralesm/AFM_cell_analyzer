@@ -1479,7 +1479,7 @@ class AutoCellAnalysis:
             if adaptive_tracking:
                 from adaptive_object_tracking import CellTracker, SphereTracker
                 cell_tracker=CellTracker(cv2,ref,parts,cell,dark_frac)
-                sphere_tracker=(SphereTracker(cv2,ref,probe,A._measure_probe,
+                sphere_tracker=(SphereTracker(cv2,ref,dict(probe,fixed_tip_reference=True) if standard_tracking else probe,A._measure_probe,
                             A.probe_measurement_visible,A.find_probe,A.probe_recovery_candidate)
                             if probe is not None else None)
                 cell_states=np.zeros(n_total,dtype=np.uint8)
@@ -1495,6 +1495,24 @@ class AutoCellAnalysis:
                     pair=candidate
                     directions=np.full((n_total,2),np.nan)
                     distances=np.full(n_total,np.nan)
+            if pair is not None and probe is not None:
+                # Resolve the fixed contour and interior in the reference basis
+                # once. Project the observed tip into that frame in short blocks.
+                basis=np.array([pair.axis,[-pair.axis[1],pair.axis[0]]])
+                inside=(np.column_stack((cxs,cys))-pair.center)@basis.T
+                border=(np.asarray(cont)-pair.center)@basis.T
+                radius=float(probe["radius"])
+                def geometry_block(ids):
+                    u=directions[ids]
+                    dx=pxs[ids]-cdx[ids]-pair.center[0]
+                    dy=pys[ids]-cdy[ids]-pair.center[1]
+                    x=(dx*u[:,0]+dy*u[:,1])[:,None]
+                    y=(dy*u[:,0]-dx*u[:,1])[:,None]
+                    scale=(distances[ids]/pair.L)[:,None]
+                    def squared(points):
+                        return (scale*points[:,0]-x)**2+(points[:,1]-y)**2
+                    overlap[ids]=(squared(inside)<=radius**2).mean(axis=1)
+                    gap[ids]=np.sqrt(squared(border).min(axis=1))-radius
             def preprocess(frame):
                 nrm, _bg = A.norm_gray(frame)
                 small = cv2.resize(nrm, (w // 2, h // 2),
@@ -1508,6 +1526,7 @@ class AutoCellAnalysis:
                         return
                     current=dict(cell,axis=directions[i])
                 prof[i] = A._strip(nrm, current, geo, cdx[i], cdy[i]).mean(axis=1)
+                if adaptive_tracking:return
                 pmask = small < dark_frac
                 yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),0,pmask.shape[0]-1)
                 xx = np.clip(((cxs + cdx[i]) * 0.5).astype(np.int32),0,pmask.shape[1]-1)
@@ -1611,15 +1630,18 @@ class AutoCellAnalysis:
                         probe_work.result()
                         for future in measurements:
                             future.result()
+                    if pair is not None:
+                        idx=np.arange(batch[0][0],batch[-1][0]+1)
+                        overlap[idx]=np.nan
+                        if probe is not None:
+                            good=idx[(cell_states[idx]>0)&(sphere_states[idx]>0)]
+                            blocks=[good[k:k+16] for k in range(0,len(good),16)]
+                            if prep_pool is not None:
+                                list(prep_pool.map(geometry_block,blocks))
+                            else:
+                                for block in blocks:geometry_block(block)
                     for i, _stamp, _frame in batch:
-                        if pair is not None and cell_states[i] and sphere_states[i]:
-                            from paired_tracking import transform
-                            params=(pair.center,pair.axis,[cdx[i],cdy[i]],directions[i],distances[i]/pair.L)
-                            xy=transform(np.column_stack((cxs,cys)),*params)
-                            overlap[i]=np.mean(np.sum((xy-[pxs[i],pys[i]])**2,axis=1)<=float(probe["radius"])**2)
-                            boundary=transform(cont,*params)
-                            gap[i]=np.linalg.norm(boundary-[pxs[i],pys[i]],axis=1).min()-probe["radius"]
-                        elif adaptive_tracking:
+                        if adaptive_tracking and pair is None:
                             # Projected circle/outline intersection, not a
                             # measurement of vertical contact or force.
                             if not cell_states[i] or not sphere_states[i]:
@@ -1742,31 +1764,33 @@ class AutoCellAnalysis:
             H = geo["H"]
             L = float(cell["length_px"])
             hw, maxs = geo["hw"], geo["maxs"]
-            P = A._highpass_rows(prof, max(9, 0.22 * H))
             n_ref = max(3, min(n_done, span))
             if adaptive_tracking:
                 usable=cell_states[:n_ref]>0
                 if not usable.any():
                     raise RuntimeError("Cell could not be reliably located in the reference interval. Select a clear start frame and mark its outline.")
-                ref_prof=np.median(P[:n_ref][usable],axis=0)
-            else:
-                ref_prof = np.median(P[:n_ref], axis=0)
-            centers = [hw + maxs, H - 1 - hw - maxs]
-            if centers[1] - centers[0] < 2 * hw:
-                raise RuntimeError(
-                    "The detected cell is too small to measure its "
-                    "length change.")
-            shifts, scores = A._local_shifts(P, ref_prof, centers, hw, maxs, parallelism=parallelism)
-            min_conf = float(Config.AUTO_END_MIN_CONF)
-            ok_len = ((scores[:, 0] >= min_conf) & (scores[:, 1] >= min_conf)
-                      & (cscore >= conf))
-            length_pct = np.where(
-                ok_len, 100.0 * (shifts[:, 1] - shifts[:, 0]) / L, np.nan)
-            # movement of each end in the picture, along the long axis
             ax_, ay_ = cell["axis"]
             along = cdx * ax_ + cdy * ay_
-            end_a = np.where(ok_len, shifts[:, 0] + along, np.nan)
-            end_b = np.where(ok_len, shifts[:, 1] + along, np.nan)
+            if pair is None:
+                P = A._highpass_rows(prof, max(9, 0.22 * H))
+                if adaptive_tracking:
+                    ref_prof=np.median(P[:n_ref][usable],axis=0)
+                else:
+                    ref_prof = np.median(P[:n_ref], axis=0)
+                centers = [hw + maxs, H - 1 - hw - maxs]
+                if centers[1] - centers[0] < 2 * hw:
+                    raise RuntimeError(
+                        "The detected cell is too small to measure its "
+                        "length change.")
+                shifts, scores = A._local_shifts(P, ref_prof, centers, hw, maxs, parallelism=parallelism)
+                min_conf = float(Config.AUTO_END_MIN_CONF)
+                ok_len = ((scores[:, 0] >= min_conf) & (scores[:, 1] >= min_conf)
+                          & (cscore >= conf))
+                length_pct = np.where(
+                    ok_len, 100.0 * (shifts[:, 1] - shifts[:, 0]) / L, np.nan)
+                # movement of each end in the picture, along the long axis
+                end_a = np.where(ok_len, shifts[:, 0] + along, np.nan)
+                end_b = np.where(ok_len, shifts[:, 1] + along, np.nan)
             if pair is not None:
                 # Pair displacements are independent of the probe and of the
                 # moving strip. Keep true frame IDs after repeat filtering.
@@ -1858,7 +1882,8 @@ class AutoCellAnalysis:
                 i0 = int(np.nonzero(probe_found)[0][0])
                 disp = np.hypot(pxs - pxs[i0], pys - pys[i0])
                 max_disp = float(np.nanmax(disp))
-                s0 = float(np.nanmedian(psharp[:max(3, n_ref)]))
+                focus_samples=psharp[:max(3,n_ref)]
+                s0=float(np.nanmedian(focus_samples)) if np.isfinite(focus_samples).any() else float("nan")
                 if np.isfinite(s0) and s0 > 0:
                     sharp_rel = psharp / s0
                     lo_, hi_ = np.nanpercentile(sharp_rel, [5, 95])
@@ -1968,6 +1993,7 @@ class AutoCellAnalysis:
             ivals = ivals[np.isfinite(ivals)]
             dur = float(t[-1] - t[0]) if n_done > 1 else 0.0
             tracking_meta={}
+            if standard_tracking:tracking_meta["sphere_method"]="reference_tip" if sphere_tracker and sphere_tracker.fixed_tip else "geometry"
             if standard_tracking:
                 tracking_meta["suspected_repeat"]=suspected_repeats
             if adaptive_tracking:
@@ -2827,17 +2853,17 @@ class AutoCellAnalysis:
         # 2) otherwise: two clearly separate groups of change sizes
         v = np.log(np.maximum(chg[ok], 1e-6))
         vs = np.sort(v)
-        best, thr = -1.0, None
-        for k in range(int(0.05 * vs.size), int(0.95 * vs.size)):
-            lo, hi = vs[:k], vs[k:]
-            if lo.size < 3 or hi.size < 3:
-                continue
-            w0 = lo.size / vs.size
-            bv = w0 * (1 - w0) * (hi.mean() - lo.mean()) ** 2
-            if bv > best:
-                best, thr = bv, 0.5 * (lo[-1] + hi[0])
-        if thr is None:
-            return rep
+        # Linear prefix sums replace two full means at every split.
+        n=vs.size
+        k=np.arange(max(3,int(.05*n)),min(n-2,int(.95*n)))
+        if k.size==0:return rep
+        sums=np.cumsum(vs,dtype=np.float64)
+        left=sums[k-1]
+        w=k/n
+        score=w*(1-w)*((sums[-1]-left)/(n-k)-left/k)**2
+        split=int(k[np.argmax(score)])
+        thr=.5*(vs[split-1]+vs[split])
+        if thr<=vs[0] or thr>vs[-1]:return rep
         low, high = v[v < thr], v[v >= thr]
         share = low.size / v.size
         ratio = float(np.exp(np.median(high) - np.median(low)))

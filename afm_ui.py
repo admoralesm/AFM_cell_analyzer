@@ -831,7 +831,7 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 12
+AFM_EXPECTED_RELAY_VERSION = 15
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
@@ -17136,7 +17136,90 @@ def classic_save_run_panel(res, path):
             st.caption("Choose the saved run in Saved video analyses and publish its measurements to the Cells table.")
 
 
-def classic_publish_run(cell,item):
+def video_summary_panel(res,path):
+    """Describe selection coverage and publish only an explicit, verified measurement."""
+    import video_run_history as history
+    state=st.session_state
+    pct=np.asarray(res["length_pct"],float)
+    valid=int(np.isfinite(pct).sum())
+    requested=int(res.get("n_requested",len(pct)))
+    missing=int(res.get("n_unread",0))
+    removed_repeats=int(res.get("n_repeats",0))
+    read=max(0,len(pct)+removed_repeats-missing)
+    total=int(res.get("frames_total",requested))
+    start=int(res.get("start_frame",0))
+    st.markdown("#### Video measurements")
+    cols=st.columns(3)
+    cols[0].metric("Requested frames",f"{requested:,}")
+    cols[1].metric("Readable frames",f"{read:,}")
+    cols[2].metric("Valid lengths",f"{valid:,}")
+    full=(start==0 and requested==total)
+    st.caption(("Full recording" if full else f"Selected range of {total:,} video frames")+
+               f" · Starts at frame {start:,} · {len(pct):,} result rows · {missing:,} unreadable · {removed_repeats:,} repeats removed")
+    if read<requested or res.get("read_short"):
+        st.warning("Some requested frames were unavailable. Review the frame range and decoding warnings.")
+    if valid<len(pct):
+        st.caption(f"{len(pct)-valid:,} rows have no reliable length. Connecting the graph does not add measurements.")
+    if not valid:return
+    removed,added=auto_edits(res)
+    edited,_=classic_video_engine().AutoCellAnalysis.edit_events(res,removed,added)
+    metrics=history.run_metrics(edited)
+    unit=metrics["length_unit"]
+    cols=st.columns(4)
+    for col,(key,label) in zip(cols,[("reference_length","Reference length"),("relaxed_length","Relaxed mean"),
+                                    ("contracted_length","Contracted mean"),("shortening_pct","Mean shortening")]):
+        v=metrics.get(key)
+        col.metric(label,"—" if v is None else f"{v:.2f} {'%' if key=='shortening_pct' else unit}")
+    st.caption(f"Reference length comes from the initial contour. Relaxed and contracted values use {metrics['measured_contractions']} paired baselines and peaks across the analyzed range. Missing values leave earlier entries unchanged.")
+    if unit=="px":st.warning("Uncalibrated video. Lengths will be saved in pixels.")
+    prov=res.get("_afm_run_provenance") or {}
+    source=prov.get("source")
+    try:
+        current=rp.origin_for(path,state.get("_afm_video_origin"))
+    except Exception:
+        current=None
+    if not current or (source and source!=current) or res.get("video_path")!=path:
+        st.info("For a linked summary, open the original video from its cell in OneDrive and load its results.")
+        return
+    if not source:
+        st.info("Open a verified Cell Tracking run for this video to save its summary.")
+        return
+    cell=current["cell"]
+    st.caption(f"Destination · {cell} / {current['name']}")
+    if not is_admin():
+        st.caption("Unlock Administrator access to publish measurements. You can still save a full analysis below.")
+        return
+    if st.button("Save to cell summary",key="video_summary_save",type="primary"):
+        try:
+            require_admin()
+            if rp.origin_for(path,state.get("_afm_video_origin"))!=current:
+                raise ValueError("The source video changed. Reopen the original recording.")
+            record=history.make_record(edited,current,prov.get("settings"),prov.get("engine"),
+                   {"removed":removed,"added":added},int(state.get("au_smooth",5)),prov.get("mode"))
+            record.update(cell=cell,kind="data",name=current["name"])
+            classic_publish_run(cell,state.get("_classic_loaded_run") or "",snapshot=record)
+            db_touch()
+            st.success(f"Saved available measurements to {cell}. View them in Cells and the cell summary.")
+        except Exception as exc:
+            st.error(f"Could not save the measurements: {exc}")
+
+
+def add_gap_guides(fig,t,y):
+    """One separate linear guide per bounded gap, without replacing any sample."""
+    x=np.asarray(t,float);v=np.asarray(y,float)
+    if not len(v):return 0
+    pairs=np.flatnonzero(np.diff(np.r_[False,~np.isfinite(v),False])).reshape(-1,2)
+    pairs=pairs[(pairs[:,0]>0)&(pairs[:,1]<len(v))]
+    if not len(pairs):return 0
+    def ends(arr):
+        return np.column_stack((arr[pairs[:,0]-1],arr[pairs[:,1]],np.full(len(pairs),np.nan))).ravel()
+    fig.add_trace(go.Scatter(x=ends(x),y=ends(v),mode="lines",connectgaps=False,
+            name="Missing interval",showlegend=False,hoverinfo="skip",
+            line=dict(color="#D27A28",width=2,simplify=False)))
+    return len(pairs)
+
+
+def classic_publish_run(cell,item,snapshot=None):
     """Explicit owner-only publication through the existing measurement index."""
     require_admin()
     import uuid
@@ -17144,11 +17227,11 @@ def classic_publish_run(cell,item):
     store=cell_store()
     if store is None:
         raise RuntimeError("Connect OneDrive first.")
-    record=store.load_item(cell,"data",item)
+    record=snapshot if snapshot is not None else store.load_item(cell,"data",item)
     if record is None:
         raise ValueError("Saved run no longer exists.")
     values=history.catalog_measurements(record,cell)
-    note=("Published from saved Cell Tracking run "+str(record.get("name") or item)
+    note=("Cell Tracking measurements from "+str(record.get("name") or item)
           +". Reference length from the contour; relaxed/contracted lengths are paired baseline/peak means. "
           "Percent shortening is the original event amplitude relative to reference length. "
           "Missing measurements do not replace earlier catalog values.")
@@ -17291,10 +17374,13 @@ def classic_history_panel(cell,mine,scope,source=None,path=None):
     loaded=s.get("_classic_history_preview")
     if loaded and loaded[0]==cachekey:
         fig=go.Figure()
+        guides=0
         for i,t,y,unit in loaded[1]:
+            guides+=add_gap_guides(fig,t,y)
             fig.add_trace(go.Scatter(x=t,y=y,name=str(recs[i].get("name") or i)+" · "+str(recs[i].get("saved_at") or "")[:19],
                            mode="lines",connectgaps=False))
         fig.update_layout(height=350,xaxis_title="Time (s)",yaxis_title="Cell shortening (%)",hovermode="x unified")
+        if guides:st.caption("Orange lines span gaps in saved previews only.")
         st.plotly_chart(fig,key=f"{scope}_chart",**STRETCH)
         if loaded[2]:
             with st.expander("Exact saved settings and event edits"):
@@ -17587,8 +17673,10 @@ def classic_shortening_chart(preview,key,early=False):
         st.warning("No valid length measurements. Check the cell outline and reference frames.")
         return
     fig=go.Figure(go.Scatter(x=preview["time_s"],y=preview["shortening_pct"],
-                             mode="lines+markers",marker=dict(size=3),connectgaps=False,name="Shortening",
-                             line=dict(color="#1767BB",width=1.6)))
+                             mode="lines",connectgaps=False,name="Shortening",
+                             line=dict(color="#1767BB",width=2,simplify=False)))
+    if add_gap_guides(fig,preview["time_s"],preview["shortening_pct"]):
+        st.caption("Orange lines connect observations across gaps in the preview. They are visual guides only.")
     fig.update_layout(height=340,margin=dict(l=60,r=12,t=15,b=42),
                       xaxis_title="Time (s)",yaxis_title="Cell shortening (%)",
                       template="plotly_white",hovermode="x unified")
@@ -17827,28 +17915,28 @@ def standard_trace_window(res):
     x=t[a:b];y=-np.asarray(res["length_pct"],float)[a:b]
     frames=np.asarray(res["frames"])[a:b]
     valid=np.isfinite(y)
-    options={"Up to 2 seconds":2.0,"Up to 0.5 seconds":.5,"All internal gaps":float("inf"),"Leave gaps open":-1.}
+    options={"All internal gaps":float("inf"),"Up to 2 seconds":2.0,"Up to 0.5 seconds":.5,"Leave gaps open":-1.}
     rows=[];xs=[];ys=[]
     if not valid.all():
         mode=st.selectbox("Connect across missing measurements",list(options),
-            key="standard_trace_gaps",help="The time limit applies between the last and next valid observations. Dashed lines are visual guides only.")
+            key="standard_trace_gaps_v15",help="The time limit applies between the last and next valid observations. Orange lines are visual guides only.")
         xs,ys,rows=shortening_gap_report(res,a,b,options[mode])
     show=st.checkbox("Show measured points",value=False,key="standard_trace_points")
     fig=go.Figure()
     if xs:
         fig.add_trace(go.Scatter(x=xs,y=ys,mode="lines",connectgaps=False,
-                  line=dict(color="#C66818",width=2,dash="dot",simplify=False),
+                  line=dict(color="#C66818",width=2,simplify=False),
                   hoverinfo="skip",name="Missing measurements"))
     kind=go.Scatter if len(x)<=40000 else go.Scattergl
     style=dict(color="#1767BB",width=1.8)
     if kind is go.Scatter:style["simplify"]=False
     hover="Frame %{customdata} · %{x:.4f} s · %{y:.3f}%<extra></extra>"
-    dots=show or len(x)<=100
+    dots=show or valid.sum()==1
     fig.add_trace(kind(x=x,y=y,mode="lines+markers" if dots else "lines",
             marker=dict(size=4),connectgaps=False,line=style,name="Measured shortening",
             customdata=frames,hovertemplate=hover))
     isolated=valid & ~np.r_[False,valid[:-1]] & ~np.r_[valid[1:],False]
-    if not dots and isolated.any():
+    if not dots and isolated.any() and not xs:
         fig.add_trace(go.Scatter(x=x[isolated],y=y[isolated],mode="markers",
                       marker=dict(size=6,color="#1767BB"),customdata=frames[isolated],
                       hovertemplate=hover,name="Isolated measurement"))
@@ -17857,7 +17945,7 @@ def standard_trace_window(res):
     st.plotly_chart(fig,key="standard_trace_plot",**STRETCH)
     st.caption(f"{valid.sum():,} / {len(y):,} measured in view · {len(rows):,} gaps · {len(xs)//3:,} connected")
     if rows:
-        if xs:st.caption("Blue shows measurements. Orange dotted lines span missing data and cannot establish the height or shape of a contraction. They are excluded from event detection, speed calculations and exports.")
+        if xs:st.caption("Blue shows measurements. Orange lines span missing data and cannot establish the height or shape of a contraction. They are excluded from event detection, speed calculations and exports.")
         if not valid.any():st.warning("No valid length measurements in this window.")
         with st.expander("Review missing measurements"):
             st.caption("Use the first frame number in the tracking inspector to review the original image. A gap at a window edge needs valid measurements on both sides to connect.")
@@ -17865,6 +17953,8 @@ def standard_trace_window(res):
     repeated=int(np.sum(res.get("suspected_repeat",[])))
     if repeated:
         st.warning(f"{repeated:,} frames resemble the preceding image. All are retained. Repeated images can produce steps in the curve and distort peak speeds. Use the original acquisition file to verify timing.")
+    if res.get("sphere_method")=="reference_tip":
+        st.caption("Sphere position matched to the reference tip image. Unconfirmed positions are withheld.")
     if "paired_axes" in res:
         st.caption("Both cell ends tracked independently. Shortening is relative to the initial median, divided by reference contour length.")
     elif ((res.get("_afm_run_provenance") or {}).get("settings") or {}).get("standard_tracking"):
@@ -18081,6 +18171,20 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
         receipt=getattr(job,"_state",{}).get("saved_item")
         if receipt:
             st.success("Automatically saved to cell "+receipt["cell"]+".")
+            if matching and is_admin() and receipt.get("item_id"):
+                if st.button("Save to cell summary",key="receipt_publish"):
+                    try:
+                        origin=rp.origin_for(path,st.session_state.get("_afm_video_origin"))
+                        if not origin or origin!=getattr(job,"source",None) or origin["cell"]!=receipt["cell"]:
+                            raise ValueError("Open the original cell first.")
+                        saved=cell_store().load_item(receipt["cell"],"data",receipt["item_id"])
+                        if not saved or saved.get("results",{}).get("video_source_hash")!=origin["sha256"]:
+                            raise ValueError("The saved recording does not match this video.")
+                        classic_publish_run(receipt["cell"],receipt["item_id"],snapshot=saved)
+                        db_touch()
+                        st.success("Published saved measurements to "+receipt["cell"]+".")
+                    except Exception as exc:
+                        st.error(f"Could not publish saved measurements: {exc}")
         recovered = afm_recovered_source_matches(job, path)
         if recovered:
             st.info("Recovered results use the original job's settings, not the current selection.")
@@ -18301,7 +18405,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|standard11"
+    signature += "|standard15"
 
     s=st.session_state
     remote_jobs=s.setdefault("_afm_classic_jobs",{})
@@ -18378,6 +18482,7 @@ def classic_auto_panel(path, details, run_slot=None):
                        "analysed. What is below is the previous reading; "
                        "press **Start Cell Tracking** to redo it.",
                        icon="⚠️")
+        video_summary_panel(res,path)
         classic_auto_results_panel(res)
         classic_save_run_panel(res,path)
 
@@ -18673,6 +18778,8 @@ def afm_progress_graph(job, snapshot, key):
             cpu=resources["cpu_pct"]/max(1,resources["logical_cores"])
         c3.metric("Mac CPU · worker",f"{float(cpu):.1f}%" if cpu is not None else "—",help="Estimated CPU used by the worker and its calculation subprocesses, as a share of all logical cores.")
         parts=[]
+        if cpu is not None and resources.get("logical_cores"):
+            parts.append(f"About {float(cpu)*resources['logical_cores']/100:.2f} core equivalents averaged across {resources['logical_cores']} logical cores")
         if resources.get("rss_mib") is not None:
             ram=resources.get("memory_mib")
             parts.append(f"Worker family RAM (est.) {resources['rss_mib']/1024:.2f} GB"+(f" / {ram/1024:.1f} GB installed" if ram else ""))
@@ -55585,6 +55692,8 @@ def cells_video_overview(cell, mine):
             t, y, unit = cache[key]
             fig = go.Figure(go.Scatter(x=t, y=y, mode="lines",
                 line=dict(color="#2878d0", width=1.5), connectgaps=False))
+            if add_gap_guides(fig,t,y):
+                st.caption("Orange lines span missing observations. Their slopes are not measurements.")
             fig.update_layout(height=330, margin=dict(l=12,r=12,t=12,b=12),
                 xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})",
                 hovermode="x unified")
@@ -55592,6 +55701,16 @@ def cells_video_overview(cell, mine):
                             config={"displaylogo": False})
         except Exception as exc:
             st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
+        if is_admin() and pd.to_numeric(rows[item].get("video_run_schema"),errors="coerce")==1:
+            if st.button("Save to cell summary",key=f"cells_video_publish_{cell}_{item}"):
+                try:
+                    classic_publish_run(cell,item)
+                    db_touch()
+                except Exception as exc:
+                    st.error(f"Could not publish measurements: {exc}")
+                else:
+                    st.toast(f"Saved measurements to {cell}.")
+                    st.rerun()
         if st.toggle("Show this recording's saved values", value=False, key=f"cells_video_values_{cell}_{item}"):
             try:
                 tables = st.session_state.setdefault("_cells_video_tables", {})
