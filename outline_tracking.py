@@ -15,8 +15,14 @@ from scipy import ndimage as ndi, signal
 METHOD = "whole_cell_outline_v1"
 QUICK_METHOD = "whole_cell_outline_quick_v1"
 MISSING, MEASURED, ESTIMATED = 0, 1, 2
-PREVIEW_LIMIT = 1800
-PREVIEW_POINTS = 128
+# How much of the silhouette is kept for drawing. Every frame is measured
+# whatever these are; they decide only how finely the outline can be drawn
+# back over the video, and how many frames get one. 128 points around a
+# cell is a visible polygon rather than a cell, and one overlay per twenty
+# frames of a long run is a slideshow -- so both are higher than they were,
+# at a cost of a few megabytes in the stored result.
+PREVIEW_LIMIT = 4000
+PREVIEW_POINTS = 256
 
 
 def _box(mask):

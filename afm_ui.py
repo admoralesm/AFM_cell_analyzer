@@ -577,6 +577,18 @@ except Exception as exc:  # pragma: no cover - only on a broken deploy
     video_panel = None
     VIDEO_PANEL_ERROR = str(exc)
 
+# The dense motion field: hundreds of points on the cell instead of four.
+# Engine and panel are two more optional files, so a deploy without them
+# loses that one task on the video tab and nothing else.
+try:
+    import dense_tracking as dft
+    import dense_panel
+
+    DENSE_PANEL_ERROR = None
+except Exception as exc:  # pragma: no cover - only on a broken deploy
+    dft = dense_panel = None
+    DENSE_PANEL_ERROR = str(exc)
+
 # The four-marker video tracker. Optional in the same way as the rest: a
 # deploy without cell_tracking.py, or without OpenCV, loses the Cell motion
 # tab and nothing else.
@@ -835,7 +847,8 @@ AFM_EXPECTED_RELAY_VERSION = 16
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
-                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py", "paired_tracking.py")
+                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py", "paired_tracking.py",
+                    "dense_tracking.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -1859,6 +1872,7 @@ NEW_CELL_CLEARS = (
     "video_name", "video_link", "eps_percent_fix",
     "video_saved_frame", "video_saved_frame_index", "pw_boundary_search",
     "ot_result", "ot_signature", "ot_video", "_ot_exports", "ot_quick_result", "ot_quick_video", "ot_quick_signature",
+    "df_result", "df_metrics", "df_signature", "df_made",
     "_pw_auto_found", "pw_placements", "pw_selected", "pw_reach_note",
     # The way of fitting is a property of the cell type, not of the cell
     # before this one: a C2C12 starts on the carried-forward fit.
@@ -9085,7 +9099,9 @@ def curve_folder_stepper():
 # away on purpose rather than left to look current.
 MOTION_KEYS = ("mt_result", "mt_signature", "au_result", "au_signature",
                "ot_result", "ot_signature", "ot_video", "_ot_exports",
-               "classic_au_result", "classic_au_signature")
+               "classic_au_result", "classic_au_signature",
+               # the dense motion field
+               "df_result", "df_metrics", "df_signature", "df_made")
 
 
 def clamp_int(value, low, high):
@@ -9489,6 +9505,7 @@ def motion_use_file(destination, name):
                   "_afm_outline_video", "_mt_points_frame", "_mt_points_video",
                   "mt_seed_source", "mt_manual_coordinates", "mt_roi_x", "mt_roi_y",
                   "mt_found", "mt_find_note", "ot_end", "ot_preview",
+                  "ot_preview_at",
                   "ot_export", "_sp_manual_next", "_sp_click", "_sp_note",
                   "sp_r_adj", "au_outline_src", "otkeep_cell"):
         st.session_state.pop(stale, None)
@@ -14902,13 +14919,20 @@ def motion_clip_panel(path, details):
 def motion_speed_figure(times, values, labels, colours, y_title, title=None):
     """One trace per marker, over time. The plot every reading here makes."""
     figure = go.Figure()
+    # Plotly draws a Scatter as one SVG path per point. Past about forty
+    # thousand points that is the browser's problem, not the data's, so
+    # the same series goes to the WebGL renderer instead -- every point
+    # still drawn, none dropped.
+    kind = go.Scatter if len(np.asarray(times)) <= 40000 else go.Scattergl
     for series, label, colour in zip(values, labels, colours):
-        figure.add_trace(go.Scatter(
+        figure.add_trace(kind(
             x=times, y=series, mode="lines", name=label,
             line=dict(color=colour, width=2)))
     figure.update_layout(
         height=380, margin=dict(l=70, r=20, t=40 if title else 16, b=55),
         title=title, hovermode="x unified",
+        showlegend=len(list(values)) > 1,
+        font=dict(color="#191919", size=13),
         legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
         plot_bgcolor="white", paper_bgcolor="white")
     figure.update_xaxes(title_text="Time from the first tracked frame (s)",
@@ -18015,7 +18039,10 @@ def standard_trace_window(res):
     lo=float(t[0]); hi=float(t[-1])
     duration=max(0.,hi-lo)
     widths=[v for v in (1.,2.,5.,10.,15.,30.,60.,120.) if v<duration]+[duration]
-    width=st.selectbox("Time window",widths,index=widths.index(min(10.,duration)),
+    # The whole recording, not the first ten seconds of it. A window that
+    # opens on a tenth of the data looks like a tracker that only measured
+    # a tenth of it; the shorter windows are still here to zoom in with.
+    width=st.selectbox("Time window",widths,index=len(widths)-1,
             format_func=lambda x:"Full recording" if x==duration else f"{x:g} seconds",
             key="standard_trace_width")
     start=lo
@@ -18656,10 +18683,21 @@ def outline_results_panel(res):
     previews = np.asarray(res.get("preview_frames", []), dtype=int)
     if len(previews):
         st.markdown("**Review the moving outline**")
-        if s.get("ot_preview") not in previews:
-            s["ot_preview"] = int(previews[0])
-        at = (int(st.select_slider("Preview frame", options=previews.tolist(), key="ot_preview"))
-              if len(previews)>1 else int(previews[0]))
+        # A plain slider over the saved overlays, not a select_slider over
+        # their frame numbers: with thousands of overlays kept, the list of
+        # options is itself the slow part of the page.
+        if s.get("ot_preview_at") is None or not (0 <= int(s.get("ot_preview_at", 0)) < len(previews)):
+            s["ot_preview_at"] = 0
+        at = int(previews[int(st.slider("Preview frame", 0, len(previews)-1,
+                                        key="ot_preview_at",
+                                        format="%d",
+                                        help="Which saved overlay to show. "
+                                             "Every frame was measured; "
+                                             "these are the ones a contour "
+                                             "was kept for."))]
+                 if len(previews) > 1 else previews[0])
+        st.caption(f"Overlay {int(s.get('ot_preview_at', 0)) + 1:,} of "
+                   f"{len(previews):,} · video frame {at:,}")
         shot = motion_frame(s["video_path"], video_signature(), at)
         if shot is not None:
             h, w = shot.shape[:2]
@@ -18878,7 +18916,7 @@ def afm_collect_outline_job(job,path,signature,ot):
         s["ot_result"]=res
         s["ot_signature"]=signature if job.signature==signature else "Original queued settings"
         s["ot_video"]=(path,video_signature())
-        for key in ("_ot_exports","ot_preview","otkeep_cell"):
+        for key in ("_ot_exports","ot_preview","ot_preview_at","otkeep_cell"):
             s.pop(key,None)
     # Saved output is still recoverable by queue ID on OneDrive.
     afm_outline_queue().pop(job.id,None)
@@ -19196,6 +19234,7 @@ def outline_tracking_panel(path, details):
                     s["ot_video"]=(path,video_signature())
                     s.pop("_ot_exports",None)
                     s.pop("ot_preview",None)
+                    s.pop("ot_preview_at",None)
                     s.pop("otkeep_cell",None)
                     s.pop("_background_auto_job",None)
                     st.rerun()
@@ -34330,7 +34369,7 @@ with tab_motion:
             st.info("Upload a video to begin.", icon="🎬")
         else:
             video_facts_panel(motion_path)
-            tasks=["classic","clip"]
+            tasks=["classic","dense","clip"] if dense_panel is not None else ["classic","clip"]
             old_auto=st.session_state.get("_background_auto_job")
             if getattr(old_auto,"kind",None)=="automatic":tasks.append("legacy_auto")
             if st.session_state.get("_background_tracking_job") is not None:tasks.append("legacy_markers")
@@ -34338,7 +34377,8 @@ with tab_motion:
             if st.session_state.get("afm_video_task_v5") not in tasks:
                 st.session_state["afm_video_task_v5"]="classic"
             task=st.radio("Video task",tasks,
-                          format_func=lambda v: {"classic":"Cell Tracking","clip":"Clip video",
+                          format_func=lambda v: {"classic":"Cell Tracking","dense":"Dense motion field",
+                          "clip":"Clip video",
                           "outline":"Recover older outline job","legacy_auto":"Recover older automatic job",
                           "legacy_markers":"Recover older marker job"}[v],
                           horizontal=True,key="afm_video_task_v5")
@@ -34353,6 +34393,21 @@ with tab_motion:
                 video_plot_controls()
             if task == "classic":
                 classic_auto_panel(motion_path,details)
+            elif task == "dense":
+                if dense_panel is None:
+                    st.error(
+                        "The dense motion field is unavailable: "
+                        f"{DENSE_PANEL_ERROR}. Upload dense_tracking.py and "
+                        "dense_panel.py beside app.py.")
+                else:
+                    dense_panel.dense_panel(
+                        st=st, np=np, pd=pd, go=go, dt=dft,
+                        motion_path=motion_path, fps=fps, last=last,
+                        STRETCH=STRETCH, clamp_int=clamp_int,
+                        motion_frame=motion_frame,
+                        video_signature=video_signature,
+                        motion_microns=motion_microns,
+                        video_chart=video_chart)
             elif task == "outline":
                 outline_tracking_panel(motion_path,details)
             elif task == "clip":
