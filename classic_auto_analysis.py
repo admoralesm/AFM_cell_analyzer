@@ -412,6 +412,19 @@ class AutoCellAnalysis:
         g = cv2.GaussianBlur(norm, (0, 0), 2.0)
         mask = (g < float(Config.AUTO_PROBE_DARK_FRAC)).astype(np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        # Exclude a full-height or full-width dark mount from rod geometry.
+        # A narrow shaft must enter the remaining field from the new border.
+        def inset(lines):
+            clear=np.flatnonzero(lines < .90)
+            return int(clear[0]) if clear.size else len(lines)
+        cols=mask.mean(axis=0)
+        rows=mask.mean(axis=1)
+        left,right=inset(cols),w-inset(cols[::-1])
+        top,bottom=inset(rows),h-inset(rows[::-1])
+        if right-left < .5*w or bottom-top < .5*h:return None
+        mount=mask.astype(bool)
+        mount[top:bottom,left:right]=False
+        mask[mount]=0
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
         if n <= 1:
             return None
@@ -421,7 +434,7 @@ class AutoCellAnalysis:
             return None
         comp = (lab == k)
         ys, xs = np.nonzero(comp)
-        on_border = (xs == 0) | (ys == 0) | (xs == w - 1) | (ys == h - 1)
+        on_border = (xs == left) | (ys == top) | (xs == right - 1) | (ys == bottom - 1)
         dt = cv2.distanceTransform(comp.astype(np.uint8), cv2.DIST_L2, 5)
         if on_border.any():
             bx = float(xs[on_border].mean())
@@ -450,6 +463,9 @@ class AutoCellAnalysis:
                         norm, probe, *probe["center"])
                     if m is not None:
                         probe["center"] = (m[0], m[1])
+            if mount.any():
+                probe["mask"]=comp | mount
+                probe["mount_excluded"]=True
             return probe
         area = float(comp.sum())
         probe = {"kind": "disk", "axis": (0.0, 0.0),
@@ -628,6 +644,41 @@ class AutoCellAnalysis:
     # ------------------------------ cell ------------------------------
 
     @staticmethod
+    def _rod_envelope(mask,probe):
+        """Soft cardiomyocyte prior fitted outside the tip halo.
+        Constrain only the area around the tip. Never infer an unseen end.
+        """
+        if not probe or probe.get("kind")!="rod":return None
+        r=float(probe["radius"])
+        cx,cy=probe["center"]
+        y,x=np.nonzero(mask)
+        pts=np.column_stack((x-cx,y-cy))
+        clear=pts[np.sum(pts**2,axis=1)>(1.65*r)**2]
+        if len(clear)<80:return None
+        eig,axes=np.linalg.eigh(np.cov(clear.T))
+        u=axes[:,1]
+        if eig[1]<4*eig[0] or abs(u@probe["axis"])>.75:return None
+        v=np.array([-u[1],u[0]])
+        a=clear@u
+        lo,hi=np.min(a),np.max(a)
+        if min(-lo,hi)<.8*r:return None
+        b=clear@v
+        left,right=np.percentile(b,[.5,99.5])
+        half=(right-left)*.5
+        if half<3 or hi-lo<4*half:return None
+        # Rounded rectangle with straight sides and a radius based on width.
+        # Keep a margin for real cell edges. Do not synthesize signal pixels.
+        yy,xx=np.ogrid[:mask.shape[0],:mask.shape[1]]
+        X=xx-cx
+        Y=yy-cy
+        corner=.65*half
+        da=np.maximum(0,abs(X*u[0]+Y*u[1]-(hi+lo)/2)-(hi-lo)/2+corner)
+        db=np.maximum(0,abs(X*v[0]+Y*v[1]-(right+left)/2)-half+corner)
+        near=X*X+Y*Y<=(1.65*r)**2
+        keep=~near | (da*da+db*db <= (corner+max(2,.12*half))**2)
+        return keep if (mask&keep).sum()>.60*mask.sum() else None
+
+    @staticmethod
     def find_cell(norm: np.ndarray, probe: Optional[dict] = None,
                   hint_xy: Optional[Tuple[float, float]] = None
                   ) -> Optional[dict]:
@@ -693,7 +744,16 @@ class AutoCellAnalysis:
         if hint_xy is not None:
             best = min(cand, key=lambda k: _dist_to(k, hint_xy))
         elif probe is not None and len(cand) > 1:
-            best = min(cand, key=lambda k: _dist_to(k, probe["center"]))
+            def rank(k):
+                distance=_dist_to(k,probe["center"])
+                if probe.get("kind")!="rod":return distance
+                y,x=np.nonzero(lab==k)
+                eig,axes=np.linalg.eigh(np.cov([x,y]))
+                elongation=np.sqrt(eig[1]/max(1.,eig[0]))
+                across=1.-abs(axes[:,1]@probe["axis"])
+                # Prefer a long cell crossing the shaft within a few radii.
+                return distance - probe["radius"]*min(1.,max(0.,(elongation-1.)/2))*across
+            best = min(cand,key=rank)
         else:
             best = max(cand, key=lambda k: int(stats[k, cv2.CC_STAT_AREA]))
         blob = (lab == best)
@@ -765,7 +825,12 @@ class AutoCellAnalysis:
 
         hidden = None
         if probe_zone is not None:
+            envelope=AutoCellAnalysis._rod_envelope(mask,probe)
+            if envelope is not None:mask=mask & envelope
             mask, hidden = AutoCellAnalysis.fill_under_probe(mask, probe_zone)
+            if envelope is not None:
+                mask &= envelope
+                if hidden is not None:hidden &= envelope
 
         ys, xs = np.nonzero(mask)
         if xs.size < int(Config.AUTO_CELL_MIN_AREA_PX) // 2:
@@ -1996,12 +2061,18 @@ class AutoCellAnalysis:
             if standard_tracking:tracking_meta["sphere_method"]="reference_tip" if sphere_tracker and sphere_tracker.fixed_tip else "geometry"
             if standard_tracking:
                 tracking_meta["suspected_repeat"]=suspected_repeats
+                # Report strong recurring differences in image change. This
+                # is a display diagnostic only, never a frame exclusion rule.
+                step,quiet=picture_cadence(chg)
+                if step:
+                    tracking_meta["picture_period"]=step
+                    tracking_meta["low_change_frame"]=quiet
             if adaptive_tracking:
                 # Retain the entire chronological confidence history. Missing
                 # object positions are NaN rather than held coordinates.
                 cdx=np.where(cell_states>0,cdx,np.nan)
                 cdy=np.where(cell_states>0,cdy,np.nan)
-                tracking_meta={"tracking_method":"adaptive_reference_v1",
+                tracking_meta={**tracking_meta,"tracking_method":"adaptive_reference_v1",
                     "cell_tracking_state":cell_states,"cell_matching_parts":cell_matches,
                     "sphere_tracking_state":sphere_states,"sphere_tracking_score":sphere_conf,
                     "cell_appearance_updates":int(cell_tracker.updates),
@@ -4334,6 +4405,28 @@ def sphere_from_click(gray, click, r_guess=None, max_offset=0.75):
 def available():
     """True when OpenCV is importable."""
     return cv2 is not None
+
+
+def picture_cadence(change):
+    """Look for regularly spaced large changes separated by much quieter images."""
+    x=np.asarray(change,float)
+    empty=np.zeros(x.size,dtype=bool)
+    if len(x)<90:return 0,empty
+    # A moving object or a single large beat cannot establish periodicity.
+    for step in range(2,13):
+        blocks=x[:len(x)//step*step].reshape(-1,step)
+        blocks=blocks[np.isfinite(blocks).all(axis=1)]
+        if len(blocks)<15:continue
+        phase=int(np.argmax(np.median(blocks,axis=0)))
+        peak=blocks[:,phase]
+        other=np.max(np.delete(blocks,phase,axis=1),axis=1)
+        if np.mean(peak>3*np.maximum(other,1e-6))<.75:continue
+        mask=np.zeros(len(x),bool)
+        for j in range(phase,len(x)-step+1,step):
+            if np.isfinite(x[j:j+step]).all() and x[j]>3*max(1e-6,np.max(x[j+1:j+step])):
+                mask[j+1:j+step]=True
+        if mask.mean()>.3:return step,mask
+    return 0,empty
 
 
 CLASSIC_PREVIEW_MAX_POINTS = 1600

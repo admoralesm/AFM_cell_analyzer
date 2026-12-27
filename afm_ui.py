@@ -831,7 +831,7 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 15
+AFM_EXPECTED_RELAY_VERSION = 16
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
@@ -16942,6 +16942,25 @@ def auto_panel(path, details, run_slot=None):
               on_click=lambda: st.session_state.update(
                   {"vs_mode": MENU_CELL, "vs_cell": CELL_DETECT,
                    "vw_frame": int(start)}))
+    st.caption("For a cardiomyocyte, check for a long, rounded rectangle running across the cantilever. The cell can continue underneath the sphere. Verify both ends before starting.")
+    if st.toggle("Check cell and sphere on start frame",key="check_tip_16",value=False):
+        try:
+            from paired_tracking import EndPair
+            frame=motion_frame(path,video_signature(),int(start)).copy()
+            norm=aa.AutoCellAnalysis.norm_gray(frame)[0]
+            p=aa.AutoCellAnalysis.find_probe(norm)
+            if probe_hint:p=aa.AutoCellAnalysis.probe_from_hint(norm,p,*probe_hint)
+            cell=(aa.AutoCellAnalysis.cell_from_outline(norm,outline,p) if outline else aa.AutoCellAnalysis.find_cell(norm,p,hint))
+            if p:
+                aa.cv2.circle(frame,tuple(np.rint(p["center"]).astype(int)),round(p["radius"]),(0,185,255),2)
+            if cell:
+                aa.cv2.polylines(frame,[np.rint(cell["contour"]).astype(np.int32)],True,(90,240,70),2)
+                paired=EndPair(aa.cv2,norm,cell).ready
+                if not paired:st.warning("Both ends are not clear here. Check the outline or choose a different relaxed start frame.")
+            else:st.warning("No cell found. Draw the contour on the starting frame.")
+            st.image(frame,channels="BGR",caption="Green cell outline and orange sphere. Unmarked automatic detection may differ because it also uses neighboring frames.")
+        except Exception as exc:
+            st.warning(f"Could not preview this frame. {exc}")
     if outline is None:
         st.caption(
             "Without an outline the cell is found by itself"
@@ -17149,6 +17168,14 @@ def video_summary_panel(res,path):
     total=int(res.get("frames_total",requested))
     start=int(res.get("start_frame",0))
     st.markdown("#### Video measurements")
+    cell_info=res.get("cell") or {}
+    if "center" in cell_info and "length_px" in cell_info:
+        cx,cy=cell_info["center"]
+        method="Both ends" if "paired_axes" in res else "Profile matching"
+        st.caption(f"{method} · Initial cell center ({cx:.0f}, {cy:.0f}) px · Reference length {cell_info['length_px']:.1f} px · {cell_info.get('source','unknown')} selection")
+        if "paired_axes" not in res:
+            st.warning("Check the selected cell in the tracking inspector. The tracker could not follow both ends independently.")
+
     cols=st.columns(3)
     cols[0].metric("Requested frames",f"{requested:,}")
     cols[1].metric("Readable frames",f"{read:,}")
@@ -17667,6 +17694,8 @@ def classic_auto_edit_row(found, res, notes):
 
 def classic_shortening_chart(preview,key,early=False):
     st.subheader("Cell shortening overview")
+    if preview.get("display_only"):
+        st.info("This preview selects highs and lows across the recording. Load full-resolution results to check the shape of individual beats.")
     n=int(preview["n_frames"])
     valid=int(preview["valid_frames"])
     if not valid:
@@ -17898,13 +17927,41 @@ def shortening_gap_report(res,a,b,limit):
     return xs,ys,rows
 
 
+def grouped_shortening(t,values,quiet):
+    """Group only contiguous low-change observations. Preserve every missing row."""
+    t=np.asarray(t,float)
+    y=np.asarray(values,float)
+    same=np.asarray(quiet,bool).copy()
+    if t.shape!=y.shape or same.shape!=y.shape:raise ValueError("Frame lengths differ.")
+    if not len(t):return t,y
+    same[0]=False
+    same[1:] &= np.isfinite(y[1:]) & np.isfinite(y[:-1])
+    starts=np.flatnonzero(~same)
+    ends=np.r_[starts[1:],len(t)]
+    times=(t[starts]+t[ends-1])/2
+    out=y[starts].copy()
+    for size in np.unique(ends-starts):
+        if size<=1:continue
+        idx=np.flatnonzero(ends-starts==size)
+        out[idx]=np.median(y[starts[idx,None]+np.arange(size)],axis=1)
+    return times,out
+
+
 def standard_trace_window(res):
     t=np.asarray(res["t"],float)
     if len(t)<2:return
+    quiet=res.get("low_change_frame")
+    grouped=False
+    if quiet is not None and len(quiet)==len(t) and res.get("picture_period"):
+        step=int(res["picture_period"])
+        st.caption(f"Picture changes often recur every {step} frames. {int(np.sum(quiet)):,} frames show little change within those groups. All frames are retained.")
+        grouped=st.checkbox("Group similar frames for display",value=False,key="standard_group16")
+        if grouped:
+            st.caption("Each group shows its median at the middle time. Brief peaks may appear smaller. Use raw frames to check peaks and timing. Measurements and exports stay unchanged.")
     lo=float(t[0]); hi=float(t[-1])
     duration=max(0.,hi-lo)
-    widths=[v for v in (1.,2.,5.,15.,30.,60.,120.) if v<duration]+[duration]
-    width=st.selectbox("Time window",widths,index=widths.index(min(30.,duration)),
+    widths=[v for v in (1.,2.,5.,10.,15.,30.,60.,120.) if v<duration]+[duration]
+    width=st.selectbox("Time window",widths,index=widths.index(min(10.,duration)),
             format_func=lambda x:"Full recording" if x==duration else f"{x:g} seconds",
             key="standard_trace_width")
     start=lo
@@ -17923,7 +17980,17 @@ def standard_trace_window(res):
         xs,ys,rows=shortening_gap_report(res,a,b,options[mode])
     show=st.checkbox("Show measured points",value=False,key="standard_trace_points")
     fig=go.Figure()
-    if xs:
+    if grouped:
+        gx,gy=grouped_shortening(x,y,np.asarray(quiet)[a:b])
+        fig.add_trace(go.Scatter(x=gx,y=gy,mode="lines+markers" if show or len(gx)==1 else "lines",
+                      connectgaps=False,line=dict(color="#1767BB",width=2,simplify=False),
+                      name="Group median",hovertemplate="%{x:.4f} s · %{y:.3f}%<extra>Grouped view</extra>"))
+        if xs:
+            add_gap_guides(fig,gx,gy) if options[mode]==float("inf") else None
+            if options[mode]!=float("inf"):
+                st.caption("Limited gap connections are available in the raw view.")
+                xs=[]
+    if xs and not grouped:
         fig.add_trace(go.Scatter(x=xs,y=ys,mode="lines",connectgaps=False,
                   line=dict(color="#C66818",width=2,simplify=False),
                   hoverinfo="skip",name="Missing measurements"))
@@ -17932,26 +17999,27 @@ def standard_trace_window(res):
     if kind is go.Scatter:style["simplify"]=False
     hover="Frame %{customdata} · %{x:.4f} s · %{y:.3f}%<extra></extra>"
     dots=show or valid.sum()==1
-    fig.add_trace(kind(x=x,y=y,mode="lines+markers" if dots else "lines",
-            marker=dict(size=4),connectgaps=False,line=style,name="Measured shortening",
-            customdata=frames,hovertemplate=hover))
-    isolated=valid & ~np.r_[False,valid[:-1]] & ~np.r_[valid[1:],False]
-    if not dots and isolated.any() and not xs:
-        fig.add_trace(go.Scatter(x=x[isolated],y=y[isolated],mode="markers",
-                      marker=dict(size=6,color="#1767BB"),customdata=frames[isolated],
-                      hovertemplate=hover,name="Isolated measurement"))
+    if not grouped:
+        fig.add_trace(kind(x=x,y=y,mode="lines+markers" if dots else "lines",
+                marker=dict(size=4),connectgaps=False,line=style,name="Measured shortening",
+                customdata=frames,hovertemplate=hover))
+        isolated=valid & ~np.r_[False,valid[:-1]] & ~np.r_[valid[1:],False]
+        if not dots and isolated.any() and not xs:
+            fig.add_trace(go.Scatter(x=x[isolated],y=y[isolated],mode="markers",
+                          marker=dict(size=6,color="#1767BB"),customdata=frames[isolated],
+                          hovertemplate=hover,name="Isolated measurement"))
     fig.update_layout(height=410,margin=dict(l=55,r=12,t=12,b=42),showlegend=False,
             xaxis_title="Recording time (s)",yaxis_title="Cell shortening (%)",template="plotly_white")
     st.plotly_chart(fig,key="standard_trace_plot",**STRETCH)
     st.caption(f"{valid.sum():,} / {len(y):,} measured in view · {len(rows):,} gaps · {len(xs)//3:,} connected")
     if rows:
-        if xs:st.caption("Blue shows measurements. Orange lines span missing data and cannot establish the height or shape of a contraction. They are excluded from event detection, speed calculations and exports.")
+        if xs:st.caption("Blue shows the selected trace. Orange lines span missing data and cannot establish the height or shape of a contraction. They are excluded from event detection, speed calculations and exports.")
         if not valid.any():st.warning("No valid length measurements in this window.")
         with st.expander("Review missing measurements"):
             st.caption("Use the first frame number in the tracking inspector to review the original image. A gap at a window edge needs valid measurements on both sides to connect.")
             st.dataframe(pd.DataFrame(rows),hide_index=True,**STRETCH)
     repeated=int(np.sum(res.get("suspected_repeat",[])))
-    if repeated:
+    if repeated and quiet is None:
         st.warning(f"{repeated:,} frames resemble the preceding image. All are retained. Repeated images can produce steps in the curve and distort peak speeds. Use the original acquisition file to verify timing.")
     if res.get("sphere_method")=="reference_tip":
         st.caption("Sphere position matched to the reference tip image. Unconfirmed positions are withheld.")
@@ -18405,7 +18473,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|standard15"
+    signature += "|standard16"
 
     s=st.session_state
     remote_jobs=s.setdefault("_afm_classic_jobs",{})
