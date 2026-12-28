@@ -11628,6 +11628,9 @@ def send_to_analysis(name, frame, source="the video", stats=None,
     sets[sid] = {"name": str(name), "frame": frame.copy(),
                  "source": str(source), "meta": dict(meta or {})}
     s["bt_pick"] = sid
+    waiting=s.pop("_nm20_wait",None)
+    if waiting and waiting==s.get("db_cell") and not sets[sid]["meta"].get("source_cell"):
+        sets[sid]["meta"]["source_cell"]=waiting
     s.pop("_bt_unplotted",None)
     s["_vq_sent_note"] = (f"Sent to Beat analysis as “{name}”. Open that "
                           "tab to see it.")
@@ -13599,6 +13602,8 @@ def cells_files_to_beats(cell, names, open_tab=True):
     """Open the requested cell/file pair, reusing its original signal and edits."""
     s = st.session_state
     store = cell_store()
+    if open_tab:
+        s["bt_normal_focus20"] = False
     cell = str(cell)
     requested = list(dict.fromkeys(names or []))
     files = s.get("_bt_files") or {}
@@ -30926,6 +30931,7 @@ def afm_go_back():
     s.pop("_afm_pending_cell", None)
     s.pop("_bt_unplotted",None)
     s["db_cell"] = cell
+    s.pop("_nm20_wait",None)
     if mode:
         s["cells_mode"] = s["_cells_mode_last"] = mode
     if sid:
@@ -39404,6 +39410,86 @@ def ai_dz_defaults(pairs):
     return defl, z
 
 
+AREA_RULES20=("All","Central 95% by area","Central 95% by duration","At least 95% of total area")
+
+
+def representative_mask(area,duration,rule):
+    area=np.asarray(area,float)
+    if rule==AREA_RULES20[0]:
+        return np.ones(len(area),dtype=bool)
+    values=np.asarray(duration,float) if rule==AREA_RULES20[2] else area
+    finite=np.isfinite(values)&(values>=0)
+    sorted_v=np.sort(values[finite])
+    if not len(sorted_v):
+        return finite
+    if rule==AREA_RULES20[3]:
+        descending=sorted_v[::-1]
+        cutoff=np.searchsorted(np.cumsum(descending),0.95*descending.sum())
+        return finite & (values>=descending[min(cutoff,len(descending)-1)])
+    trim=len(sorted_v)//40
+    return finite & (values>=sorted_v[trim]) & (values<=sorted_v[-1-trim])
+
+
+def representative_info(beats,rule):
+    def area_of(b):
+        return sum(abs(float(b[side].get("area",np.nan))) for side in ("pos","neg") if b.get(side))
+    areas=np.asarray([area_of(b) for b in beats],float)
+    durations=[bta.beat_duration(b) for b in beats]
+    keep=representative_mask(areas,durations,rule)
+    chosen=[b for b,ok in zip(beats,keep) if ok]
+    total=np.nansum(areas)
+    share=f"{100*np.nansum(areas[keep])/total:.2f}%" if total>0 else "unavailable"
+    audit=pd.DataFrame({"Beat":[b.get("n") for b in beats],"Absolute area":areas,
+                        "Duration":durations,"Included":keep})
+    return chosen,share,audit
+
+
+def representative_beats(got):
+    sid=got["sid"]
+    beats,_=bt_mean_beats(sid,got)
+    rule=st.session_state.get(f"bt_area20_{sid}",AREA_RULES20[0])
+    return representative_info(beats,rule)[0]
+
+
+def representative_active(got):
+    return st.session_state.get(f"bt_area20_{got['sid']}",AREA_RULES20[0])!=AREA_RULES20[0]
+
+
+def representative_controls(sid,got):
+    with st.container(border=True):
+        st.markdown("**Beat selection for overlays and averages**")
+        rule=st.selectbox("Beat selection",AREA_RULES20,key=f"bt_area20_{sid}")
+        st.toggle("Use the entire recording for the average",key=f"bt_mb_all_{sid}")
+        beats,_=bt_mean_beats(sid,got)
+        chosen,share,detail=representative_info(beats,rule)
+        st.caption(f"{len(chosen)} of {len(beats)} eligible full beats · {share} of absolute area retained. "
+                   "Area adds the magnitudes of the positive and negative integrals over time.")
+        if rule!=AREA_RULES20[0]:
+            st.caption("Applies to the average, durations, Z overlays and peak comparisons. "
+                       "Original peaks, recording totals and Shapiro–Wilk inputs stay unchanged.")
+            if rule==AREA_RULES20[3]:
+                st.caption("Largest areas first, including cutoff ties. This favors large beats.")
+            else:
+                st.caption("Drops 2.5% from each tail, rounded down, keeping cutoff ties. "
+                           "Fewer than 40 valid beats retain both tails. This is a descriptive subset.")
+            with st.expander("Review included and excluded beats"):
+                st.dataframe(detail,hide_index=True,**STRETCH)
+                st.download_button("Download beat selection",detail.assign(Rule=rule).to_csv(index=False),
+                    file_name="beat_selection.csv",mime="text/csv",key=f"btb_area20_{sid}")
+
+
+def representative_z(got):
+    if not representative_active(got):
+        return got
+    found=bt_z_rows(got)
+    if not found:
+        return got
+    chosen={b["n"] for b in representative_beats(got)}
+    rows,unit,scale,peaks=found
+    return dict(got,_z=([r for r in rows if r["n"] in chosen],unit,scale,
+                        [r for r in peaks if r["n"] in chosen]))
+
+
 def ai_dz_peaks(t, y, z, lo, hi):
     """
     The peaks of the deflection (found with the baseline and lines 💓 Beat
@@ -39419,7 +39505,11 @@ def ai_dz_peaks(t, y, z, lo, hi):
     beats = [{"n": i + 1, "pos": e if e["sign"] > 0 else None,
               "neg": e if e["sign"] < 0 else None}
              for i, e in enumerate(events) if lo <= e["start"] <= hi]
-    return bta.peak_z(beats, t, y, z)
+    peaks=bta.peak_z(beats,t,y,z)
+    areas={b["n"]:abs(float((b["pos"] or b["neg"])["area"])) for b in beats}
+    for peak in peaks:
+        peak["time_area"]=areas[peak["n"]]
+    return peaks
 
 
 def ai_slow_part(t, y, window):
@@ -39567,6 +39657,22 @@ def ai_dz_section(arr, axis, names, timing, cal, want, cal_meta, stem):
     peaks = (ai_dz_peaks(t[ok], yv[ok], z[ok], lo, hi)
              if view == AI_DZ_VIEW[0] else None)
     if view == AI_DZ_VIEW[0] and peaks:
+        rule=st.selectbox("Peak overlay selection",AREA_RULES20,key="ai_dz_rule20")
+        if rule!=AREA_RULES20[0]:
+            original=peaks
+            selected=set()
+            for side in ("pos","neg"):
+                group=[p for p in original if p["side"]==side]
+                mask=representative_mask([p["time_area"] for p in group],[p["t1"]-p["t0"] for p in group],rule)
+                selected.update(p["n"] for p,ok in zip(group,mask) if ok)
+            peaks=[p for p in original if p["n"] in selected]
+            total=sum(p["time_area"] for p in original)
+            share=sum(p["time_area"] for p in peaks)/total if total else np.nan
+            st.caption(f"{len(peaks)}/{len(original)} peaks · {share:.2%} of absolute area. "
+                       "Each sign is filtered separately using area over time or peak duration. Raw traces stay unchanged.")
+            if not peaks:
+                st.warning("No eligible peaks for this overlay.")
+                return
         fig = go.Figure()
         for side, name, colour in (
                 ("pos", "positive peaks", s.get("bt_pcol") or bta.POS_COLOUR),
@@ -46857,15 +46963,12 @@ def bt_results(sid, got):
     app_fragment(bt_rhythm_box)(sid, got)
     bt_integration(sid, got)
     app_fragment(bt_one_beat_box)(sid, got)
+    representative_controls(sid,got)
     app_fragment(bt_mean_beat_box)(sid, got)
     app_fragment(bt_normal_box)(sid, got)
     st.markdown("#### 💓 Each beat")  # (📋 Results above)
     st.caption(
-        "Whether a mean ± SD of these says what it usually says is "
-        "tested under 📊 Normality — are the beats alike? (Shapiro–Wilk), "
-        "just above. Where a measure does not scatter in the ordinary "
-        "way, report its median and quartiles instead; the test can be "
-        "kept in the cell's record from there.")
+        "The Shapiro–Wilk panel above tests each measure separately. Save a check there to update the cell summary.")
     # blank where a beat has no such peak (the CSV keeps them empty too);
     # untick Keep to remove a beat's peaks
     shown = table.map(lambda v: bt_neat(v) if isinstance(
@@ -46989,8 +47092,12 @@ def bt_z_box(sid, got):
     net work done on the probe over the beat).
     """
     s = st.session_state
+    filtered=representative_active(got)
+    got=representative_z(got)
     beat_values = bt_z_values(got)
     peak_values = bt_zpeak_values(got)
+    if filtered and got.get("_z"):
+        st.caption(f"Z overlay · {len(got['_z'][0])} selected beats with Z · {len(got['_z'][3])} peak paths")
     if beat_values is None and peak_values is None:
         return
     name = sc_db_safe(s["_bt_sets"][sid]["name"])
@@ -47005,6 +47112,9 @@ def bt_z_box(sid, got):
         force_word = (f"Force ({got['shown']})" if got.get("shown")
                       else bt_y_title(got))
         figure = go.Figure()
+        if beat_values is None and view==BT_ZVIEW[1]:
+            st.caption("No selected full beat has enough Z samples.")
+            return
         if view == BT_ZVIEW[0] and peak_values is not None:
             by_side, zu, au = peak_values
             peaks = got["_z"][3]
@@ -48257,102 +48367,49 @@ def bt_sum_metric(col, title, got, *starts, help=None):
     return True
 
 
-def bt_normal_box(sid, got):
-    """
-    📊 Are the beats alike? Shapiro-Wilk over each per-beat measure, so
-    that whoever is about to quote a mean ± SD can see first whether the
-    beats scatter about one middle in the ordinary way — and, where they
-    do not, is given the median and the quartiles instead.
-    """
-    s = st.session_state
-    beats, _some_out = bt_mean_beats(sid, got)
+def bt_normal_box(sid,got):
+    s=st.session_state
     with st.container(border=True):
-        st.markdown("#### 📊 Normality — are the beats alike? "
-                    "(Shapiro–Wilk)")
-        table, units = bt_peak_frame(got, got.get("name") or "")
-        if table is None or getattr(table, "empty", True):
-            st.caption("No per-beat measures to test yet.")
+        st.markdown("#### Normality · Shapiro–Wilk")
+        st.write(bt_tab_name(s["_bt_sets"][sid]))
+        st.caption("Live check only. Save to cell to update the library. All retained beats contribute, "
+                   "regardless of overlay filters. Each measure is tested separately.")
+        table,units=bt_peak_frame(got,got.get("name") or "")
+        if table is None or table.empty:
+            st.info("No peaks to test. Review the detection settings in the full analysis.")
             return
-        if len(beats) != len(table):
-            st.caption(f"Over all {len(table)} beats of the recording. "
-                       "(The average beat above may be using fewer.)")
-        s.setdefault(f"bt_nm_p_{sid}", bta.SHAPIRO_P)
-        c1, c2 = st.columns([1.2, 3], vertical_alignment="center")
-        c1.selectbox("p below which they are not alike", (0.10, 0.05, 0.01),
-                     key=f"bt_nm_p_{sid}", format_func=lambda v: f"{v:g}",
-                     help="The usual line is 0.05. A smaller one asks for "
-                          "stronger evidence before saying the beats do "
-                          "not scatter in the ordinary way.")
-        line = float(s.get(f"bt_nm_p_{sid}") or bta.SHAPIRO_P)
-        rows, notes = [], []
-        for label, _start, _bare in BT_PEAK_MEASURES:
-            if label not in table.columns or label == "When it happened":
+        key=f"bt_nm_p_{sid}"
+        if s.get(key) not in (0.05,0.01,0.1):
+            s[key]=0.05
+        line=st.selectbox("Significance level (α)",(0.05,0.01,0.10),key=key,format_func=lambda x:f"{x:.2f}")
+        rows=[]
+        for label,_,_ in BT_PEAK_MEASURES:
+            if label not in table or label=="When it happened":
                 continue
-            got_one = bta.normality(table[label], p_line=line)
-            if not got_one or got_one.get("W") is None:
+            r=bta.normality(table[label],p_line=line)
+            if not r or r.get("W") is None or not np.isfinite(r["p"]):
                 continue
-            unit = units.get(label, "")
-            rows.append({
-                "Measure": label + (f" ({unit})" if unit else ""),
-                "Beats": got_one["n"], "W": got_one["W"], "p": got_one["p"],
-                "Alike": bool(got_one["ordinary"]),
-                "Mean": got_one["mean"], "SD": got_one["sd"],
-                "Median": got_one["median"],
-                "Q1": got_one["q1"], "Q3": got_one["q3"],
-                "Leans": got_one["skew"]})
-            if not got_one["ordinary"]:
-                notes.append((label, got_one))
+            unit=units.get(label,"")
+            rows.append({"Measure":label+(f" ({unit})" if unit else ""),"Beats":r["n"],
+                         "Tested n":min(r["n"],bta.SHAPIRO_MOST),"W":r["W"],"p":r["p"],
+                         "Alike":bool(r["ordinary"]),"Mean":r["mean"],"SD":r["sd"],
+                         "Median":r["median"],"Q1":r["q1"],"Q3":r["q3"],"Leans":r["skew"]})
         if not rows:
-            st.caption("Nothing testable: at least three beats with a "
-                       "measure are needed.")
+            st.info("Shapiro–Wilk requires at least three finite observations with some variation. No result saved.")
             return
-        c2.caption(f"Shapiro-Wilk over {rows[0]['Beats']} beats. Pick "
-                   "one thing about every peak below; every measure at "
-                   "once is under 📋 All of them.")
-        frame = pd.DataFrame(rows)
-        with st.expander(f"📋 All of them at once ({len(rows)} measures)"):
-            st.caption("✓ in **Alike** means the mean ± SD beside it says "
-                       "what it usually says; ✗ means report the median "
-                       "and the quartiles instead.")
-            st.dataframe(
-                frame, hide_index=True, **STRETCH,
-                column_config={
-                    "Alike": st.column_config.CheckboxColumn(
-                        help="Do the beats scatter about one middle in "
-                             "the ordinary way?"),
-                    "W": st.column_config.NumberColumn(
-                        format="%.3f", help="1 is exactly that pattern."),
-                    "p": st.column_config.NumberColumn(format="%.3g"),
-                    "Leans": st.column_config.NumberColumn(
-                        format="%.2f",
-                        help="Which way the values lean: 0 even, above 0 "
-                             "a tail to the high side, below 0 to the "
-                             "low."),
-                    **{c: st.column_config.NumberColumn(format="%.4g")
-                       for c in ("Mean", "SD", "Median", "Q1", "Q3")}})
-        if notes:
-            worst = min(notes, key=lambda r: r[1]["p"])
-            st.warning(
-                f"**{worst[0]}** is the furthest from the ordinary "
-                f"pattern (p = {worst[1]['p']:.3g}, "
-                f"{'leaning high' if worst[1]['skew'] > 0.5 else 'leaning low' if worst[1]['skew'] < -0.5 else 'fairly even'}). "
-                f"{len(notes)} of {len(rows)} measures are like this. "
-                "Worth looking at the recording for two kinds of beat, a "
-                "drift over it, or a few beats far out — 📈 the peak-by-"
-                "peak plot shows all three at a glance.", icon="📊")
-        else:
-            st.success("Every measure scatters about one middle in the "
-                       "ordinary way, so the means and SDs above and in "
-                       "the tables say what they usually say.", icon="✅")
-        chosen, label, said = bt_normal_one(sid, got, table, units, line)
-        bt_keep_normal_box(sid, got, frame, line, chosen, said)
-        db_data_box(f"bt_nmdata_{sid}_", f"btb_nmdata_{sid}",
-                    f"Normality, {bt_set_name(sid, got)}",
-                    "Shapiro–Wilk, every measure", frame,
-                    record={"source": "💓 Beat analysis",
-                            "what": "Shapiro–Wilk, every measure",
-                            "p_line": float(line),
-                            "recording": bt_set_name(sid, got)})
+        frame=pd.DataFrame(rows)
+        chosen,label,said=bt_normal_one(sid,got,table,units,line)
+        if said:
+            bt_keep_normal_box(sid,got,frame,line,chosen,said,label)
+        with st.expander(f"All measures ({len(frame)})"):
+            st.caption("Exploratory, unadjusted p-values. No overall normality verdict is assigned to a cell.")
+            show=frame.rename(columns={"Alike":"Normality not rejected"})
+            st.dataframe(show,hide_index=True,**STRETCH)
+            st.download_button("Download Shapiro–Wilk results",show.assign(Alpha=line).to_csv(index=False),
+                               file_name="shapiro_wilk.csv",mime="text/csv",key=f"btb_sw20_{sid}")
+        if said:
+            bt_normal_shape(table[label],chosen,said)
+            bt_signed_rank_box(sid,got,table,units,label,units.get(label,""),said)
 
 
 # Absolute peak times climb steadily through a recording, so asking
@@ -48377,7 +48434,7 @@ def bt_normal_one(sid, got, table, units, line):
     """
     s = st.session_state
     pick = [lab for lab, _s, _b in BT_PEAK_MEASURES
-            if lab in table.columns
+            if lab in table.columns and lab!=BT_NM_TIME and pd.to_numeric(table[lab],errors="coerce").dropna().nunique()>1
             and np.isfinite(pd.to_numeric(table[lab],
                                           errors="coerce")).sum() >= 3]
     if not pick:
@@ -48386,9 +48443,9 @@ def bt_normal_one(sid, got, table, units, line):
     if s.get(key) not in pick:
         # heights of all the peaks is what is usually wanted
         s[key] = next((x for x in pick if x.startswith("Height")), pick[0])
-    st.markdown("**📊 One thing about every peak**")
+    st.markdown("**Measure to report in All Cells**")
     g1, g2 = st.columns([2, 3], vertical_alignment="center")
-    g1.selectbox("Test which, over all the peaks", pick, key=key,
+    g1.selectbox("Measure", pick, key=key,
                  help="Every peak's height, every trough's depth, the "
                       "gap from one beat to the next, and so on — one "
                       "measure taken over all the beats, which is what "
@@ -48414,36 +48471,16 @@ def bt_normal_one(sid, got, table, units, line):
     else:
         g2.caption(BT_PEAK_SAY.get(label, ""))
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Peaks", f"{said['n']}")
-    m2.metric("W", f"{said['W']:.3f}",
-              help="1 would be exactly the ordinary pattern.")
-    m3.metric("p", f"{said['p']:.3g}",
-              delta="alike" if said["ordinary"] else "not alike",
-              delta_color="off",
-              help=f"Against the line of {line:g} chosen above.")
-    lean = float(said.get("skew") or 0.0)
-    m4.metric("Leans", f"{lean:+.2f}",
-              delta=("to the high side" if lean > 0.5 else
-                     "to the low side" if lean < -0.5 else "fairly even"),
-              delta_color="off",
-              help="Which way the tail runs.")
-    u = f" {unit}" if unit else ""
+    m1.metric("Tested n",min(bta.SHAPIRO_MOST,said["n"]))
+    m2.metric("W",f"{said['W']:.5g}")
+    m3.metric("p",f"{said['p']:.5g}")
+    m4.metric("α",f"{line:.2f}")
     if said["ordinary"]:
-        st.success(
-            f"These {said['n']} values scatter about one middle in the "
-            f"ordinary way (p = {said['p']:.3g}), so quote them as "
-            f"**{said['mean']:.4g} ± {said['sd']:.4g}{u}** (mean ± SD)."
-            + (f" {said['note']}" if said.get("note") else ""), icon="✅")
+        st.info("Normality not rejected. The data do not provide sufficient evidence against normality.")
     else:
-        st.warning(
-            f"These {said['n']} values do not scatter in the ordinary "
-            f"way (p = {said['p']:.3g}), so a mean ± SD of them would "
-            f"mislead. Quote **{said['median']:.4g}{u}** (median, "
-            f"{said['q1']:.4g}–{said['q3']:.4g} between the quartiles) "
-            "and use a rank test to compare them."
-            + (f" {said['note']}" if said.get("note") else ""), icon="📊")
-    bt_normal_shape(values, chosen, said)
-    bt_signed_rank_box(sid, got, table, units, label, unit, said)
+        st.warning("Normality rejected at the selected significance level.")
+    st.caption("A non-significant result does not establish normality. Repeated beats may be correlated. "
+               + str(said.get("note") or ""))
     return chosen, label, said
 
 
@@ -48467,20 +48504,9 @@ def bt_signed_rank_box(sid, got, table, units, label, unit, said=None):
     ways = ["Against a value"] + (["Beat by beat against another measure"]
                                   if others else [])
     ordinary = bool((said or {}).get("ordinary"))
-    with st.expander(
-            "🔢 Wilcoxon signed-rank — a test that does not assume the "
-            "ordinary pattern",
-            expanded=not ordinary and bool(said)):
-        st.caption(
-            "It throws away how big the values are and keeps only their "
-            "order, so it asks nothing about their shape and a few "
-            "beats far out cannot drag it. It answers about the median, "
-            "so quote the median beside it."
-            + ("  \nThese values *are* ordinary, so a t-test would do "
-               "here and would notice a little more; this is the safe "
-               "answer either way." if ordinary else
-               "  \nThese values are not ordinary, so this is the test "
-               "to use on them."))
+    with st.expander("Wilcoxon signed-rank",expanded=False):
+        st.caption("For paired comparisons, consider the symmetry and independence of the differences. "
+                   "Choose the test based on the design and scientific question.")
         key = f"bt_sr_way_{sid}"
         if s.get(key) not in ways:
             s[key] = ways[0]
@@ -48620,10 +48646,13 @@ def bt_normal_shape(values, chosen, said):
     bt_bold_axes(figure)
     st.plotly_chart(figure, **STRETCH, key=f"btnm_shape_{chosen}",
                     config={"displaylogo": False})
-    st.caption("The bars are the beats; the dotted line is the ordinary "
-               "pattern with the same middle and width. Two humps mean "
-               "two kinds of beat, a long tail on one side means a few "
-               "far out — either is why a mean ± SD would mislead.")
+    st.caption("The histogram shows the observed values. The dotted curve is a fitted normal distribution.")
+    from scipy.stats import probplot
+    (theory,ordered),(slope,intercept,_)=probplot(v,dist="norm")
+    qq=go.Figure(go.Scatter(x=theory,y=ordered,mode="markers",name="Observed"))
+    qq.add_scatter(x=theory,y=slope*theory+intercept,mode="lines",name="Fitted line")
+    qq.update_layout(height=280,margin=dict(t=16,b=12,l=12,r=12),xaxis_title="Theoretical normal quantiles",yaxis_title=chosen)
+    st.plotly_chart(qq,**STRETCH,key=f"btnm_qq20_{chosen}")
 
 
 def bt_burst_box(sid, got):
@@ -48708,67 +48737,48 @@ def bt_set_name(sid, got=None):
             or str(sid or "").strip() or "this recording")
 
 
-def bt_keep_normal_box(sid, got, frame, line, chosen, said):
-    """🧪 The Shapiro-Wilk run kept in a cell's record: every measure's W
-    and p as they are here, so the test behind a published mean ± SD can
-    be shown again without running it."""
-    name = bt_set_name(sid, got)
-
-    def build():
-        record = {"what": "Shapiro-Wilk, are the beats alike?",
-                  "recording": name, "p_line": float(line),
-                  "beats": int(frame["Beats"].max()) if "Beats" in frame
-                  else None,
-                  "measures": frame.to_dict("records"),
-                  "not_alike": [str(r["Measure"]) for r in
-                                frame.to_dict("records")
-                                if not bool(r.get("Alike"))],
-                  # flat, so 🗂 Cells can show them in its list without
-                  # opening every cell's saved files
-                  "normal_of": int(len(frame)),
-                  "normal_pass": int(sum(bool(r.get("Alike")) for r in
-                                         frame.to_dict("records"))),
-                  "normal_p_line": float(line),
-                  "in_words_for": chosen,
-                  # Only `results` reaches the items index, and 📊 Across
-                  # cells reads those columns as numbers, so they are
-                  # flat: a dict in a cell is no use to either. The
-                  # per-measure detail is in `measures` above and in the
-                  # table saved beside this.
-                  "results": dict(
-                      {"Measures alike": int(sum(
-                          bool(r.get("Alike"))
-                          for r in frame.to_dict("records"))),
-                       "Measures tested": int(len(frame)),
-                       "normal_pass": int(sum(
-                           bool(r.get("Alike"))
-                           for r in frame.to_dict("records"))),
-                       "normal_of": int(len(frame)),
-                       "normal_p_line": float(line)},
-                      **{f"p, {r['Measure']}": float(r["p"])
-                         for r in frame.to_dict("records")})}
-        lines = [f"Shapiro-Wilk on {name}, at p < {line:g}."]
-        if said:
-            lines.append(bta.normality_word(said)
-                         + (f" ({said['note']})" if said.get("note") else ""))
-        off = record["not_alike"]
-        lines.append(
-            f"{len(off)} of {len(frame)} measures do not scatter in the "
-            f"ordinary way ({', '.join(off)}), so report the median and "
-            "the quartiles for those." if off else
-            f"All {len(frame)} measures scatter about one middle in the "
-            "ordinary way, so the means and SDs say what they usually say.")
-        return record, db_test_files(record, "\n".join(lines), frame), \
-            "\n".join(lines)
-
-    with st.container(border=True):
-        st.markdown("**🧪 Keep this test in a cell**")
-        db_test_box(f"bt_nmkeep_{sid}_", f"btb_nmkeep_{sid}",
-                    f"Shapiro-Wilk, {name}", build,
-                    "Every measure's W and p as they are here, on the "
-                    "cell's page in 🗂 Cells, and the count in that "
-                    "tab's Normality column — keeping it is how a "
-                    "recording is marked as ready to report.")
+def bt_keep_normal_box(sid,got,frame,line,chosen,said,label):
+    s=st.session_state
+    one=s["_bt_sets"][sid]
+    meta=one.get("meta") or {}
+    origin=one.get("origin") or {}
+    source_cell=meta.get("source_cell") or origin.get("cell")
+    cell=str(source_cell or s.get("db_cell") or "")
+    if cell_store() is None or not cell:
+        st.caption("Choose a connected cell to save this check.")
+        return
+    if source_cell and cell!=s.get("db_cell"):
+        st.warning(f"This recording belongs to {cell}. Select that cell before saving.")
+        return
+    if st.button(f"Save to cell · {cell}",key=f"btb_nmkeep_{sid}",type="primary"):
+        try:
+            import uuid
+            n=int(said["n"])
+            passed=int(frame["Alike"].sum())
+            results={"normal_pass":passed,"normal_of":len(frame),"normal_p_line":float(line),
+                     "normal_measure":chosen,"normal_label":label,"normal_p":float(said["p"]),
+                     "normal_W":float(said["W"]),"normal_n":min(bta.SHAPIRO_MOST,n),
+                     "normal_analysis_id":origin.get("item_id","") if origin.get("kind")=="beats" else "",
+                     "Measures alike":passed,"Measures tested":len(frame)}
+            results.update({f"p, {r['Measure']}":float(r["p"]) for r in frame.to_dict("records")})
+            name=bt_tab_name(one)
+            record={"what":"Shapiro–Wilk","source":"Beat analysis","recording":name,
+                    "file":bt_file_used(sid),"p_line":float(line),"normal_of":len(frame),
+                    "normal_pass":passed,"normal_p_line":float(line),"in_words_for":chosen,
+                    "measures":frame.to_dict("records"),"results":results,
+                    "scope":"All retained beats with finite observations for each measure",
+                    "settings":{k:bt_plain(s[f"bt_{k}_{sid}"]) for k in BT_DB_SETTINGS if f"bt_{k}_{sid}" in s},
+                    "removed":bt_plain(list(s.get(f"_bt_out_{sid}") or []))}
+            msg=f"{chosen} · {label} · p={said['p']:.5g} · α={line:g} · W={said['W']:.5g} · tested n={results['normal_n']}"
+            files=db_test_files(record,msg,frame)
+            db_save_item("test",lambda *_:(record,files),cell,"Shapiro–Wilk · "+name,msg,
+                         str(s.get("db_analyst") or ""),item_id="normality "+uuid.uuid4().hex)
+            db_touch()
+            s.pop("_cells_catalog",None)
+        except Exception as exc:
+            st.error(f"Could not confirm the save. {exc}")
+        else:
+            st.success(f"Saved in {cell} · {msg}")
 
 
 def bt_mean_beats(sid, got):
@@ -48825,10 +48835,11 @@ def bt_mean_beat_box(sid, got):
     carries and what the whole recording does.
     """
     s = st.session_state
-    beats, some_out = bt_mean_beats(sid, got)
+    _, some_out = bt_mean_beats(sid, got)
+    beats=representative_beats(got)
     with st.container(border=True):
         st.markdown("#### 🫀 The average beat")
-        a1, a2 = st.columns([3.0, 1.5], vertical_alignment="bottom")
+        a1 = st
         s.setdefault(f"bt_mb_align_{sid}", bta.ALIGNMENTS[0])
         a1.segmented_control(
             "Line the beats up on", bta.ALIGNMENTS,
@@ -48842,12 +48853,6 @@ def bt_mean_beat_box(sid, got):
                  "rather than on the top, which holds the two halves "
                  "steady when the peaks themselves are ragged or "
                  "clipped.")
-        s.setdefault(f"bt_mb_all_{sid}", False)
-        a2.toggle("Every beat in the recording", key=f"bt_mb_all_{sid}",
-                  help="Off: only the beats inside the window the plot is "
-                       "showing go into the average, so what you see on "
-                       "the plot is what is averaged. On: every full beat "
-                       "of the recording, in the window or out of it.")
         if some_out and not s.get(f"bt_mb_all_{sid}"):
             st.caption("📐 Only the beats inside the window shown above are "
                        "used. Clear the window, or switch the toggle, for "
@@ -48888,9 +48893,11 @@ def bt_mean_beat_box(sid, got):
                            "averaged is the shape alone. The timing it "
                            "sets aside is reported under the plot "
                            "instead of being lost.")
+            percentile = st.checkbox("Show central 95% band", key=f"bt_band20_{sid}",
+                help="Show the 2.5th and 97.5th percentiles of the aligned traces at each time point. This describes the beats, not uncertainty in the mean.")
             figure, made = bt_mean_beat_figure(
                 got, beats, how, divide=bool(s.get(f"bt_mb_same_{sid}")),
-                each=bool(s.get(f"bt_mb_each_{sid}")),
+                each=bool(s.get(f"bt_mb_each_{sid}")), percentile=percentile,
                 wide=int(s.get(f"bt_mb_wide_{sid}") or 0),
                 warp=bool(s.get(f"bt_mb_warp_{sid}")))
             if figure is None:
@@ -48916,9 +48923,8 @@ def bt_mean_beat_box(sid, got):
                      if s.get(f"bt_mb_warp_{sid}") else
                      f"{made} full beats, each lined up at {pinned} "
                      "(x = 0) and averaged")
-                    + "; the band is ± one SD, so where it is narrow the "
-                      "beat keeps its shape and where it is wide it "
-                      "changes.")
+                    + (". Shading shows the pointwise 2.5th to 97.5th percentiles of the selected traces."
+                       if percentile else ". Shading shows ± one standard deviation."))
                 bt_timing_box(got, beats, how,
                               bool(s.get(f"bt_mb_warp_{sid}")), sid)
                 with st.expander("How the average is put together"):
@@ -48927,7 +48933,7 @@ def bt_mean_beat_box(sid, got):
                         bool(s.get(f"bt_mb_warp_{sid}"))))
         st.markdown("**How long a beat lasts**")
         bt_durations_row(got, beats)
-        st.markdown("**What a beat carries**")
+        st.markdown("**Recording summary · independent of the overlay selection**")
         m1, m2, m3, m4 = st.columns(4)
         w = bta.area_word(got.get("x_unit") or "",
                           got.get("y_unit") or "").lower()
@@ -49104,8 +49110,8 @@ def bt_mean_how(got, many, how, divide, warped=False):
            "units, so a big beat pulls the average up more than a small "
            "one.\n\n")
         + "**The average.** At each of the 300 times the beats are "
-        "averaged, and the band is ± one standard deviation of them "
-        "about that average. A beat that does not reach a given time — "
+        "averaged. The band describes the spread across available traces. "
+        "A trace that does not reach a given time — "
         "a short beat near the ends of the grid — is left out of the "
         "average just there rather than counted as zero, so the ends "
         "rest on fewer beats than the middle. Hover the average to see "
@@ -49141,11 +49147,11 @@ def bt_mean_each(full, x, y, base, steps, how, divide, middles=None):
 
 
 def bt_mean_beat_figure(got, beats, how=None, divide=False, each=True,
-                        wide=0, points=300, warp=False):
+                        wide=0, points=300, warp=False, percentile=False):
     """
     The average beat drawn: every full beat lined up at the moment
     chosen — or stretched so that all five of its moments line up at
-    once — the mean through them with ± one SD around it, and the beats
+    once — the mean through them with a spread band around it, and the beats
     themselves behind it when asked for. (the figure, how many beats
     went into it).
     """
@@ -49157,30 +49163,31 @@ def bt_mean_beat_figure(got, beats, how=None, divide=False, each=True,
     marks = None
     if warp:
         shape = bta.stretched_shape(full, x, y, base, points=points,
-                                    divide=True, how=how)
+                                    divide=divide, how=how)
         if shape is not None:
             steps, mean, sd, many, counted, marks = shape
     else:
         shape = bta.mean_shape(full, x, y, base, points=points, how=how,
-                               divide=True)
+                               divide=divide)
         if shape is not None:
             steps, mean, sd, many, counted = shape
     if shape is None:
         return None, 0
     per = bta.seconds_per(got["x_unit"]) or 1.0
     grid = steps * per
-    unit = str(got.get("y_unit") or "")
-    if divide:
-        middle, spread = mean, sd
-        tall = "The beat ÷ its own peak"
-    else:
-        # back into the signal's own units: the mean share × the mean peak
-        peak = float(np.mean([abs(b["pos"]["peak"]) for b in full]))
-        middle, spread = mean * peak, sd * peak
-        tall = bt_y_title(got)
+    middle = mean
+    tall = "The beat ÷ its own peak" if divide else bt_y_title(got)
     figure = go.Figure()
+    singles = bt_mean_each(full, x, y, base, steps, how, divide, marks) if each or percentile else []
+    lower, upper = middle - sd, middle + sd
+    band = "± 1 SD"
+    if percentile and singles:
+        values = np.asarray([one for _, one in singles], float)
+        valid = np.isfinite(values).any(axis=0)
+        lower, upper = np.full_like(middle, np.nan), np.full_like(middle, np.nan)
+        lower[valid], upper[valid] = np.nanpercentile(values[:, valid], [2.5, 97.5], axis=0)
+        band = "Central 95% of traces"
     if each:
-        singles = bt_mean_each(full, x, y, base, steps, how, divide, marks)
         for name, one in singles:
             figure.add_trace(go.Scatter(
                 x=grid, y=one, mode="lines", name=name,
@@ -49188,8 +49195,8 @@ def bt_mean_beat_figure(got, beats, how=None, divide=False, each=True,
                 showlegend=False, hoverinfo="skip"))
     figure.add_trace(go.Scatter(
         x=np.concatenate([grid, grid[::-1]]),
-        y=np.concatenate([middle + spread, (middle - spread)[::-1]]),
-        fill="toself", mode="lines", name="± 1 SD",
+        y=np.concatenate([upper, lower[::-1]]),
+        fill="toself", mode="lines", name=band,
         line=dict(width=0), fillcolor="rgba(31,119,180,0.18)",
         hoverinfo="skip"))
     pinned = {bta.ALIGN_PEAK: "the peak", bta.ALIGN_ZERO: "the crossing",
@@ -49496,7 +49503,11 @@ def bt_peaks_across(ids):
         got = bt_got_for(k)
         if got is None:
             continue
-        rows, found = bt_peak_frame(got, sets[k]["name"])
+        rows, found = bt_peak_frame(got, bt_tab_name(sets[k]))
+        if representative_active(got) and not rows.empty:
+            chosen_ids={b["n"] for b in representative_beats(got)}
+            rows=rows[rows["Beat"].isin(chosen_ids)]
+            st.caption(f"{bt_tab_name(sets[k])} · {len(rows)} selected beats · {s[f'bt_area20_{k}']}")
         if rows.empty:
             continue
         frames.append(rows)
@@ -49713,6 +49724,13 @@ def bt_before_after(ids, sid):
                    f"**{rules[0]}**, after **{rules[1]}**. Set the same rule "
                    "on both (💓 Beats → ⏱ Peaks start and end) before "
                    "comparing durations, rises and shapes.", icon="⏱")
+    if any(representative_active(g) for g in (g0,g1)):
+        st.markdown("**Beat duration · overlay selection**")
+        for role,g in (("Before",g0),("After",g1)):
+            beats=representative_beats(g)
+            st.caption(f"{role} · {len(beats)} beats · "+str(s.get(f"bt_area20_{g['sid']}","All")))
+            bt_durations_row(g,beats)
+        st.caption("The standard comparison below uses the full analysis settings, independently of the overlay selection.")
     rows, sections = bt_slide_table(g0, g1)
     tsv = "\n".join("\t".join(r) for r in [list(BT_SLIDE_COLS), *rows])
     bt_copy_button("📋 Copy the table", bt_table_html(rows, sections,
@@ -49922,6 +49940,11 @@ def bt_mean_shape(got, points=300, how=None):
     """
     full = [b for b in (got.get("beats") or [])
             if b["kind"] == bta.KINDS[0] and (b.get("pos") or {}).get("peak")]
+    if representative_active(got):
+        allowed={b["n"] for b in representative_beats(got)}
+        full=[b for b in full if b["n"] in allowed]
+        if not full:
+            return None
     shape = bta.mean_shape(full, got["x"], got["y"],
                            float(np.mean(got["base"])), points=points,
                            how=how or bta.ALIGN_PEAK, divide=True)
@@ -50416,6 +50439,16 @@ def beat_tab():
         if note:
             st.warning(note)
         bt_files_panel()
+    if s.get("_nm20_wait") and s.get("_nm20_wait")==s.get("db_cell"):
+        afm_visit()
+        with right:
+            st.info("Choose a saved analysis or add a recording for this cell to run Shapiro–Wilk.")
+            if st.button("Show other open recordings",key="btb_nm_cancel20"):
+                s.pop("_nm20_wait",None)
+                if s.get("bt_pick") in sets:
+                    bt_activate(s["bt_pick"])
+                st.rerun()
+        return
     pending=s.get("_bt_unplotted")
     if pending:
         with right:
@@ -50463,6 +50496,9 @@ def beat_tab():
         note = s.pop("_bt_note_show", None)
         if note:
             st.toast(note, icon="🔍")
+        if st.toggle("Focus on normality",key="bt_normal_focus20",help="Turn off to return to the signal, overlays and full results."):
+            bt_normal_box(sid,got)
+            return
         bt_plot(sid, got)
         bt_results(sid, got)
         with st.container(border=True):
@@ -53005,7 +53041,7 @@ CELL_SEX_OPTIONS = ("", "Male", "Female", "Mixed", "Unknown", "Not applicable")
 CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Experiment", "Cantilever", "k (N/m)",
                       "Cell type", "Mouse code", "Genetic status", "Genotype / allele",
                       "Relaxed", "Contracted", "Shortening (%)", "Width", "Height (µm)",
-                      *CELL_MODULI, "Passage", "Culture batch / lot", "Dish / well",
+                      *CELL_MODULI, "Normality", "Passage", "Culture batch / lot", "Dish / well",
                       "Cell source", "Mouse / donor ID", "Species", "Strain / background",
                       "Sex", "Age", "Preview", "Condition", "Type of Loading", "Length",
                       "Shortening", "Area", *(c for c in CELL_AFM_FIELDS if c != "Height (µm)")]
@@ -53821,30 +53857,151 @@ def cells_value_of(mine, key):
             (float(sd) if pd.notna(sd) else None))
 
 
-def cells_normal_of(mine):
-    """
-    How many of a cell's measures scatter in the ordinary way, from the
-    newest Shapiro-Wilk run kept in it. -> (passed, of, share), or
-    (None, None, None) where no run has been kept.
+def normal_saved_rows(mine):
+    if mine is None or mine.empty or not {"normal_of","normal_pass"} <= set(mine):
+        return []
+    of=pd.to_numeric(mine["normal_of"],errors="coerce")
+    passed=pd.to_numeric(mine["normal_pass"],errors="coerce")
+    valid=mine[(of>0)&(passed>=0)&(passed<=of)&np.isfinite(of)]
+    if "saved_at" in valid:
+        valid=valid.sort_values("saved_at",ascending=False,kind="stable")
+    return valid.to_dict("records")
 
-    It is read from the saved item's own row rather than fetched, so
-    the list of every cell costs nothing extra to draw. Keeping a run
-    from 💓 Beat analysis is what puts a cell in this column: that is
-    the moment somebody decided the recording was worth reporting.
-    """
-    if mine is None or getattr(mine, "empty", True):
-        return None, None, None
-    if "normal_of" not in mine.columns:
-        return None, None, None
-    rows = mine[pd.to_numeric(mine["normal_of"], errors="coerce").notna()]
-    if rows.empty:
-        return None, None, None
-    if "saved_at" in rows:
-        rows = rows.sort_values("saved_at")
-    last = rows.iloc[-1]
-    of = int(float(last["normal_of"]))
-    passed = int(float(last.get("normal_pass") or 0))
-    return passed, of, (float(passed) / of if of else None)
+
+def normal_summary(row):
+    if not row:
+        return "Not saved"
+    of=int(float(row["normal_of"]))
+    passed=int(float(row["normal_pass"]))
+    alpha=pd.to_numeric(row.get("normal_p_line"),errors="coerce")
+    p=pd.to_numeric(row.get("normal_p"),errors="coerce")
+    measure=cells_text(row.get("normal_measure"))
+    if measure and pd.notna(p) and pd.notna(alpha) and 0<=p<=1 and 0<alpha<1:
+        verdict="Normality rejected" if p<alpha else "Normality not rejected"
+        return f"{verdict} · {measure} · p={p:.5g} · α={alpha:g}"
+    return f"{passed}/{of} measures did not reject normality" + (f" · α={alpha:g}" if pd.notna(alpha) else "")
+
+
+def cells_normal_of(mine):
+    rows=normal_saved_rows(mine)
+    if not rows:
+        return None,None,None
+    row=rows[0]
+    of=int(float(row["normal_of"]))
+    passed=int(float(row["normal_pass"]))
+    return passed,of,passed/of
+
+
+def normal_open(cell, source, measure="", alpha=None):
+    s=st.session_state
+    kind, ref=source
+    try:
+        if kind=="open":
+            if ref not in (s.get("_bt_sets") or {}):
+                raise ValueError("The signal was closed. Choose another source.")
+            bt_activate(ref)
+        elif kind=="beats":
+            store=cell_store()
+            record=store.load_item(cell,"beats",ref)
+            if not record:
+                raise ValueError("Saved analysis unavailable.")
+            s["_cell_open_ctx"]={"cell":cell,"kind":"beats","item_id":ref,"name":record.get("name",ref)}
+            try:
+                bt_db_restore(record,lambda path:cells_item_file(store,cell,"beats",ref,path))
+                s["_opened_beats"]=dict(s["_cell_open_ctx"])
+            finally:
+                s.pop("_cell_open_ctx",None)
+        elif kind=="file":
+            cells_files_to_beats(cell,[ref],open_tab=False)
+            active=(s.get("_bt_sets") or {}).get(s.get("bt_pick"),{})
+            if active.get("raw_source")!=(cell,ref) or s.get("_bt_unplotted"):
+                raise ValueError("No beat signal for that file. Check the recording type in Beat analysis.")
+        else:
+            raise ValueError("Choose a recording first.")
+        sid=s["bt_pick"]
+        s.pop("_bt_unplotted",None)
+        if measure:
+            s[f"bt_nm_one_{sid}"]=measure
+        if alpha in (0.01,0.05,0.1):
+            s[f"bt_nm_p_{sid}"]=float(alpha)
+        s["db_cell"]=cell
+        s.pop("_nm20_wait",None)
+        s["bt_normal_focus20"]=True
+        s["_app_rerun_all"]=True
+    except Exception as exc:
+        s["_cells_note"]=f"⚠️ Cannot open normality. {exc}"
+        return
+    app_open_tab("💓 Beat analysis")
+
+
+def cells_normal_panel(store,cell,mine,files):
+    s=st.session_state
+    saved=normal_saved_rows(mine)
+    with st.container(border=True):
+        st.markdown("#### Normality · Shapiro–Wilk")
+        row={}
+        if saved:
+            ix=0
+            if len(saved)>1:
+                ix=st.selectbox("Saved tests",list(range(len(saved))),
+                    format_func=lambda i: f"{saved[i].get('saved_at','')} · {saved[i].get('name','')} · {i+1}",
+                    key=f"nm20_history_{cell}")
+            row=saved[ix]
+            st.write(normal_summary(row))
+            if pd.notna(row.get("normal_W")) and pd.notna(row.get("normal_n")):
+                st.caption(f"Shapiro–Wilk W = {float(row['normal_W']):.5g} · n = {int(float(row['normal_n']))}")
+            st.caption(" · ".join(x for x in (cells_text(row.get("file")),cells_text(row.get("saved_at")),
+                f"{int(float(row['normal_pass']))}/{int(float(row['normal_of']))} measures did not reject normality") if x))
+            if st.toggle("View saved test and all measures",key=f"nm20_view_{cell}_{row.get('item_id')}"):
+                cells_test_read(store,cell,str(row["item_id"]),str(row.get("kind") or "test"))
+        else:
+            st.caption("No saved test. Checking a recording leaves the cell summary unchanged until you save.")
+        options={}
+        matches=[]
+        for sid,one in reversed(list((s.get("_bt_sets") or {}).items())):
+            meta=one.get("meta") or {}
+            origin=one.get("origin") or {}
+            if (meta.get("source_cell") or origin.get("cell"))==cell:
+                options["open",sid]="Open · "+bt_tab_name(one)+" · "+sid
+                if cells_text(row.get("file")) and meta.get("file")==row.get("file"):
+                    matches.append(("open",sid))
+        if mine is not None and "kind" in mine:
+            data=mine[mine["kind"]=="beats"]
+            if "saved_at" in data:
+                data=data.sort_values("saved_at",ascending=False)
+            for rec in data.to_dict("records"):
+                item=cells_text(rec.get("item_id"))
+                if item:
+                    options["beats",item]=f"Saved · {rec.get('name')} · {rec.get('saved_at','')} · {item}"
+                    if cells_text(row.get("normal_analysis_id"))==item:
+                        matches.insert(0,("beats",item))
+        for f in files:
+            name=f["name"]
+            if name.lower().endswith(CELLS_READABLE):
+                options["file",name]="Raw · "+name
+                if name==row.get("file"):
+                    matches.append(("file",name))
+        if not options:
+            st.info("Open a recording in Beat analysis to test its beat measurements.")
+            st.button("Open Beat analysis",key=f"nm20_empty_{cell}",on_click=normal_empty,args=(cell,))
+            return
+        keys=list(options)
+        selected=keys.index(matches[0]) if matches else 0
+        source=st.selectbox("Recording to test",keys,index=selected,format_func=options.get,
+                   key=f"nm20_source_{cell}_{row.get('item_id','new')}")
+        st.button("Open normality analysis" if not saved else "Run normality again",
+                  key=f"nm20_open_{cell}",on_click=normal_open,
+                  args=(cell,source,cells_text(row.get("normal_label")),pd.to_numeric(row.get("normal_p_line"),errors="coerce")))
+        st.caption("Each result describes one measure in one recording. Changing the source or detection settings can change the result.")
+
+
+def normal_empty(cell):
+    s=st.session_state
+    s["db_cell"]=cell
+    s["_nm20_wait"]=cell
+    s["bt_normal_focus20"]=True
+    s["_app_rerun_all"]=True
+    app_open_tab("💓 Beat analysis")
 
 
 def cells_stamp():
@@ -53945,7 +54102,7 @@ def cells_catalog():
             "Tags": str(card.get("tags") or ""),
             "Notes": str(card.get("notes") or ""),
             "Analyses": int(sum(counts.values())),
-            "Normality": ("" if of is None else f"{passed} of {of}"),
+            "Normality": normal_summary((normal_saved_rows(mine) or [None])[0]),
             "_normal_share": share, **vals,
             "Saved": " · ".join(f"{CELL_KIND_ICONS.get(kind, '•')} {n}"
                                 for kind, n in sorted(counts.items())),
@@ -57256,6 +57413,7 @@ def cells_one(store, items):
         st.markdown("#### Cell image and video data")
         cells_at_a_glance(store, cell, card, mine)
         cells_width_panel(cell)
+        cells_normal_panel(store,cell,mine,files)
         if st.toggle("Show recording and saved contraction profile", value=True, key=f"afm_video_preview_{cell}"):
             cells_video_overview(cell, mine)
         if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
