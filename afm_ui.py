@@ -52067,6 +52067,148 @@ def fm24_chart(runs,mode,zoom):
     return fig
 
 
+def fm25_segments(video,forces,split,starts):
+    end=float(video[0][-1]-video[0][0])
+    if not 0<split<end or len(forces)!=2 or len(starts)!=2:
+        raise ValueError("Choose a division within the video.")
+    result=[]
+    for i,((t,y,*_),start) in enumerate(zip(forces,starts)):
+        x=t-t[0]+start
+        keep=((x>=0)&(x<split)) if i==0 else ((x>=split)&(x<=end))
+        result.append((x[keep],y[keep],int((~keep).sum())))
+    return result
+
+
+def fm25_plot(video,forces,split,starts,flip,names):
+    from plotly.subplots import make_subplots
+    segments=fm25_segments(video,forces,split,starts)
+    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.055,row_heights=[.5,.5])
+    for i,(t,y,_) in enumerate(segments):
+        color=("#225fa3","#c85520")[i]
+        tx,vy=fm24_thin(t,y)
+        fig.add_trace(go.Scattergl(x=tx,y=vy,mode="lines",name=names[i],
+                      line=dict(color=color,width=1.6),connectgaps=False),row=1,col=1)
+        if len(t):
+            fig.add_vrect(x0=float(t[0]),x1=float(t[-1]),fillcolor=color,
+                          opacity=.055,line_width=0,layer="below",row=1,col=1)
+    vt,vy=video[:2]
+    tx,vy=fm24_thin(vt-vt[0],-vy if flip else vy)
+    fig.add_trace(go.Scattergl(x=tx,y=vy,mode="lines",name="Video",
+                  line=dict(color="#087c71",width=1.6),connectgaps=False),row=2,col=1)
+    fig.add_vline(x=split,line_dash="dot",line_width=1,line_color="#8494a7",row=1,col=1)
+    unit=forces[0][2]
+    fig.update_yaxes(title_text="Force (nN)" if unit=="nN" else "Signal ("+unit+")",row=1,col=1)
+    ylabel="Shortening" if (flip and video[3]<0) or (not flip and video[3]>0) else "Length change"
+    fig.update_yaxes(title_text=ylabel+" ("+video[2]+")",row=2,col=1)
+    fig.update_xaxes(title_text="Elapsed video time (s)",row=2,col=1)
+    fig.update_xaxes(range=[0,float(vt[-1]-vt[0])],showspikes=True,spikemode="across")
+    fig.update_layout(template="plotly_white",height=505,margin=dict(l=10,r=12,t=12,b=10),
+                      hovermode="x unified",legend=dict(orientation="h",y=-.15))
+    return fig,segments
+
+
+def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
+    import hashlib,json,uuid
+    state=st.session_state
+    st.markdown("### Two AFM recordings on one video timeline")
+    if state.pop(prefix+"done",False):
+        st.success("Timeline saved to this cell.")
+    saved=saved.get("timeline25",{})
+    def choose(title,keys,default,key):
+        return st.selectbox(title,keys,index=keys.index(default) if default in keys else 0,
+            format_func=lambda k:str(list(entries).index(k)+1)+" · "+entries[k][2] if k in entries else "—",
+            key=prefix+key)
+    chart=st.empty()
+    summary=st.empty()
+    with st.expander("Choose the video and place each AFM recording",expanded=scope=="tab"):
+        v=choose("Continuous video",video_ids,saved.get("video"),"vid")
+        # Suggest acquisition order by filename for numbered Igor files.
+        order=sorted(force_ids[:2],key=lambda k:(fm24_text(entries[k][1].get("file")),fm24_text(entries[k][1].get("saved_at"))))
+        c,d=st.columns(2)
+        with c:
+            first=choose("AFM 1 · earlier",force_ids,saved.get("first",order[0]),"early")
+        others=[k for k in force_ids if k!=first]
+        with d:
+            last=choose("AFM 2 · later",others,saved.get("last",order[1]),"late"+str(force_ids.index(first)))
+        if (v,first,last)!=(saved.get("video"),saved.get("first"),saved.get("last")):
+            saved={}
+        try:
+            video=fm24_trace(cell,entries[v],True)
+            forces=[fm24_trace(cell,entries[k],False) for k in (first,last)]
+        except Exception as exc:
+            st.warning(f"Could not read all three saved traces ({type(exc).__name__}). Choose a video with a time series and two saved force profiles.")
+            return
+        if forces[0][2]!=forces[1][2]:
+            st.warning("Choose two traces with compatible units.")
+            return
+        if not saved:
+            st.caption("Initial positions are estimates. Confirm the order and timing against the experiment before saving.")
+        base=prefix+hashlib.sha256(str((v,first,last)).encode()).hexdigest()[:16]
+        vt=video[0]-video[0][0]
+        end=float(vt[-1])
+        durations=[float(np.ptp(a[0])) for a in forces]
+        if sum(durations)<=end:
+            initial=(durations[0]+end-durations[1])/2
+        else:
+            initial=end*durations[0]/sum(durations)
+        split=st.number_input("Boundary on the video clock (s)",value=float(saved.get("split",initial)),
+            step=.1,format="%.4f",key=base+"boundary",help="AFM 1 is displayed strictly before this point. AFM 2 can begin here or later.")
+        if not 0<split<end:
+            st.warning(f"Set the boundary between 0 and {end:.4f} seconds.")
+            return
+        flip=st.checkbox("Invert video motion for display",value=saved.get("flip",video[3]<0),key=base+"flip")
+        motion=-video[1] if flip else video[1]
+        starts=[]
+        for i,col in enumerate(st.columns(2)):
+            with col:
+                k=base+str(i)
+                lo,hi=(0.,split) if i==0 else (split,end)
+                default=0. if i==0 else max(split,end-durations[i])
+                start=st.number_input(f"AFM {i+1} start on video (s)",value=float(saved.get("starts",[0.,default])[i]),
+                    step=.01,format="%.4f",key=k+"start")
+                starts.append(start)
+                st.caption(f"Original duration {durations[i]:.3f} s")
+                if st.button(f"Suggest AFM {i+1} start",key=k+"find"):
+                    mask=(vt>=lo)&((vt<hi) if not i else (vt<=hi))
+                    a=forces[i]
+                    fit=fm24_match((vt[mask],motion[mask]),(a[0]-a[0][0],a[1]),
+                                   (lo+hi)/2,end+durations[i]) if mask.sum()>=10 else None
+                    state[k+"fit"]=(split,flip,fit)
+                result=state.get(k+"fit")
+                if result and result[:2]==(split,flip):
+                    fit=result[2]
+                    if fit:
+                        st.button(f"Apply {fit[0]:.4f} s · r = {fit[1]:.3f}",key=k+"apply",
+                                  on_click=fm_take_offset,args=(k+"start",fit[0]))
+                    else:
+                        st.caption("Insufficient signal or overlap.")
+        st.caption("Each suggestion searches only its own video portion. Repeating beats can match the wrong cycle. Use measured timestamps for delay analysis.")
+    fig,segments=fm25_plot(video,forces,split,starts,flip,["AFM 1","AFM 2"])
+    chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
+    spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
+           for i,(t,y,n) in enumerate(segments)]
+    summary.caption("   |   ".join(spans)+f"   |   Video · 0–{end:.3f} s")
+    if not saved:
+        st.caption("Preview · Check the recording order and timing before saving. Initial positions are estimates.")
+    usable=all(np.isfinite(y).sum()>=2 for t,y,n in segments)
+    if not usable:
+        st.warning("Move the AFM start times or the boundary so both recordings have visible data.")
+    elif any(n for t,y,n in segments):
+        st.caption("Only samples in each assigned interval are shown. Hidden samples · "+", ".join(
+                   f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
+    if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
+        config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip)
+        record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
+        try:
+            db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
+                         str(state.get("db_analyst") or ""),item_id="Timeline "+uuid.uuid4().hex)
+        except Exception as exc:
+            st.warning(f"Unable to save timeline ({type(exc).__name__}). Your settings are still open.")
+        else:
+            state[prefix+"done"]=True
+            st.rerun()
+
+
 def fm24_panel(cell,rows,scope):
     import hashlib,json,uuid
     entries=fm24_list(rows)
@@ -52078,15 +52220,25 @@ def fm24_panel(cell,rows,scope):
     prefix="overlay24_"+scope+"_"+str(cell)+"_"
     state=st.session_state
     saved={}
+    timeline={}
     for row in sorted(rows,key=lambda r:fm24_text(r.get("saved_at")),reverse=True):
         if fm24_text(row.get("fm_overlay24")):
             try:
-                saved=json.loads(row["fm_overlay24"])
-                if not isinstance(saved,dict):
-                    saved={}
-                break
+                candidate=json.loads(row["fm_overlay24"])
+                if isinstance(candidate,dict):
+                    if "timeline25" in candidate and not timeline:
+                        timeline=candidate
+                    elif "runs" in candidate and not saved:
+                        saved=candidate
+                if saved and timeline:
+                    break
             except Exception:
                 continue
+    if len(forces+pairs)>=2 and videos+pairs:
+        layout=st.radio("Layout",["Two AFM intervals above one video","Other comparisons"],
+                        horizontal=True,key=prefix+"layout25")
+        if layout=="Two AFM intervals above one video":
+            return fm25_panel(cell,entries,forces+pairs,videos+pairs,timeline,"timeline25_"+prefix,scope)
     def uid(x):
         return hashlib.sha256(str(x).encode()).hexdigest()[:14]
     def label(k):
