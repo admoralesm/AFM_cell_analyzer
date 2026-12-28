@@ -843,12 +843,11 @@ except Exception:
 if onedrive_store is not None:
     onedrive_store.AFM_ACCESS_CONTROL = True
 
-AFM_EXPECTED_RELAY_VERSION = 16
+AFM_EXPECTED_RELAY_VERSION = 17
 AFM_ENGINE_FILES = ("auto_analysis.py", "cell_tracking.py", "outline_tracking.py",
                     "remote_processing.py", "afm_compute_worker.py", "afm_mac_runtime.py",
                     "classic_auto_analysis.py", "classic_cell_tracking.py", "video_run_history.py",
-                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py", "paired_tracking.py",
-                    "dense_tracking.py")
+                    "video_review.py", "afm_auto_archive.py", "adaptive_object_tracking.py", "paired_tracking.py")
 
 
 def _afm_load_request_manager(app_dir, repo_dir):
@@ -11150,6 +11149,39 @@ def stage_frame_actions(path, frame, frame_no, fps, last, painted):
                       f", {frame.shape[1]}×{frame.shape[0]} px"))
 
 
+def analysis_video_player(path, frame_no, fps):
+    """On-demand preview of the loaded source. Keep the annotation frame independent."""
+    state = st.session_state
+    slot = "_afm_analysis_player"
+    stat = os.stat(path)
+    identity = (str(path), stat.st_size, stat.st_mtime_ns)
+    cached = state.get(slot)
+    if cached and cached[0] != identity:
+        state.pop(slot, None)
+        cached = None
+    seconds = frame_no / fps
+    play = st.button("▶ Play from selected frame", key="afm_preview_from_frame",
+                 help="Prepare a silent, seekable preview of up to 15 minutes from this position.")
+    if play:
+        try:
+            if not cached or cached[1] != frame_no:
+                with st.spinner("Preparing playback…"):
+                    clip = cell_preview_mp4(None, None, source_path=path, start_s=seconds)
+                cached = state[slot] = (identity, frame_no, seconds, clip)
+        except Exception:
+            state.pop(slot, None)
+            st.warning("Could not prepare this preview. Try an earlier frame or check FFmpeg availability.")
+            return
+    if cached:
+        if st.button("Close player", key="afm_hide_preview"):
+            state.pop(slot, None)
+            return
+        st.video(cached[3], autoplay=play, muted=True)
+        st.caption(f"Playback starts at {cached[2]:.2f} s in the recording. "
+                   "Silent preview · 15 fps · up to 15 minutes. "
+                   "The frame slider and tracking overlays above stay independent.")
+
+
 def video_stage(path, details):
     """The one picture of the video, and what a click on it does."""
     s = st.session_state
@@ -11254,6 +11286,7 @@ def video_stage(path, details):
                    + ("" if box[2] - box[0] == frame.shape[1]
                       else f" · field of view x {box[0]}–{box[2]}, "
                            f"y {box[1]}–{box[3]} px"))
+        analysis_video_player(path, int(frame_no), fps)
     if clicked is not None:
         stage_click(clicked, frame, int(frame_no), mode)
         rerun_keeping_settings()
@@ -11328,9 +11361,7 @@ def video_plot_controls():
     for the whole video tab."""
     q1, q2, q3, q4 = st.columns([1.1, 1.2, 1.6, 1.6])
     q1.toggle("Negative up", key="vq_neg",
-              help="Flips the y axis of every plot on this tab, so "
-                   "negative values (shortening, a push down) are drawn "
-                   "above the baseline. The numbers keep their sign.")
+              help="Reverses other video axes. Cell shortening stays positive upward.")
     q2.toggle("Continuous line", key="vq_connect",
               help="Joins the line across frames where nothing was "
                    "measured, instead of leaving a gap.")
@@ -14621,6 +14652,26 @@ def video_axis_ranges(slug, send=None):
     return xr, yr
 
 
+def shortening_display(trace, unit="%", label="Shortening"):
+    """Convert only a signed change trace on the figure. Keep ΔL available on hover."""
+    if trace.meta == "positive-shortening":return
+    signed=np.asarray(trace.y,dtype=float).copy()
+    trace.customdata=signed
+    trace.y=np.negative(signed)
+    trace.meta="positive-shortening"
+    trace.hovertemplate=("%{x:.4f} s<br>"+label+" %{y:+.3f} "+unit+
+                         "<br>Signed ΔL %{customdata:+.3f} "+unit+"<extra></extra>")
+
+
+def saved_shortening_plot(t, y, unit, signed):
+    title="Cell shortening" if signed else "Length"
+    fig=go.Figure(go.Scatter(x=t,y=y,mode="lines",name=title,
+                  line=dict(color="#2878d0",width=1.5),connectgaps=False))
+    if signed:shortening_display(fig.data[0],unit)
+    fig.update_layout(xaxis_title="Time (s)",yaxis_title=f"{title} ({unit})")
+    return fig
+
+
 def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
     """Show a video-tab plot, in publication style when that is on, with
     the camera icon set to save it under the video's own name.
@@ -14655,10 +14706,23 @@ def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
         pass
     slug = re.sub(r"[^A-Za-z0-9]+", "_", str(key or re.sub(
         r"<[^>]+>", "", y_title) or "plot")).strip("_").lower()[:40]
+    if y_title=="Cell length change (%)":slug="cell_shortening_positive"
     send_name = ((stem or s.get("_chart_stem") or s.get("video_name")
                   or "video") + " · " + (re.sub(r"<[^>]+>", "", y_title)
                                          or "plot"))
     send_frame = video_chart_table(fig, y_title)
+    # Stack & compare receives the original signed series above.
+    shortening_view=y_title=="Cell length change (%)"
+    if shortening_view:
+        fig=go.Figure(fig)
+        for trace in fig.data:
+            if trace.name in ("length change","running baseline"):
+                label="Shortening" if trace.name=="length change" else "Running baseline"
+                shortening_display(trace,"%",label)
+                trace.name=label
+        y_title="Cell shortening (%)"
+        fig.update_yaxes(title_text=y_title)
+    reverse=s.get("vq_neg") and not shortening_view and not y_title.lower().startswith(("cell shortening (","shortening (","shortening of the field"))
     zero = video_time_zero(fig)
     clicking = (s.get("vq_zmode") == "Click a point on a plot"
                 or editing)
@@ -14691,9 +14755,9 @@ def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
     if xr is not None:
         fig.update_xaxes(range=list(xr), autorange=False)
     if yr is not None:
-        fig.update_yaxes(range=(sorted(yr, reverse=True) if s.get("vq_neg")
+        fig.update_yaxes(range=(sorted(yr, reverse=True) if reverse
                                 else sorted(yr)), autorange=False)
-    elif s.get("vq_neg"):
+    elif reverse:
         fig.update_yaxes(autorange="reversed")
     if pub:
         size_t = int(s.get("vp_title_size", 20))
@@ -14754,7 +14818,7 @@ def video_chart(fig, key=None, stem=None, on_pick=None, **_ignored):
             rerun_keeping_settings()
         if editing:
             st.caption("✎ Click inside a pink band to take that contraction "
-                       "out; click on a dip with no band (or a grey one) to "
+                       "out; click on a peak with no band (or a grey one) to "
                        "add it. Green bands are the ones added by hand.")
         else:
             st.caption("Click a point on the line: that moment becomes "
@@ -15871,8 +15935,8 @@ def auto_edit_row(found, res, notes):
               disabled=not hasattr(aa.AutoCellAnalysis, "edit_events"),
               help="When the detection missed a contraction or counted "
                    "noise: with this on, a click inside a pink band takes "
-                   "that contraction out, and a click on a dip with no "
-                   "band adds one at its bottom, measured exactly like the "
+                   "that contraction out, and a click on a peak with no "
+                   "band adds one at its peak, measured exactly like the "
                    "others. Every number, table, balloon and file follows.")
     e2.button("↶ Undo", key="au_ev_undo", on_click=auto_undo_edit,
               args=(sig,), **STRETCH,
@@ -16021,7 +16085,7 @@ def auto_results_panel(res):
         st.caption(
             f"Each end of the cell is followed on its own and the length "
             f"change is how far the two moved towards each other. A "
-            f"contraction is a dip below the running baseline of at least "
+            f"contraction rises above the displayed running baseline by at least "
             f"{res['event_thr_pct']:.2f} % (here {res['noise_pct']:.3f} % "
             f"is the trace's own noise); shaded bands are the contractions "
             f"found.")
@@ -17214,6 +17278,9 @@ def video_summary_panel(res,path):
             st.warning("Check the selected cell in the tracking inspector. The tracker could not follow both ends independently.")
 
     cols=st.columns(3)
+    if (res.get("cell") or {}).get("box_params") is not None:
+        bx,by,bl,bw,ba,br=res["cell"]["box_params"]
+        st.caption(f"Rounded rectangle · {bl:g} × {bw:g} px · {ba:g}° · corners {br:g} px. Reference size comes from the fitted box. Verify the overlay before saving.")
     cols[0].metric("Requested frames",f"{requested:,}")
     cols[1].metric("Readable frames",f"{read:,}")
     cols[2].metric("Valid lengths",f"{valid:,}")
@@ -17725,8 +17792,8 @@ def classic_auto_edit_row(found, res, notes):
               disabled=not hasattr(classic_video_engine().AutoCellAnalysis, "edit_events"),
               help="When the detection missed a contraction or counted "
                    "noise: with this on, a click inside a pink band takes "
-                   "that contraction out, and a click on a dip with no "
-                   "band adds one at its bottom, measured exactly like the "
+                   "that contraction out, and a click on a peak with no "
+                   "band adds one at its peak, measured exactly like the "
                    "others. Every number, table, balloon and file follows.")
     e2.button("↶ Undo", key="au_ev_undo", on_click=auto_undo_edit,
               args=(sig,), **STRETCH,
@@ -18227,7 +18294,7 @@ def classic_auto_details_panel(res):
             st.caption(
                 f"Each end of the cell is followed on its own and the length "
                 f"change is how far the two moved towards each other. A "
-                f"contraction is a dip below the running baseline of at least "
+                f"contraction rises above the displayed running baseline by at least "
                 f"{res['event_thr_pct']:.2f} % (here {res['noise_pct']:.3f} % "
                 f"is the trace's own noise); shaded bands are the contractions "
                 f"found.")
@@ -18398,6 +18465,71 @@ def classic_job_panel(job,path,signature,um_per_px,probe_um,source):
                 st.session_state.pop("_background_auto_job", None)
             st.rerun()
 
+
+
+def cell_box_controls(aa,path,start,outline,probe_hint,hint):
+    """Preview the exact start-frame mask. Keep the user's original drawing intact."""
+    from paired_tracking import rounded_box,fit_box,EndPair
+    import hashlib
+    cv=aa.cv2
+    A=aa.AutoCellAnalysis
+    frame=motion_frame(path,video_signature(),int(start))
+    if frame is None:raise ValueError("Cannot read the chosen starting frame.")
+    h,w=frame.shape[:2]
+    ref=A.norm_gray(frame)[0]
+    p=A.find_probe(ref)
+    if probe_hint:p=A.probe_from_hint(ref,p,*probe_hint)
+    scope=hashlib.sha256(repr((path,video_signature(),start,outline,probe_hint,hint)).encode()).hexdigest()[:16]
+    s=st.session_state
+    prefix="box_"+scope+"_"
+    if st.button("Refit to starting outline",key=prefix+"refit") or s.get("_afm_box_scope")!=scope:
+        points=outline
+        if points is None:
+            found=A.find_cell(ref,p,hint)
+            if found is not None:points=found["contour"]
+        initial=fit_box(points if points is not None else [],frame.shape)
+        s["_afm_box_scope"]=scope
+        s["_afm_box_initial"]=initial
+        for i,v in enumerate(initial):s[prefix+str(i)]=round(float(v),1)
+    initial=s["_afm_box_initial"]
+    cols=st.columns(3)
+    values=[]
+    for i,(title,lo,hi,inc) in enumerate([
+            ("Center X (px)",0,w-1,1.),("Center Y (px)",0,h-1,1.),
+            ("Long axis (px)",16,np.hypot(w,h),1.),("Short axis (px)",6,min(w,h),1.),("Angle (°)",0,180,0.5),("Corner radius (px)",0,min(w,h)/2,.5)]):
+        k=prefix+str(i)
+        v=float(np.clip(s.get(k,initial[i]),lo,hi))
+        if s.get(k)!=v:s[k]=v
+        values.append(float(cols[[0,1,0,1,2,2][i]].number_input(title,min_value=float(lo),max_value=float(hi),step=inc,key=k,format="%.1f")))
+    x,y,L,W,angle,r=values
+    if r>W/2:
+        values[5]=W/2
+        st.caption(f"Corner radius limited to {W/2:.1f} px to fit the short axis.")
+    points=rounded_box(values,ref.shape)
+    cell=A.cell_from_outline(ref,points,p,snap=False)
+    if cell is None:raise ValueError("The rectangle is too small for tracking.")
+    cell["box_params"]=values
+    tracker=EndPair(cv,ref,cell)
+    view=frame.copy()
+    pts=np.rint(points).astype(np.int32)
+    cv.polylines(view,[pts],True,(60,240,90),2,cv.LINE_AA)
+    theta=np.deg2rad(angle)
+    u=np.array([np.cos(theta),np.sin(theta)])
+    for d,size,color in [(u,L,(255,210,30)),(np.array([-u[1],u[0]]),W,(200,110,250))]:
+        ends=np.rint([np.array([x,y])+i*d*size/2 for i in (-1,1)]).astype(int)
+        cv.line(view,tuple(ends[0]),tuple(ends[1]),color,1,cv.LINE_AA)
+        for pt in ends:cv.circle(view,tuple(pt),3,color,-1)
+    if p:cv.circle(view,tuple(np.rint(p["center"]).astype(int)),round(p["radius"]),(5,170,255),1,cv.LINE_AA)
+    if st.checkbox("Zoom to cell",value=True,key=prefix+"zoom"):
+        pad=int(max(24,.35*L))
+        a,b=np.maximum(pts.min(axis=0)-pad,0)
+        c,d=pts.max(axis=0)+pad+1
+        view=view[b:d,a:c]
+    st.image(view,channels="BGR",caption="Green boundary · Blue long axis · Pink short axis · Orange probe")
+    st.caption(f"Frame {start:,} · Reference length {cell['length_px']:.1f} px. Fit both ends closely. Length and area use this boundary, including the portion under the probe.")
+    if not tracker.ready:
+        raise ValueError("Both ends need clear texture inside the rectangle. Adjust the axes or use another relaxed frame.")
+    return points,values
 
 
 def classic_auto_panel(path, details, run_slot=None):
@@ -18571,10 +18703,21 @@ def classic_auto_panel(path, details, run_slot=None):
     if note and st.session_state.get("au_outline_src") == "auto":
         st.caption(note)
 
+    box_params=None
+    invalid_box=False
+    if st.toggle("Limit tracking to a rounded rectangle",value=False,key="classic_cell_box"):
+        st.caption("Adjust the axes to the relaxed cell. The boundary follows the ends as they move and does not grow toward nearby debris. Angle is clockwise from horizontal.")
+        try:
+            outline,box_params=cell_box_controls(aa,path,start,outline if not outline_mismatch else None,probe_hint,hint)
+            outline_mismatch=False
+        except Exception as exc:
+            invalid_box=True
+            st.warning(f"Cannot use this rectangle yet. {exc}")
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
     signature += "|standard16"
+    if box_params is not None:signature+="|box"+repr(box_params)
 
     s=st.session_state
     remote_jobs=s.setdefault("_afm_classic_jobs",{})
@@ -18592,7 +18735,7 @@ def classic_auto_panel(path, details, run_slot=None):
     launch.caption("Mac queue · automatically saved to the original cell · one video at a time" if afm_mac_selected()
                    else "Processing on this Streamlit server")
     if launch.button("▶️ Start Cell Tracking", key="au_go",
-                     type="primary", disabled=(sphere_hint_mismatch or outline_mismatch or ((local_busy or (job is not None and hasattr(job,"id") and
+                     type="primary", disabled=(invalid_box or sphere_hint_mismatch or outline_mismatch or ((local_busy or (job is not None and hasattr(job,"id") and
                       job.signature==signature and afm_cached_state(job) not in ("Completed","Cancelled","Failed")))
                      if afm_mac_selected() else (job is not None or s.get("_background_tracking_job") is not None or any(afm_cached_state(j) not in ("Completed","Cancelled","Failed") for j in afm_outline_queue().values())))), **STRETCH):
         try:
@@ -18600,6 +18743,7 @@ def classic_auto_panel(path, details, run_slot=None):
                      um_per_px=um_per_px, probe_diameter_um=probe_um,
                      hint_xy=hint, probe_hint=probe_hint, cell_outline=outline,
                      adaptive_tracking=True,standard_tracking=True)
+            if box_params is not None:settings["box_params"]=box_params
             if afm_mac_selected():
                 new_job = afm_submit_mac("classic_automatic", path, signature, settings)
             else:
@@ -34337,7 +34481,7 @@ with tab_motion:
             # memory.
             upload_key = f"mt_upload_{int(st.session_state.get('_mt_upload_n', 0))}"
             motion_upload = st.file_uploader(
-                "Compression video", type=["mp4", "avi", "mov", "mkv", "m4v"],
+                "Compression video", type=["mp4", "avi", "mov", "mkv", "m4v", "wmv"],
                 key=upload_key,
                 help="The same video the compression-video tab uses: upload "
                      "it in either place and both have it.")
@@ -34369,7 +34513,9 @@ with tab_motion:
             st.info("Upload a video to begin.", icon="🎬")
         else:
             video_facts_panel(motion_path)
-            tasks=["classic","dense","clip"] if dense_panel is not None else ["classic","clip"]
+            tasks=["classic","clip"]
+            if dense_panel is not None:
+                tasks.insert(1,"dense")
             old_auto=st.session_state.get("_background_auto_job")
             if getattr(old_auto,"kind",None)=="automatic":tasks.append("legacy_auto")
             if st.session_state.get("_background_tracking_job") is not None:tasks.append("legacy_markers")
@@ -50126,7 +50272,7 @@ FM_CELL = "A video analysis kept in a cell"
 FM_FILE = "A file (the video's _timeseries.csv, or any table)"
 
 
-def fm_cell_trace(cell, item):
+def fm_cell_trace(cell, item, *, display_info=False):
     """(time s, length change %, unit) of a kept video analysis, read
     from the timeseries.csv saved beside it."""
     store = cell_store()
@@ -50144,7 +50290,11 @@ def fm_cell_trace(cell, item):
         keep = pd.to_numeric(frame[cols["measurable"]],
                              errors="coerce").to_numpy(float) > 0.5
         m = np.where(keep, m, np.nan)
-    return t, m, fm_motion_unit(mcol) or "%"
+    result=(t,m,fm_motion_unit(mcol) or "%")
+    if display_info:
+        column=str(mcol).strip().lower().replace(" ","_")
+        return (*result,column=="length_pct" or "length_change" in column or "delta_length" in column)
+    return result
 FM_FORCE_COLOUR, FM_MOTION_COLOUR = "#222222", "#2a78d6"
 
 
@@ -50865,7 +51015,7 @@ def fm_phase_marks(figure, phases, offset, rows=(1, 2), named=True):
                 font=dict(size=11, color=colour))
 
 
-def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu, phases=None):
+def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu, phases=None, display_sign=None):
     """Force (top) and length change (bottom) on the force's clock, each
     beat shaded, the force peaks and the largest shortening marked, and
     the three parts of the compression named across the top."""
@@ -50914,6 +51064,12 @@ def fm_figure(got, tf, f, tm, m, offset, rows, yu, mu, phases=None):
                             row=row, col=1)
     figure.update_xaxes(title_text="Time on the force's clock (s)", row=2,
                         col=1)
+    if display_sign == -1:
+        for trace in figure.data:
+            if trace.yaxis=="y2" and trace.name in ("length change","largest shortening"):
+                shortening_display(trace,mu or "")
+                if trace.name=="length change":trace.name="Shortening"
+        figure.update_yaxes(title_text=f"Shortening ({mu})" if mu else "Shortening",row=2,col=1)
     return figure
 
 
@@ -51679,7 +51835,7 @@ def fm_tab():
         fm_ranges_box(tf, f, tm, m, offset, yu, mu, phases)
         fm_suggest_box(tm, m, s.get("fm_sig"))
         st.plotly_chart(fm_figure(got, tf, f, tm, m, offset, rows, yu, mu,
-                                  phases),
+                                  phases,display_sign=sign),
                         **STRETCH, config={"displaylogo": False})
         if not seen:
             st.warning("No beat falls inside the video once it is on the "
@@ -51773,7 +51929,7 @@ def fm_tab():
                       "side there.")
     phases = s.get("_fm_phases")
     figures = {"plot": fm_figure(got, tf, f, tm, m, offset, rows, yu, mu,
-                                 phases),
+                                 phases,display_sign=sign),
                "plot3d": figure3d,
                "loops": fm_loops_figure(rows, yu, mu)}
     cell_db_box("force_motion",
@@ -55860,44 +56016,213 @@ def cells_to_force_motion(cell, name, when):
     app_open_tab("🤝 Force and motion")
 
 
+def cell_source_text(value):
+    return "" if pd.isna(value) else str(value).strip()
+
+
+def cell_file_inventory(files, rows, tags, metadata):
+    sources = set()
+    for row in rows:
+        for field in ("file", "video_source_name", "source"):
+            name = cell_source_text(row.get(field)).replace("\\", "/").rsplit("/", 1)[-1]
+            if name:
+                sources.add(name.casefold())
+    table = []
+    for f in files:
+        name = f["name"]
+        kind = os.path.splitext(name)[1].lstrip(".").upper() or "File"
+        info = dict(metadata.get(name, {}))
+        detail = info.pop("kind", kind)
+        if tags.get(name):
+            detail += " · " + str(tags[name])
+        if f.get("size"):
+            detail += f" · {f['size']/1e6:.2f} MB"
+        table.append({"File name": name, "File detail": detail,
+            "Analyzed": "Yes" if name.casefold() in sources else "No",
+            **{k: info.get(k) for k in ("Defl InvOLS (nm/V)", "Points/line", "Lines",
+                                        "Scan rate (Hz)", "Setpoint")}})
+    return pd.DataFrame(table)
+
+
+def cell_ibw_info(data, name):
+    import afm_images as af
+    ibw = af.load_ibw_bytes(data, name)
+    arr, note = ibw["arr"], ibw["note_dict"]
+    kind = af.classify_ibw(arr, note, ibw["meta"].get("channel_labels"))[0]
+    if kind == af.FILE_KINDS[2]:
+        return {"kind": kind, "Defl InvOLS (nm/V)": af.note_calibration(note)[1]}
+    shape = list(arr.shape)
+    if len(shape) == 3:
+        shape.pop(af.guess_channel_axis(arr))
+    def read(*keys):
+        return af.first_float(af.note_lookup(note, keys))
+    points = read("ScanPoints", "PointsLines", "Points", "Points per line", "Pixels per line")
+    lines = read("ScanLines", "Lines", "Scan Lines")
+    rate = read("ScanRate", "Scan Rate", "LineRate", "Line Rate")
+    setpoint = None
+    for key, unit in (("DeflectionSetpointVolts","V"), ("SetpointVolts","V"),
+                      ("DeflectionSetpointNewtons","N"), ("DeflectionSetpointMeters","m"),
+                      ("Setpoint",""), ("DeflectionSetpoint","")):
+        raw = af.note_lookup(note, (key,))
+        if af.first_float(raw) is not None:
+            setpoint = f"{af.first_float(raw):.6g} {unit}" if unit else str(raw).strip()
+            break
+    return {"kind": "Force–time image" if kind == af.FILE_KINDS[0] else kind,
+            "Points/line": int(points or ibw["guess"].get("nx") or shape[0]),
+            "Lines": int(lines or ibw["guess"].get("ny") or shape[1]),
+            "Scan rate (Hz)": rate, "Setpoint": setpoint}
+
+
+def cell_raw_table(cell, files, rows, tags):
+    cache = st.session_state.setdefault("_cell_ibw_info", {})
+    stamp = cells_stamp()
+    for old in list(cache):
+        if old[-1] != stamp or (len(cache)>512 and old[0]!=cell):
+            cache.pop(old,None)
+    def key(f):
+        return (cell, f["name"], f.get("size"), stamp)
+    waves = [f for f in files if f["name"].lower().endswith(".ibw")]
+    pending = [f for f in waves if key(f) not in cache]
+    if waves:
+        a,b = st.columns([3,1])
+        if b.button("Refresh details", key=f"refresh_ibw_{cell}", **STRETCH):
+            for f in waves:
+                cache.pop(key(f), None)
+            pending = waves
+        if pending and a.button(f"Read IBW details · {min(8,len(pending))} of {len(pending)} remaining",
+                               key=f"read_ibw_{cell}"):
+            progress = st.empty()
+            for f in pending[:8]:
+                progress.caption("Reading " + f["name"])
+                try:
+                    data = cell_store().cell_file(cell, f["name"])
+                    cache[key(f)] = cell_ibw_info(data, f["name"])
+                    del data
+                except Exception as exc:
+                    st.warning(f"Could not read {f['name']}. Retry later. {str(exc)[:140]}")
+                    break
+            progress.empty()
+            if all(key(f) in cache for f in pending[:8]):
+                st.rerun()
+    meta = {f["name"]:cache[key(f)] for f in waves if key(f) in cache}
+    st.dataframe(cell_file_inventory(files, rows, tags, meta), hide_index=True,
+                 height=min(395, 40+36*len(files)), **STRETCH)
+    st.caption("Yes means a saved analysis or plot references this filename in this cell. "
+               "Opening a file alone does not count. Older saves without a source may show No. "
+               "Blank fields are unread, unavailable or do not apply.")
+
+
+def cell_preview_mp4(data, digest, *, source_path=None, start_s=0.0):
+    import hashlib, subprocess
+    from cell_tracking import ffmpeg_path
+    if digest and hashlib.sha256(data).hexdigest() != digest.lower():
+        raise ValueError("The recording has changed since analysis. Check the original file.")
+    exe = ffmpeg_path()
+    if not exe:
+        raise ValueError("FFmpeg is unavailable. Open the recording in OneDrive.")
+    with tempfile.TemporaryDirectory() as folder:
+        src = os.path.join(folder, "recording")
+        dst = os.path.join(folder, "preview.mp4")
+        if source_path is None:
+            with open(src, "wb") as out:
+                out.write(data)
+        else:
+            src = os.path.abspath(source_path)
+        subprocess.run([exe,"-nostdin","-loglevel","error","-protocol_whitelist","file",
+            "-format_whitelist","asf,avi,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpeg,mpegts",
+            "-ss",f"{start_s:.6f}","-i",src,"-map","0:v:0","-an","-t","900","-vf",
+            "fps=15,scale=w='min(640,iw)':h=-2:force_divisible_by=2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v","libx264","-threads","2","-preset","veryfast","-crf","25",
+            "-pix_fmt","yuv420p","-movflags","+faststart",dst], check=True,
+            timeout=150, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.getsize(dst)>64000000:
+            raise ValueError("Preview too large. Open the original in OneDrive.")
+        with open(dst, "rb") as inp:
+            return inp.read()
+
+
+def cell_run_recording(cell, item, row):
+    name = cell_source_text(row.get("video_source_name")) or cell_source_text(row.get("source"))
+    folder = cell_source_text(row.get("video_source_folder"))
+    digest = cell_source_text(row.get("video_source_hash"))
+    videos = [v for v in db_pictures([cell]).get(cell,[]) if v.get("kind")=="video"]
+    matches = [v for v in videos if v["name"].casefold()==name.casefold()
+               and (not folder or v.get("folder")==folder)]
+    if not videos:
+        st.caption("Source recording unavailable in this cell. The saved trace is still available.")
+        return
+    if len(matches)==1:
+        v=matches[0]
+    else:
+        st.caption("No unique source match. Choose a recording to review.")
+        choice=st.selectbox("Cell video",range(len(videos)), index=None,
+            format_func=lambda i: videos[i].get("folder","")+"/"+videos[i]["name"],
+            key=f"cell_manual_video_{cell}_{item}")
+        if choice is None:
+            return
+        v=videos[choice]
+    st.write(v["name"])
+    if v.get("url"):
+        st.link_button("Open original in OneDrive", v["url"])
+    key=(cell,item,v.get("folder",""),v["name"],digest,v.get("size"))
+    cached=st.session_state.get("_cell_run_mp4", (None,None))
+    if cached[0]!=key:
+        if v.get("thumb"):
+            st.image(v["thumb"], **STRETCH)
+        if (v.get("size") or 0)>350000000:
+            st.caption("Use OneDrive to play this large recording.")
+            return
+        if st.button("Load video preview", key=f"load_movie_{cell}_{item}"):
+            try:
+                with st.spinner("Preparing the recording…"):
+                    data=cell_store().cell_file(cell,v["name"],v.get("folder",""))
+                    st.session_state["_cell_run_mp4"]=(key,cell_preview_mp4(data,digest))
+            except Exception as exc:
+                st.warning(str(exc) if isinstance(exc,ValueError) else "Preview unavailable. Try the OneDrive link.")
+            else:
+                st.rerun()
+    else:
+        st.video(cached[1])
+        st.caption("Original recording · silent preview at 15 fps, first 15 minutes. "
+                   + ("Source verified." if digest else "Source has no saved checksum."))
+        if st.button("Close preview",key=f"close_movie_{cell}_{item}"):
+            st.session_state.pop("_cell_run_mp4",None)
+            st.rerun()
+
+
 def cells_video_overview(cell, mine):
     """Read saved video traces only, never rerun tracking to draw a preview."""
-    if mine.empty or not {"kind", "name", "item_id"}.issubset(mine.columns):
+    rows = {str(r["item_id"]): r for r in classic_run_rows(mine)}
+    if not rows:
         return
-    videos = mine[(mine["kind"].astype(str) == "data") &
-                  mine["name"].astype(str).str.contains("Video analysis", case=False, na=False)]
-    if videos.empty:
-        return
-    if "saved_at" in videos:
-        videos = videos.sort_values("saved_at", ascending=False)
-    rows = {str(r["item_id"]): r for r in videos.to_dict("records")}
     with st.container(border=True):
         st.markdown("#### Video analysis · Overview")
         item = st.selectbox("Recording", list(rows),
             format_func=lambda k: str(rows[k].get("name", k)) + " · " + fm_when(rows[k]),
             key=f"cells_video_choice_{cell}")
-        cache = st.session_state.setdefault("_cells_video_preview", {})
-        key = (cell, item, cells_stamp())
-        try:
-            if key not in cache:
-                from afm_request_manager import browsing
-                with browsing():
-                    trace = fm_cell_trace(cell, item)
-                if len(cache) >= 4:
-                    cache.pop(next(iter(cache)))
-                cache[key] = trace
-            t, y, unit = cache[key]
-            fig = go.Figure(go.Scatter(x=t, y=y, mode="lines",
-                line=dict(color="#2878d0", width=1.5), connectgaps=False))
-            if add_gap_guides(fig,t,y):
-                st.caption("Orange lines span missing observations. Their slopes are not measurements.")
-            fig.update_layout(height=330, margin=dict(l=12,r=12,t=12,b=12),
-                xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})",
-                hovermode="x unified")
-            st.plotly_chart(fig, **STRETCH, key=f"cells_video_trace_{cell}_{item}",
-                            config={"displaylogo": False})
-        except Exception as exc:
-            st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
+        movie, chart = st.columns([1,1.8],gap="medium")
+        with movie:
+            cell_run_recording(cell,item,rows[item])
+        with chart:
+            cache = st.session_state.setdefault("_cells_video_preview_shortening", {})
+            key = (cell, item, cells_stamp())
+            try:
+                if key not in cache:
+                    from afm_request_manager import browsing
+                    with browsing():
+                        trace = fm_cell_trace(cell, item, display_info=True)
+                    if len(cache) >= 4:
+                        cache.pop(next(iter(cache)))
+                    cache[key] = trace
+                t, y, unit, signed = cache[key]
+                fig=saved_shortening_plot(t,y,unit,signed)
+                if add_gap_guides(fig,t,fig.data[0].y):
+                    st.caption("Orange lines span missing observations. Their slopes are not measurements.")
+                fig.update_layout(height=330,margin=dict(l=12,r=12,t=12,b=12),hovermode="x unified")
+                st.plotly_chart(fig, **STRETCH, key=f"cells_video_trace_{cell}_{item}",
+                                config={"displaylogo": False})
+            except Exception as exc:
+                st.caption(f"Saved trace unavailable: {exc}. The original saved results remain below.")
         if is_admin() and pd.to_numeric(rows[item].get("video_run_schema"),errors="coerce")==1:
             if st.button("Save to cell summary",key=f"cells_video_publish_{cell}_{item}"):
                 try:
@@ -56264,7 +56589,7 @@ def cells_tag_chip(tag):
             f"{html.escape(str(tag))}</span>")
 
 
-def cells_files_panel(cell, files):
+def cells_files_panel(cell, files, rows):
     """📎 A cell's raw files: each opened in 💓 Beat analysis, or all of
     them at once; more added."""
     s = st.session_state
@@ -56284,41 +56609,47 @@ def cells_files_panel(cell, files):
     if not files:
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
-    cells_move_files_box(cell, [dict(f, folder="Files") for f in files], "raw")
     tags = cells_tags(cell)
-    used = sorted({str(v) for v in tags.values() if str(v).strip()})
-    for n, f in enumerate(files[:40]):
-        i1, i5, i2, i4, i3 = st.columns([3.4, 1.6, 0.8, 0.8, 0.8],
-                                        vertical_alignment="center")
-        i1.markdown(file_label(f["name"], f.get("url"), f.get("size"))
-                    + cells_tag_chip(tags.get(f["name"])),
-                    unsafe_allow_html=True)
-        cells_tag_pick(i5, cell, f["name"], n, used)
-        if f["name"] in readable:
-            i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
-                      args=(cell, [f["name"]]),
-                      help="Open it in 💓 Beat analysis.")
-            with i4:
-                low = str(f["name"]).lower()
-                cells_send_popover(cell, {
-                    "what": "ibw" if low.endswith(".ibw") else "file",
-                    "name": str(f["name"]),
-                    "label": f"📎 {f['name']}"}, f"cellssf_{n}")
+    if files:
+        cell_raw_table(cell, files, rows, tags)
+    with st.expander("Open, tag or manage files", expanded=not files):
+        cells_move_files_box(cell, [dict(f, folder="Files") for f in files], "raw")
+        used = sorted({str(v) for v in tags.values() if str(v).strip()})
+        page = st.selectbox("File actions page",range((len(files)+39)//40),
+                             format_func=lambda i: f"{40*i+1}–{min(40*i+40,len(files))}",
+                             key=f"action_page_{cell}") if len(files)>40 else 0
+        for n, f in enumerate(files[40*page:40*page+40], start=40*page):
+            i1, i5, i2, i4, i3 = st.columns([3.4, 1.6, 0.8, 0.8, 0.8],
+                                            vertical_alignment="center")
+            i1.markdown(file_label(f["name"], f.get("url"), f.get("size"))
+                        + cells_tag_chip(tags.get(f["name"])),
+                        unsafe_allow_html=True)
+            cells_tag_pick(i5, cell, f["name"], n, used)
+            if f["name"] in readable:
+                i2.button("💓", key=f"cellsf1_{n}", on_click=cells_files_to_beats,
+                          args=(cell, [f["name"]]),
+                          help="Open it in 💓 Beat analysis.")
+                with i4:
+                    low = str(f["name"]).lower()
+                    cells_send_popover(cell, {
+                        "what": "ibw" if low.endswith(".ibw") else "file",
+                        "name": str(f["name"]),
+                        "label": f"📎 {f['name']}"}, f"cellssf_{n}")
+            if is_admin():
+                i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
+                          args=(cell, {"type": "file", "name": f["name"],
+                                       "label": f["name"]}),
+                          help="Delete it (to OneDrive's recycle bin, after you "
+                               "say yes).")
         if is_admin():
-            i3.button("🗑", key=f"cellsfd_{n}", on_click=cells_delete_ask,
-                      args=(cell, {"type": "file", "name": f["name"],
-                                   "label": f["name"]}),
-                      help="Delete it (to OneDrive's recycle bin, after you "
-                           "say yes).")
-    if is_admin():
-        st.file_uploader("Add a file to this cell (or several)",
-                         accept_multiple_files=True,
-                         key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}",
-                         help="The recordings themselves: AFM .ibw, CSV, TXT, "
-                              "anything else you keep with the cell. A file of "
-                              "the same name takes the old one's place.")
-        st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
-                  args=(cell,), **STRETCH)
+            st.file_uploader("Add a file to this cell (or several)",
+                             accept_multiple_files=True,
+                             key=f"cellsf_{int(s.get('_cells_upver', 0) or 0)}",
+                             help="The recordings themselves: AFM .ibw, CSV, TXT, "
+                                  "anything else you keep with the cell. A file of "
+                                  "the same name takes the old one's place.")
+            st.button("⬆️ Add them", key="cellsb_add", on_click=cells_add_files,
+                      args=(cell,), **STRETCH)
 
 
 def cells_workspace_panel(store, cell, rows):
@@ -56350,9 +56681,8 @@ def cells_workspace_panel(store, cell, rows):
                         fig = pio.from_json(cells_item_file(store, cell, kind, item, "figure.json").decode("utf-8"))
                 except Exception:
                     if kind == "data" and "video analysis" in str(r.get("name", "")).lower():
-                        t, y, unit = fm_cell_trace(cell, item)
-                        fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
-                        fig.update_layout(xaxis_title="Time (s)", yaxis_title=f"Length change ({unit})")
+                        t,y,unit,signed=fm_cell_trace(cell,item,display_info=True)
+                        fig=saved_shortening_plot(t,y,unit,signed)
                     elif kind == "beats":
                         t, y, unit = fm_force_trace(cell, item)
                         fig = go.Figure(go.Scatter(x=t, y=y, mode="lines", connectgaps=False))
@@ -56487,16 +56817,15 @@ def cells_one(store, items):
         of_item = str(r.get("of_item") or "")
         if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
             filed.setdefault(of_item, []).append(str(r.get("name") or ""))
-    left, main = st.columns([1.2, 3], gap="medium")
-    with left.container(border=True):
-        cells_files_panel(cell, files)
-    with main:
+    with st.container():
         st.markdown("#### Cell image and video data")
         cells_at_a_glance(store, cell, card, mine)
-        if st.toggle("Load saved video contraction profile", value=True, key=f"afm_video_preview_{cell}"):
+        if st.toggle("Show recording and saved contraction profile", value=True, key=f"afm_video_preview_{cell}"):
             cells_video_overview(cell, mine)
         if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
             classic_history_panel(cell,mine,f"cell_history_{cell}")
+        with st.container(border=True):
+            cells_files_panel(cell, files, rows)
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)

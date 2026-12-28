@@ -1356,7 +1356,7 @@ class AutoCellAnalysis:
                 hint_xy: Optional[Tuple[float, float]] = None,
                 progress_callback=None,
                 cell_outline=None, probe_hint=None, shortening_callback=None,
-                parallelism=1, frame_buffer_mib=384, adaptive_tracking=False, standard_tracking=False) -> Optional[dict]:
+                parallelism=1, frame_buffer_mib=384, adaptive_tracking=False, standard_tracking=False, box_params=None) -> Optional[dict]:
         """Run the whole automatic analysis. Returns a result dict, or None
         if cancelled. Raises RuntimeError with a plain-words reason when no
         cell can be found."""
@@ -1397,6 +1397,11 @@ class AutoCellAnalysis:
                    if len(stack) > 1 else stack[0])
             # Manually marked geometry belongs to the selected start frame,
             # not a 3-second median that can blur a moving sphere or cell.
+            if box_params is not None:
+                from paired_tracking import rounded_box
+                if not (standard_tracking and adaptive_tracking):
+                    raise ValueError("The rectangle requires standard tracking.")
+                cell_outline=rounded_box(box_params,ref.shape)
             if adaptive_tracking and (probe_hint is not None or cell_outline is not None):
                 ref=stack[0].copy()
             del stack
@@ -1411,7 +1416,11 @@ class AutoCellAnalysis:
             if cell_outline is not None and len(cell_outline) >= 3:
                 # v1.9: your outline is the cell (snapped to its edges
                 # where it is visible)
-                cell = A.cell_from_outline(ref, cell_outline, probe)
+                cell = (A.cell_from_outline(ref,cell_outline,probe,snap=False) if box_params is not None
+                        else A.cell_from_outline(ref, cell_outline, probe))
+                if cell is not None and box_params is not None:
+                    cell["box_params"]=list(box_params)
+                    cell["source"]="rounded rectangle"
                 if cell is None:
                     raise RuntimeError(
                         "The cell outline you drew is too small. Draw it "
@@ -1560,6 +1569,8 @@ class AutoCellAnalysis:
                     pair=candidate
                     directions=np.full((n_total,2),np.nan)
                     distances=np.full(n_total,np.nan)
+            if box_params is not None and pair is None:
+                raise ValueError("Both ends need visible texture inside the rectangle. Adjust the axes or start frame.")
             if pair is not None and probe is not None:
                 # Resolve the fixed contour and interior in the reference basis
                 # once. Project the observed tip into that frame in short blocks.
@@ -1584,13 +1595,31 @@ class AutoCellAnalysis:
                                    interpolation=cv2.INTER_AREA)
                 return nrm, small
 
+            if box_params is not None:
+                # Restrict intensity samples to the interior of the moving box.
+                # Use physical pixel spacing along the long axis for sarcomeres.
+                local_y,local_x=np.ogrid[:geo["H"],:geo["W"]]
+                along_px=local_y-(geo["H"]-1)/2
+                cross_px=local_x-(geo["W"]-1)/2
+                ref_box=cv2.erode(cell["mask"].astype("uint8"),np.ones((3,3),np.uint8))
             def measure_profile(i,nrm,small):
                 current=cell
                 if pair is not None:
                     if not cell_states[i]:
                         return
                     current=dict(cell,axis=directions[i])
-                prof[i] = A._strip(nrm, current, geo, cdx[i], cdy[i]).mean(axis=1)
+                strip=A._strip(nrm,current,geo,cdx[i],cdy[i])
+                if box_params is None:
+                    prof[i]=strip.mean(axis=1)
+                else:
+                    pos=along_px*(pair.L/distances[i])
+                    ux,uy=pair.axis
+                    xx=(pair.center[0]+ux*pos-uy*cross_px).astype("float32")
+                    yy=(pair.center[1]+uy*pos+ux*cross_px).astype("float32")
+                    valid=cv2.remap(ref_box,xx,yy,cv2.INTER_NEAREST)>0
+                    counts=valid.sum(axis=1)
+                    prof[i]=np.divide(np.where(valid,strip,0).sum(axis=1),counts,
+                                      out=np.full(len(counts),np.nan),where=counts>0)
                 if adaptive_tracking:return
                 pmask = small < dark_frac
                 yy = np.clip(((cys + cdy[i]) * 0.5).astype(np.int32),0,pmask.shape[0]-1)

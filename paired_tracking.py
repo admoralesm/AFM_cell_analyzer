@@ -12,18 +12,35 @@ class EndPair:
         self.origin=np.round(self.center+np.array([[-1],[1]])*(.5*self.L-.28*self.r)*self.axis)-self.r
         self.templates=[_crop(ref,*p,2*self.r+1,2*self.r+1) for p in self.origin]
         self.ready=all(t is not None and t.std()>.022 and np.mean(t<.47)<.18 for t in self.templates)
+        self.masks=None
+        if cell.get("box_params") is not None:
+            self.masks=[]
+            self.ready=True
+            for t,origin in zip(self.templates,self.origin):
+                if t is None:
+                    self.ready=False
+                    break
+                mask=_crop(cell["mask"],*origin,*t.shape).astype("uint8")
+                self.masks.append(mask)
+                pixels=t[mask>0]
+                if len(pixels)<36 or pixels.std()<.022 or np.mean(pixels<.47)>.18:
+                    self.ready=False
         self.shift=np.zeros((2,2)); self.lost=0
 
     def step(self,img):
         for pad in ([max(8,int(.7*self.r)),max(45,3*self.r)] if not self.lost else [max(45,3*self.r)]):
             choices=[]
             for k,t in enumerate(self.templates):
-                peaks=_peak_candidates(self.cv,img,t,self.origin[k]+self.shift[k],pad,2)
+                origin=self.origin[k]+self.shift[k]
+                peaks=(_peak_candidates(self.cv,img,t,origin,pad,2) if self.masks is None else
+                       masked_candidates(self.cv,img,t,self.masks[k],origin,pad))
                 candidates=[]
                 for x,y,s in peaks:
-                    if s<(.53 if pad<40 else .60):continue
+                    if s<((.63 if pad<40 else .65) if self.masks is not None else (.53 if pad<40 else .60)):continue
                     tile=_crop(img,x,y,*t.shape)
-                    if tile is None or np.mean(tile<.47)>.20:continue
+                    if tile is None:continue
+                    sample=tile if self.masks is None else tile[self.masks[k]>0]
+                    if np.mean(sample<.47)>.20 or (self.masks is not None and sample.std()<.016):continue
                     candidates.append((np.array([x,y])-self.origin[k],s))
                 choices.append(candidates)
             best=None
@@ -33,7 +50,13 @@ class EndPair:
                     length=np.linalg.norm(vector)
                     if not .68*self.L<length<1.22*self.L or vector@self.axis<.93*length:continue
                     change=np.linalg.norm(b-a-self.shift[1]+self.shift[0])
-                    if not self.lost and change>max(8,.09*self.L):continue
+                    if self.masks is not None:
+                        # A fast contraction may move both ends between frames.
+                        # Reject inconsistent transverse motion and weak recoveries.
+                        d=b-a-self.shift[1]+self.shift[0]
+                        if abs(d@[-self.axis[1],self.axis[0]])>max(5,.065*self.L):continue
+                        if change>max(8,.09*self.L) and min(sa,sb)<.68:continue
+                    elif not self.lost and change>max(8,.09*self.L):continue
                     score=sa+sb-.012*change
                     if best is None or score>best[0]:best=(score,a,b,min(sa,sb),vector/length,length)
             if best is not None:
@@ -51,3 +74,66 @@ def transform(points,center,axis,offset,direction,ratio=1.):
     p=np.asarray(points,float)-center
     return (center+np.asarray(offset)+np.outer(p@u*ratio,v)+
             np.outer(p@np.array([-u[1],u[0]]),[-v[1],v[0]]))
+
+def rounded_box(params,shape):
+    """Generate a rotated reference polygon in video pixels, clockwise from +x."""
+    v=np.asarray(params,float)
+    if v.shape!=(6,) or not np.isfinite(v).all():
+        raise ValueError("Expected center x/y, length, width, angle and corner radius.")
+    x,y,L,W,degrees,r=v
+    h,w=shape[:2]
+    if not (16<=L<=np.hypot(w,h) and 6<=W<=L and 0<=r<=W/2 and 0<=degrees<=180):
+        raise ValueError("Check the long and short axes and corner radius.")
+    arcs=[]
+    for j,(i,k) in enumerate(((1,1),(-1,1),(-1,-1),(1,-1))):
+        phi=np.linspace(j*np.pi/2,(j+1)*np.pi/2,13 if r else 1)
+        arcs.append(np.column_stack((i*(L/2-r)+r*np.cos(phi),k*(W/2-r)+r*np.sin(phi))))
+    a=np.deg2rad(degrees)
+    pts=np.vstack(arcs)@np.array([[np.cos(a),np.sin(a)],[-np.sin(a),np.cos(a)]])+[x,y]
+    if (pts<0).any() or (pts>[w-1,h-1]).any():
+        raise ValueError("Move or shrink the rectangle to keep it inside the frame.")
+    return pts.tolist()
+
+
+def fit_box(points,shape):
+    """Fit initial controls to the selected contour. Allow user correction."""
+    h,w=shape[:2]
+    p=np.asarray(points,float).reshape(-1,2)
+    if len(p)<3:
+        return [w/2,h/2,max(16.,min(w,h)*.32),max(6.,min(w,h)*.07),90.,min(w,h)*.02]
+    center=p.mean(axis=0)
+    axis=np.linalg.eigh(np.cov((p-center).T))[1][:,-1]
+    angle=float(np.degrees(np.arctan2(axis[1],axis[0]))%180)
+    rot=np.array([axis,[-axis[1],axis[0]]])
+    uv=(p-center)@rot.T
+    low,high=uv.min(axis=0),uv.max(axis=0)
+    x,y=center+(low+high)/2@rot
+    L,W=high-low
+    if W>L:L,W,angle=W,L,(angle+90)%180
+    return [float(x),float(y),max(16.,float(L)),max(6.,float(W)),angle,float(W*.30)]
+
+
+def masked_candidates(cv,img,t,mask,origin,pad):
+    """Correlate only the part of each endpoint template inside the cell."""
+    x,y=origin
+    h,w=t.shape
+    l,b=max(0,int(np.floor(x-pad))),max(0,int(np.floor(y-pad)))
+    right=min(img.shape[1],int(np.ceil(x+pad+w)))
+    end=min(img.shape[0],int(np.ceil(y+pad+h)))
+    if right-l<w or end-b<h:return []
+    result=cv.matchTemplate(img[b:end,l:right],t,cv.TM_CCOEFF_NORMED,mask=mask)
+    result=np.where(np.isfinite(result)&(result<=1.001),result,-2.)
+    peaks=[]
+    def sub(a,c,d):
+        den=a-2*c+d
+        return float(np.clip(.5*(a-d)/den,-.5,.5)) if den< -1e-8 else 0.
+    for _ in range(2):
+        j,i=np.unravel_index(result.argmax(),result.shape)
+        score=float(result[j,i])
+        if score<.5:break
+        if 0<i<result.shape[1]-1 and 0<j<result.shape[0]-1:
+            dx=sub(result[j,i-1],score,result[j,i+1])
+            dy=sub(result[j-1,i],score,result[j+1,i])
+            peaks.append((l+i+dx,b+j+dy,score))
+        result[max(0,j-h//3):j+h//3+1,max(0,i-w//3):i+w//3+1]=-2
+    return peaks

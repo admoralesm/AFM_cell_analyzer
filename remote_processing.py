@@ -25,7 +25,7 @@ import onedrive_store as od
 from afm_permissions import analysis_write, require_admin
 
 PROTOCOL = 1
-CELL_TRACKING_RELAY_VERSION = 16
+CELL_TRACKING_RELAY_VERSION = 17
 # The immediately preceding engine used exactly these scientific methods and
 # result schemas. Resume its queued requests on the new implementation and
 # allow collection of its already-finished results. No arbitrary version bypass.
@@ -634,7 +634,7 @@ def compute(kind, video_path, settings, progress, preview=None, quick_fps=None, 
         from classic_auto_analysis import AutoCellAnalysis
         allowed = {"start_frame", "end_frame", "um_per_px", "probe_diameter_um",
                    "hint_xy", "probe_hint", "cell_outline"}
-        if (not isinstance(settings,dict) or set(settings) not in (allowed, allowed|{"adaptive_tracking"},allowed|{"adaptive_tracking","standard_tracking"})
+        if (not isinstance(settings,dict) or set(settings) not in (allowed, allowed|{"adaptive_tracking"},allowed|{"adaptive_tracking","standard_tracking"},allowed|{"adaptive_tracking","standard_tracking","box_params"})
                 or ("standard_tracking" in settings and (settings["standard_tracking"] is not True or settings.get("adaptive_tracking") is not True))
                 or ("adaptive_tracking" in settings and type(settings["adaptive_tracking"]) is not bool)):
             raise ValueError("Invalid Cell Tracking settings.")
