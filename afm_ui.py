@@ -12137,7 +12137,9 @@ OD_TEACH = {"move_item": _od_move_item, "_merge_into": _od_merge_into,
 # the columns those abilities write, which an older copy does not list
 OD_COLUMNS = {"ITEMS_FIRST": ("name", ["of_item", "of_name", "tag",
                                        "window"]),
-              "CELL_FIELDS": ("cell", ["name"])}
+              "CELL_FIELDS": ("cell", ["name", "cell_source", "species", "mouse_donor_id",
+                    "strain", "genetic_status", "genotype", "sex", "age", "passage",
+                    "culture_batch", "dish_well"])}
 
 
 def od_teach_410(mod):
@@ -16328,6 +16330,7 @@ def au_keep_box(res, stem):
         "relaxed": (sh["relaxed"][0], lu, sh["relaxed"][1]),
         "contracted": (sh["contracted"][0], lu, sh["contracted"][1]),
         "shortening": (sh["shortening"][0], lu, sh["shortening"][1]),
+        "shortening_pct": (sh["shortening_pct"][0], "%", sh["shortening_pct"][1]),
         "width": (wid_m, lu, wid_s),
         "area": (ar_m, au_, ar_s),
     }
@@ -52750,13 +52753,181 @@ CELL_BIOLOGY_FIELDS = {"Cell source": "cell_source", "Species": "species",
     "Culture batch / lot": "culture_batch", "Dish / well": "dish_well"}
 CELL_SOURCE_OPTIONS = ("", "Primary mouse", "Primary other animal", "Primary human",
                        "Cultured cell line", "Stem-cell-derived", "Other")
-CELL_GENETIC_OPTIONS = ("", "Wild type", "Mutant", "Genetically modified", "Unknown", "Not applicable")
+CELL_GENETIC_OPTIONS = ("", "WT", "KO", "Heterozygous", "Mutant", "Wild type", "Genetically modified", "Unknown", "Not applicable")
 CELL_SEX_OPTIONS = ("", "Male", "Female", "Mixed", "Unknown", "Not applicable")
 
-CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Cantilever", "k (N/m)",
-                      "Experiment", "Preview", "Cell source", "Cell type",
-                      *(c for c in CELL_BIOLOGY_FIELDS if c != "Cell source"), "Condition", "Type of Loading", "Length", "Relaxed", "Contracted", "Shortening", "Shortening (%)", "Width", "Area",
-                      *CELL_AFM_FIELDS, *CELL_MODULI]
+CELL_LIBRARY_ORDER = ["Cell", "Date", "Name", "Experiment", "Cantilever", "k (N/m)",
+                      "Cell type", "Mouse code", "Genetic status", "Genotype / allele",
+                      "Relaxed", "Contracted", "Shortening (%)", "Width", "Height (µm)",
+                      *CELL_MODULI, "Passage", "Culture batch / lot", "Dish / well",
+                      "Cell source", "Mouse / donor ID", "Species", "Strain / background",
+                      "Sex", "Age", "Preview", "Condition", "Type of Loading", "Length",
+                      "Shortening", "Area", *(c for c in CELL_AFM_FIELDS if c != "Height (µm)")]
+
+
+def cells_mouse_code(card, day):
+    """A mouse number belongs to all cells from that animal on the collection date."""
+    import datetime as dt
+    source = cells_text(card.get("cell_source")).casefold()
+    typ = cells_text(card.get("cell_type")).casefold()
+    ident = cells_text(card.get("mouse_donor_id"))
+    species = cells_text(card.get("species")).casefold()
+    if "c2c12" in typ or source not in ("", "primary mouse"):
+        return ""
+    if not source and species and species not in ("mouse","mice","mus musculus"):
+        return ""
+    full = re.fullmatch(r"mice[-_ ]?(\d{8})[-_ ]?(\d+)", ident, re.I)
+    if full:
+        day, number = full.groups()
+    else:
+        match = re.fullmatch(r"(?:(mouse|mice|m)\s*[-_# ]*|#)?(\d+)", ident, re.I)
+        if not match or (not source and not species and not match[1] and typ not in ("vcm","mouse vcm")):
+            return ""
+        number = match[2]
+    try:
+        raw_day = cells_text(day)
+        if re.fullmatch(r"\d{8}", raw_day):
+            raw_day = f"{raw_day[:4]}-{raw_day[4:6]}-{raw_day[6:]}"
+        date = dt.date.fromisoformat(raw_day)
+        n = int(number)
+    except (TypeError, ValueError):
+        return ""
+    return f"Mice-{date:%Y%m%d}-{n:02d}" if n > 0 else ""
+
+
+def cells_summary_number(value, sd, fmt, unit):
+    if value is None or not np.isfinite(value):
+        return ""
+    label = fmt.format(value)
+    if sd is not None and np.isfinite(sd) and sd >= 0:
+        spread = fmt.format(sd)
+        if sd > 0 and float(spread) == 0:
+            spread = f"{sd:.2g}"
+        label += " ± " + spread
+    return (label + " " + cells_text(unit)).strip()
+
+
+def cells_width_summary(raw, unit):
+    readings = [float(x) for x in raw.split()]
+    if unit not in ("µm","px") or not readings or not all(np.isfinite(x) and x>0 for x in readings):
+        raise ValueError("Enter positive widths in one unit.")
+    mean = float(np.mean(readings))
+    result = {"value_width":mean, "unit_width":unit, "width_count":len(readings)}
+    if len(readings)>1:
+        result["sd_width"] = float(np.std(readings,ddof=1))
+    if not all(np.isfinite(v) for k,v in result.items() if k!="unit_width"):
+        raise ValueError("Check the width values.")
+    return result, readings
+
+
+def cells_width_panel(cell):
+    if not is_admin():
+        return
+    with st.expander("Add measured widths"):
+        st.caption("Enter independent width readings for this cell, separated by spaces or new lines. Use a decimal point. A fixed tracking rectangle does not measure width variation.")
+        raw=st.text_area("Width readings",key=f"width18_raw_{cell}",placeholder="20.1  20.4  19.9")
+        unit=st.radio("Width unit",["µm","px"],horizontal=True,key=f"width18_unit_{cell}")
+        if not raw.strip():
+            return
+        try:
+            result,readings=cells_width_summary(raw,unit)
+        except (ValueError,OverflowError):
+            st.warning("Enter positive numbers separated by spaces or new lines.")
+            return
+        label=cells_summary_number(result["value_width"],result.get("sd_width"),"{:.2f}",unit)
+        st.write(f"Width · {label} · n = {len(readings)}")
+        if st.button("Save width to this cell",key=f"width18_save_{cell}"):
+            try:
+                require_admin()
+                import uuid
+                rec={"source":"Manual width readings","results":result}
+                frame=pd.DataFrame({"Width":readings,"Unit":unit})
+                db_save_item("value",lambda *_:(rec,db_test_files(rec,label,frame)),cell,
+                             "Measured cell width",label,str(st.session_state.get("db_analyst") or ""),
+                             item_id="width "+uuid.uuid4().hex)
+                db_touch()
+                st.session_state["_cells_note"]="✅ Width saved to "+cell
+            except Exception as exc:
+                st.error(f"Could not save width. {exc}")
+            else:
+                st.rerun()
+
+
+def active_experiments(records):
+    return {k:v for k,v in records.items() if not v.get("_trashed_at")}
+
+
+def empty_experiment_ids(records, cards):
+    if cards is None or not {"cell","sample"}.issubset(cards.columns):
+        return []
+    used = {cells_text(x).casefold() for x in cards["sample"]}
+    return [k for k in active_experiments(records) if k.strip().casefold() not in used]
+
+
+def change_experiment_trash(store, eid, expected, restore=False):
+    require_admin()
+    from datetime import datetime, timezone
+    from contextlib import nullcontext
+    lock = getattr(onedrive_store, "_ITEMS_WRITE_LOCK", None)
+    with lock if lock is not None and hasattr(lock, "_is_owned") else nullcontext():
+        live = store.load_experiments()
+        if eid not in live or live[eid] != expected or expected.get("id") != eid:
+            raise ValueError("Experiment changed. Refresh experiments and review again.")
+        if bool(expected.get("_trashed_at")) != restore:
+            raise ValueError("Refresh experiments before continuing.")
+        if not restore:
+            cards = store.load_cells_index()
+            if eid not in empty_experiment_ids(live, cards):
+                raise ValueError("A cell is linked or the index could not be verified. Refresh the library.")
+            indexed = {cells_text(v).casefold() for v in cards["cell"]}
+            for folder in store.cell_folders():
+                if folder.casefold() in indexed:
+                    continue
+                card = store.load_cell_info(folder)
+                if card and cells_text(card.get("sample")).casefold() == eid.strip().casefold():
+                    raise ValueError("A cell outside the index is linked. Refresh the library.")
+        stamp = "" if restore else datetime.now(timezone.utc).isoformat()
+        store.save_experiment(dict(expected, _trashed_at=stamp))
+
+
+def cells_review_empty(store, records):
+    if not is_admin() or not records:
+        return
+    cards = db_cards()
+    if st.session_state.get("_db_read_error"):
+        return
+    candidates = empty_experiment_ids(records, cards)
+    removed = [k for k,v in records.items() if v.get("_trashed_at")]
+    if not candidates and not removed:
+        return
+    def label(k):
+        r = records[k]
+        return f"{r.get('date','')} · {r.get('title') or 'Untitled'} · {k}"
+    with st.expander(f"Review empty experiments ({len(candidates)}) · Trash ({len(removed)})"):
+        st.caption("Only experiments with no linked cells are suggested. Moving one to Trash hides the notebook entry and keeps its notes for restoration. Cell files and analyses stay in place.")
+        for restore, options in ((False,candidates),(True,removed)):
+            if not options:
+                continue
+            pick = st.selectbox("In Trash" if restore else "Empty experiment",
+                                sorted(options, reverse=True), index=None,
+                                format_func=label, key=f"nb18_pick_{restore}")
+            if pick not in options:
+                continue
+            st.write(records[pick].get("notes") or "No notes")
+            ok = restore or st.checkbox("Confirm moving this empty experiment to Trash",
+                                       key="nb18_confirm_"+pick)
+            if st.button("Restore experiment" if restore else "Move to Trash",
+                         disabled=not ok, key=f"nb18_action_{restore}_{pick}"):
+                try:
+                    change_experiment_trash(store,pick,records[pick],restore)
+                except Exception as exc:
+                    st.error(f"Could not change this experiment. {exc}")
+                else:
+                    st.session_state["_nb_reread"] = True
+                    st.session_state.pop("_nb_experiments",None)
+                    st.session_state["_nb9_next"] = pick if restore else (
+                        "" if st.session_state.get("nb9_selected")==pick else st.session_state.get("nb9_selected",""))
+                    st.rerun()
 
 
 def cells_library_order(frame):
@@ -52765,7 +52936,7 @@ def cells_library_order(frame):
 
 
 CELLS_COLUMNS = ["Cell", "Name", "Date", "Cantilever", "k (N/m)",
-                 "Cell type", *CELL_BIOLOGY_FIELDS, "Type of Loading", "Sample", "Condition", "Tags", "Notes",
+                 "Cell type", "Mouse code", *CELL_BIOLOGY_FIELDS, "Type of Loading", "Sample", "Condition", "Tags", "Notes",
                  "Analyses", "Normality", "_normal_share"]
 CELLS_COLUMNS += [lbl for lbl, _ in CELL_VALUES.values()]
 CELLS_COLUMNS += list(CELL_AFM_FIELDS) + list(CELL_MODULI)
@@ -52849,8 +53020,10 @@ def cells_biology_inputs(values, prefix, *, state_key=None, dynamic=False):
     out["species"] = text(b, "Species", "species", "Mouse, human…")
     a, b = st.columns(2)
     out["genetic_status"] = select(a, "Genetic status", "genetic_status", CELL_GENETIC_OPTIONS)
-    out["genotype"] = text(b, "Genotype / allele", "genotype", "WT, gene +/−, mutation…")
+    out["genotype"] = text(b, "KO type / genotype / allele", "genotype", "Gene, allele, conditional or global KO…")
     source = out["cell_source"]
+    if source == "Cultured cell line":
+        st.caption("For C2C12, record myoblast or myotube in Cell type and enter passage, batch and dish. Mouse number is optional and no mouse code is generated.")
     primary_fields = ("mouse_donor_id", "strain", "sex", "age")
     culture_fields = ("passage", "culture_batch")
     # Keep populated fields visible even if the source was changed, so an
@@ -52863,7 +53036,15 @@ def cells_biology_inputs(values, prefix, *, state_key=None, dynamic=False):
     if show_primary:
         st.markdown("**Animal / donor details**")
         a, b = st.columns(2)
-        out["mouse_donor_id"] = text(a, "Mouse / donor ID", "mouse_donor_id", "Mouse #1")
+        out["mouse_donor_id"] = text(a, "Mouse number / donor ID", "mouse_donor_id", "1, 2, or existing ID")
+        if source in ("", "Primary mouse"):
+            st.caption("For Primary mouse, use the same number for all cells from one mouse. "
+                       "The cell date and number 2 give a code such as Mice-20261227-02. "
+                       "Enter a full code to specify a different collection date.")
+            if state_key:
+                code = cells_mouse_code(dict(out,cell_type=s.get(wkey("cell_type"))),s.get(wkey("date")))
+                if code:
+                    st.caption("Mouse code · " + code)
         out["strain"] = text(b, "Strain / genetic background", "strain", "C57BL/6J")
         a, b = st.columns(2)
         out["sex"] = select(a, "Sex", "sex", CELL_SEX_OPTIONS)
@@ -52996,6 +53177,7 @@ def cells_edit_table(table):
     registry = cells_cantilevers(store)
     if s.get("_afm_cantilevers_error"):
         st.warning("The cantilever registry is temporarily unavailable; current IDs remain visible.")
+    st.caption("Edit Sample to change the experiment ID. For a primary mouse, enter its number in Mouse / donor ID. The code updates after saving.")
     st.caption("Edit metadata directly in the table. Choose a registered cantilever to populate its spring constant on Save. Existing legacy values are preserved unless you explicitly edit the calibration.")
     st.caption(
         "**Cell** is the ID the whole record hangs on, so changing it "
@@ -53387,7 +53569,7 @@ def cells_value_of(mine, key):
     if "saved_at" in rows:
         rows = rows.sort_values("saved_at")
     last = rows.iloc[-1]
-    unit = str(last.get(f"unit_{key}") or "").strip()
+    unit = cells_text(last.get(f"unit_{key}"))
     sd = pd.to_numeric(last.get(f"sd_{key}"), errors="coerce")
     return (float(pd.to_numeric(last[col])), (unit or None),
             (float(sd) if pd.notna(sd) else None))
@@ -53442,7 +53624,7 @@ def cells_catalog():
     # that shows the cells asks for it
     stamp = cells_stamp()
     kept = s.get("_cells_catalog")
-    if kept is not None and kept[0] == stamp:
+    if kept is not None and kept[0] == stamp and "Mouse code" in kept[1]:
         return kept[1]
     names = set(db_cells())
     if cards is not None and not cards.empty and "cell" in cards:
@@ -53495,9 +53677,7 @@ def cells_catalog():
         vals = {}
         for vkey, (vlabel, vfmt) in CELL_VALUES.items():
             v, vunit, vsd = cells_value_of(mine, vkey)
-            vals[vlabel] = ("" if v is None else
-                            aa.AutoCellAnalysis.pm(v, vsd, vfmt,
-                                                   vunit or ""))
+            vals[vlabel] = cells_summary_number(v, vsd, vfmt, vunit)
         afm = {label: str(card.get(field) or "") for label, field in CELL_AFM_FIELDS.items()}
         fit = fit_map.get(cell, {})
         if not afm["Height (µm)"]:
@@ -53508,6 +53688,7 @@ def cells_catalog():
             value = pd.to_numeric(fit.get(field), errors="coerce")
             afm[label] = f"{value:.6g}" if pd.notna(value) else ""
         rows.append({
+            "Mouse code": cells_mouse_code(card, card.get("date")),
             **afm, "Cell": cell, "Name": str(card.get("name") or ""), "Date": date,
             "Cantilever": str(card.get("cantilever") or ""), "k (N/m)": k,
             "Cell type": str(card.get("cell_type") or ""),
@@ -53615,11 +53796,13 @@ def cells_img(url, height, link="", video=False):
 # Measurements can be calibrated or uncalibrated. Keep the stored unit
 # on every value and describe both supported units in the display header.
 CELLS_MEASUREMENT_HEADERS = {
+    "Name": "Cell name",
+    "Genotype / allele": "KO type / genotype / allele",
     "Length": "Length (µm / px)",
     "Relaxed": "Relaxed length (µm / px)",
     "Contracted": "Contracted length (µm / px)",
     "Shortening": "Shortening (µm / px)",
-    "Shortening (%)": "Shortening (% of reference length)",
+    "Shortening (%)": "Shortening (%)",
     "Width": "Width (µm / px)",
     "Area": "Area (µm² / px²)",
     "Cell type": "Type",
@@ -53636,7 +53819,7 @@ def cells_table_selected(key, names):
 def cells_bulk_action(store, ids, action, experiment=None):
     """Operate on explicit IDs only; never merge individual cell records."""
     if action == "group":
-        if experiment not in store.load_experiments():
+        if experiment not in active_experiments(store.load_experiments()):
             raise ValueError("Experiment no longer exists.")
         cards = []
         for cell in ids:
@@ -53797,7 +53980,7 @@ def cells_gallery(catalog):
     try:
         if "_nb_experiments" not in s:
             s["_nb_experiments"] = db_browse(store, "load_experiments")
-        experiments = s["_nb_experiments"]
+        experiments = active_experiments(s["_nb_experiments"])
     except Exception as exc:
         st.warning(f"Experiment list unavailable: {exc}")
         experiments = {}
@@ -53805,11 +53988,11 @@ def cells_gallery(catalog):
     loading_filter = st.selectbox("Filter by type of loading", ["All", *loading_options() ], key="cells_loading_filter")
     shown = catalog if loading_filter == "All" else catalog[catalog["Type of Loading"] == loading_filter]
     with st.expander("Biological filters"):
-        filters = st.columns(4)
-        for label, col, slot in zip(("Cell source", "Mouse / donor ID", "Genetic status", "Passage"),
-                                    ("Cell source", "Mouse / donor ID", "Genetic status", "Passage"), filters):
+        fields = ("Cell source","Mouse code","Mouse / donor ID","Genetic status","Genotype / allele","Passage")
+        for col,slot in zip(fields, [*st.columns(3), *st.columns(3)]):
+            label = CELLS_MEASUREMENT_HEADERS.get(col,col)
             options_bio = sorted({str(v) for v in catalog[col] if str(v).strip()}, key=str.casefold)
-            bio_key = "afm_bio_filter_" + CELL_BIOLOGY_FIELDS[col]
+            bio_key = "afm_bio_filter_" + CELL_BIOLOGY_FIELDS.get(col,"mouse_code")
             opts = ["All", *options_bio]
             if s.get(bio_key) not in opts:
                 s[bio_key] = "All"
@@ -53833,6 +54016,10 @@ def cells_gallery(catalog):
             from afm_request_manager import MANAGER
             MANAGER.invalidate()
             st.rerun()
+        if is_admin() and not s.get("_db_read_error"):
+            count = len(empty_experiment_ids(experiments, catalog.rename(columns={"Cell":"cell","Sample":"sample"})))
+            if count:
+                st.info(f"{count} empty experiment(s). Review in New experiment → Review empty experiments.")
         st.caption("Create experiments in the Experiment Notebook.")
     if exp_filter != "All cells":
         shown = shown[shown["Sample"].fillna("").astype(str) == ("" if exp_filter == "Unassigned" else exp_filter)]
@@ -53851,7 +54038,10 @@ def cells_gallery(catalog):
         st.caption("No cell matches.")
         return
     if s["cells_view"] == CELLS_VIEW[1]:
-        table = shown.drop(columns=["_card"])
+        table = shown.drop(columns=["_card"]).copy()
+        table["Experiment"] = table["Sample"].fillna("").astype(str).map(lambda x: experiments.get(x, {}).get("title") or x)
+        st.caption("Measurements show the latest saved value ± SD when available. Units follow each value. "
+                   "Mouse codes use the recorded cell date and mouse number unless a full code was entered.")
         if is_admin() and s.get("cells_edit"):
             cells_edit_table(table)
             return
@@ -53879,7 +54069,6 @@ def cells_gallery(catalog):
         if "Preview" not in display:
             display.insert(0, "Preview", None)
         from cell_workspace import browse_grid
-        display["Experiment"] = display["Sample"].fillna("").astype(str).map(lambda x: experiments.get(x, {}).get("title") or x)
         order = cells_library_order(display)
         with grid_area:
             event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
@@ -56282,7 +56471,7 @@ def cells_at_a_glance(store, cell, card, mine):
             st.caption("No picture yet — add one below and it shows here.")
     with mid:
         if has_vals:
-            pm = aa.AutoCellAnalysis.pm
+            pm = cells_summary_number
             bits = []
             for key, (label, fmt) in CELL_VALUES.items():
                 v, unit, sd = vals[key]
@@ -56820,6 +57009,7 @@ def cells_one(store, items):
     with st.container():
         st.markdown("#### Cell image and video data")
         cells_at_a_glance(store, cell, card, mine)
+        cells_width_panel(cell)
         if st.toggle("Show recording and saved contraction profile", value=True, key=f"afm_video_preview_{cell}"):
             cells_video_overview(cell, mine)
         if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
@@ -56901,7 +57091,7 @@ def cells_experiment_notebook(store):
                                              refresh=True)
         elif "_nb_experiments" not in s:
             s["_nb_experiments"] = db_browse(store, "load_experiments")
-        experiments = s["_nb_experiments"]
+        experiments = active_experiments(s["_nb_experiments"])
     except Exception as exc:
         st.error(f"Could not read experiments: {exc}")
         return
@@ -56912,6 +57102,7 @@ def cells_experiment_notebook(store):
         # nothing whatever was saved in another window.
         s["_nb_reread"] = True
         st.rerun()
+    cells_review_empty(store, s["_nb_experiments"])
     ids = sorted(experiments, key=lambda x: (experiments[x].get("date", ""), x), reverse=True)
     options = [""] + ids
     # Hold on to the chosen experiment. It used to be set back to
@@ -56967,6 +57158,8 @@ def cells_experiment_notebook(store):
             import uuid
             eid = selected or f"{date}-{uuid.uuid4().hex[:10]}"
             updated = dict(id=eid, date=str(date), title=title.strip(), k=k.strip(), probe=probe, notes=notes, default_cell_type=default_cell_type, biology_defaults=bio_defaults)
+            if selected and selected not in active_experiments(store.load_experiments()):
+                raise ValueError("This experiment is unavailable. Refresh or restore it first.")
             store.save_experiment(updated)
             # Clear the shared cache, not just this copy: it still held
             # the list from before, so the next refresh brought back a
@@ -57043,6 +57236,8 @@ def cells_experiment_notebook(store):
                     raise ValueError("Spring constant must be positive and finite.")
                 if any(str(x).casefold() == cell.casefold() for x in store.cell_names()) or store.load_cell_info(cell) is not None:
                     raise ValueError("That cell ID already exists; choose a unique ID.")
+                if selected not in active_experiments(store.load_experiments()):
+                    raise ValueError("This experiment is unavailable. Refresh the notebook before adding cells.")
                 store.save_cell_info(dict(cell=cell, name=name, date=record["date"], sample=selected, cell_type=typ, condition=condition, loading_type=loading, cantilever=cp, k=ck, notes=cn + ("\n\nPlanned files:\n" + files if files.strip() else ""), **bio))
                 db_cards(refresh=True)
                 st.rerun()

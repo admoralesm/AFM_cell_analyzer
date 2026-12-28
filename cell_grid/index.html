@@ -4,7 +4,7 @@ body{font:14px system-ui;margin:0;color:inherit} .scroll{overflow:auto;height:51
 <script>
 const send=(type,extra={})=>parent.postMessage({isStreamlitMessage:true,type,...extra},'*');
 let admin=false,rows=[],base=[],order=[],selected=new Set(),sort='',asc=true,drag='';
-const storage='afm-grid-layout-v3';let saved={};try{saved=JSON.parse(localStorage.getItem(storage)||'{}')}catch(e){}
+const storage='afm-grid-layout-v18';let saved={};try{saved=JSON.parse(localStorage.getItem(storage)||'{}')}catch(e){}
 function mergeLayout(previous,available){let ordered=previous.filter(c=>available.includes(c));if(!ordered.length)return [...available];for(let i=0;i<available.length;i++){let c=available[i];if(ordered.includes(c))continue;let next=available.slice(i+1).find(x=>ordered.includes(x));let prev=available.slice(0,i).reverse().find(x=>ordered.includes(x));if(c==='Cell source'&&next==='Cell type'){ordered.splice(ordered.indexOf(next),0,c)}else if(prev){ordered.splice(ordered.indexOf(prev)+1,0,c)}else if(next){ordered.splice(ordered.indexOf(next),0,c)}else ordered.push(c)}return ordered}
 function persist(){try{localStorage.setItem(storage,JSON.stringify({order,sort,asc}))}catch(e){}}
 function el(tag,txt){let x=document.createElement(tag);if(txt!==undefined)x.textContent=txt;return x}
