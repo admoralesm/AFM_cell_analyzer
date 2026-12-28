@@ -35348,9 +35348,138 @@ FC_FIGURE_LOOK = {"fc_lw": 2.0, "fc_axw": 2.0, "fc_fs": 16,
                   "fc_grid": False, "fc_height": 440, "fc_wfull": True}
 
 
+def igor_profile_info(item):
+    """Recorded values only. Do not substitute analysis defaults for missing notes."""
+    nd = item.get("note_dict") or {}
+    def note(*keys):
+        return ai.note_lookup(nd, keys) if ai else None
+    def fmt(v, unit=""):
+        return f"{v:.7g}{unit}" if v is not None else "—"
+    k = ai.note_calibration(nd)[0] if ai else item.get("k")
+    values,raw=ibw_fields21(nd)
+    if "acquired21" in item:
+        values,raw=item["acquired21"],item["sources21"]
+    fields={"Points/line":fmt(values.get("Points/line")), "Lines":fmt(values.get("Lines")),
+            "Scan rate":fmt(values.get("Scan rate (Hz)")," Hz"), "Setpoint":values.get("Setpoint","—"),
+            "k":fmt(k," N/m"), "Defl InvOLS":fmt(values.get("Defl InvOLS (nm/V)")," nm/V")}
+    fields.update({"Source · "+key:value for key,value in raw.items()})
+    metadata = item.get("meta") or {}
+    for label, val in (("Igor wave",metadata.get("wave_name")),("Date",note("Date")),
+                       ("Time",note("Time")),("Mode",note("ImagingMode","Imaging Mode","Mode")),
+                       ("Scan size",note("ScanSize","Scan Size"))):
+        if val is not None and str(val).strip():
+            fields[label] = str(val).strip()
+    return fields
+
+
+def igor_profile_panel(meta):
+    info = meta.get("igor_profile")
+    name = str(meta.get("file") or "")
+    if not info and not name.lower().endswith(".ibw"):
+        return
+    st.write(" · ".join(str(v) for v in (name, meta.get("source_cell"), meta.get("channel")) if v))
+    if meta.get("source_cell") and st.session_state.get("db_cell") and str(meta["source_cell"])!=str(st.session_state["db_cell"]):
+        st.warning(f"This profile comes from {meta['source_cell']}. The selected save destination is {st.session_state['db_cell']}.")
+    if not info:
+        st.caption("No Igor acquisition notes in this older save. Open the original IBW to read them.")
+        return
+    st.dataframe(pd.DataFrame([dict(list(info.items())[:6])]), hide_index=True, **STRETCH)
+    with st.expander("Igor acquisition details"):
+        st.caption("A dash means the file did not report a value. A bare setpoint has no explicit unit.")
+        st.dataframe(pd.DataFrame(list(info.items()),columns=["Igor field","Recorded value"]),
+                     hide_index=True, **STRETCH)
+        used = [f"{label} {meta[key]:.7g} {unit}" for key,label,unit in
+                (("k","k","N/m"),("invols","InvOLS","nm/V"),("profile_rate","Line rate","Hz"))
+                if isinstance(meta.get(key),(int,float))]
+        if used:
+            st.caption("Profile settings · " + " · ".join(used))
+
+
+def ibw_fields21(nd):
+    """Only recorded metadata. Preserve the source keys and original values."""
+    import re
+    def clean(x):
+        return re.sub(r"[^a-z0-9]", "", str(x).lower())
+    values = {}
+    for k,v in (nd or {}).items():
+        key = clean(re.split(r"[\[(]",str(k))[0])
+        values.setdefault(key,[]).append((str(k),str(v).strip()))
+    out, raw = {}, {}
+    def get(label, aliases, mode):
+        for alias in aliases.split():
+            for k,v in values.get(clean(alias),[]):
+                match = re.match(r"\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*)",v)
+                if not match:
+                    continue
+                num = float(match[1])
+                if not np.isfinite(num):
+                    continue
+                suffix = re.search(r"[\[(]([^\])]+)",k)
+                unit = (match[2] or (suffix[1] if suffix else "")).strip()
+                u = unit.lower().replace("µ","u").replace("μ","u").replace(" ","").replace("per","/")
+                if mode=="iv":
+                    factors={"m/v":1e9,"mm/v":1e6,"um/v":1e3,"nm/v":1,"pm/v":.001,
+                             "m/volt":1e9,"nm/volt":1,"nmv^-1":1,"mv^-1":1e9}
+                    if not u and clean(k).endswith("nmperv"):
+                        u="nm/v"
+                    if num<=0 or (u and u not in factors):
+                        continue
+                    num *= factors.get(u,1e9 if num<.001 else 1.)
+                elif mode=="hz":
+                    factors={"":1,"hz":1,"khz":1000,"lines/s":1,"line/s":1,"lines/sec":1,"1/s":1}
+                    if num<=0 or u not in factors:
+                        continue
+                    num *= factors[u]
+                elif mode=="count":
+                    if num<=0 or not num.is_integer():
+                        continue
+                    num=int(num)
+                elif mode=="sp":
+                    unit=unit or next((unit for end,unit in (("volts","V"),("newtons","N"),("meters","m"))
+                                       if clean(k).endswith(end)),"")
+                    num=f"{num:.9g} {unit}".strip()
+                out[label]=num
+                raw[label]=f"{k} = {v}"
+                return
+    get("Defl InvOLS (nm/V)","DeflInvOLS DeflectionInvOLS DeflInvOLSnmPerV InvOLS InverseOpticalLeverSensitivity","iv")
+    get("Points/line","ScanPoints PointsPerLine ScanPointsPerLine PixelsPerLine SamplesPerLine ScanPixels FastScanPoints PointsLines Points","count")
+    get("Lines","ScanLines LinesPerImage NumberOfLines NumLines SlowScanLines Lines","count")
+    for k,v in values.get("pointslines",[]):
+        m=re.fullmatch(r"(\d+)\s*[/xX×,]\s*(\d+)",v)
+        if m and int(m[2]) and "Lines" not in out:
+            out["Lines"]=int(m[2])
+            raw["Lines"]=f"{k} = {v}"
+    get("Scan rate (Hz)","ScanRate ScanRateHz LineRate LineRateHz ScanSpeedHz FastScanRate","hz")
+    get("Setpoint","DeflectionSetpointVolts DeflSetpointVolts SetpointVolts DeflectionSetpoint DeflSetpoint DeflectionSetpointNewtons DeflectionSetpointMeters Setpoint ContactSetpoint","sp")
+    return out,raw
+
+
+def prepare_ibw21(item):
+    fields,raw=ibw_fields21(item.get("note_dict"))
+    item["acquired21"]=fields
+    item["sources21"]=raw
+    nd=dict(item.get("note_dict") or {})
+    if "Defl InvOLS (nm/V)" in fields:
+        nd={k:v for k,v in nd.items() if str(k).lower()!="invols"}
+        nd["InvOLS"]=fields["Defl InvOLS (nm/V)"]
+    if "Scan rate (Hz)" in fields:
+        item.setdefault("guess",{})["scan_hz"]=fields["Scan rate (Hz)"]
+    item["note_dict"]=nd
+    return item
+
+
+def index_ibw21(results,fields):
+    results.update({"IBW "+key:value for key,value in (fields or {}).items()})
+
+
 @st.cache_data(max_entries=6, show_spinner=False)
 def fc_read(data, name):
-    return fcv.read_force_file(data, name)
+    item=fcv.read_force_file(data,name)
+    if item.get("kind")=="ibw":
+        item["note_dict"]=item.get("note") or {}
+        prepare_ibw21(item)
+        item["invols"]=item["acquired21"].get("Defl InvOLS (nm/V)")
+    return item
 
 
 def fc_unit_guess(name, values):
@@ -35556,6 +35685,10 @@ def fc_signal(item):
         file=item["name"], k=k_used, k_from=came(k_used, item.get("k")),
         invols=iv_used, invols_from=came(iv_used, item.get("invols")),
         y_unit=fc_force_unit(ylab) or bta_unit(ylab), channel=str(ch))
+    if item.get("kind")=="ibw":
+        s["_fc_meta"].update(igor_profile=igor_profile_info(item),acquired21=item["acquired21"])
+    if unit=="V":
+        s["_fc_meta"]["force_setting21"]=iv_used
     return t, y, ylab, stem
 
 
@@ -37529,6 +37662,8 @@ def force_curve_tab():
         st.error(f"Could not read {file_name}: {exc}")
         return
     fc_reset(f"{file_name}:{len(data)}")
+    if item.get("kind")=="ibw":
+        igor_profile_panel({"file":file_name,"igor_profile":igor_profile_info(item)})
     signal = fc_signal(item)
     if signal is None:
         return
@@ -37576,6 +37711,11 @@ def fc_db_package(file_name, data, name, notes):
     if made.get("table") is not None:
         files["curve.csv"] = made["table"].to_csv(index=False)
     results = {str(a): str(b) for a, b in made.get("lines") or []}
+    meta=s.get("_fc_meta") or {}
+    if meta.get("file")==file_name:
+        index_ibw21(results,meta.get("acquired21"))
+        if meta.get("force_setting21"):
+            results["Saved InvOLS (nm/V)"]=meta["force_setting21"]
     settings = db_snapshot(("fc_",), FC_DB_SKIP)
     if s.get("_fc_lines"):
         settings["_fc_lines"] = db_plain(s["_fc_lines"])
@@ -38314,7 +38454,7 @@ AI_IMAGE_SCALES = {"as stored": (1.0, ""), "m → nm": (1e9, "nm"),
 @st.cache_data(show_spinner=False, max_entries=24)
 def ai_load(data, name):
     """An uploaded .ibw, read once per file."""
-    return ai.load_ibw_bytes(data, name)
+    return prepare_ibw21(ai.load_ibw_bytes(data, name))
 
 
 def ai_choice(key, options, default):
@@ -38712,6 +38852,7 @@ def ai_db_package(file_name, tables, name, notes):
         files["statistics.csv"] = pd.DataFrame(stats).to_csv(index=False)
     results = {"k (N/m)": s.get("ai_k"), "InvOLS (nm/V)": s.get("ai_invols"),
                "Line rate (Hz)": s.get("ai_rate")}
+    index_ibw21(results,ai_load(raw,file_name).get("acquired21"))
     record = {"file": file_name, "raw": rel, "plots": plots,
               "results": results, "source": "AFM output analysis",
               "settings": db_snapshot(("ai_",), AI_DB_SKIP)}
@@ -38761,63 +38902,6 @@ def ai_use_note(nd):
         s["ai_invols"] = float(min(max(iv_n, 0.001), 100000.0))
     if sp_n is not None:
         s["ai_sp"] = float(min(max(sp_n, -1000.0), 1000.0))
-
-
-def igor_profile_info(item):
-    """Recorded values only. Do not substitute analysis defaults for missing notes."""
-    nd = item.get("note_dict") or {}
-    def note(*keys):
-        return ai.note_lookup(nd, keys)
-    def number(*keys):
-        v = ai.first_float(note(*keys))
-        return v if v is not None and np.isfinite(v) else None
-    def fmt(v, unit=""):
-        return f"{v:.7g}{unit}" if v is not None else "—"
-    k, inv, _ = ai.note_calibration(nd)
-    points = number("ScanPoints","PointsLines","Points","Points per line","Pixels per line","Samples per line")
-    lines = number("ScanLines","Scan Lines","Lines")
-    rate = number("ScanRate","Scan Rate","LineRate","Line Rate")
-    sp = "—"
-    for key,unit in (("DeflectionSetpointVolts"," V"),("SetpointVolts"," V"),
-                     ("DeflectionSetpointNewtons"," N"),("DeflectionSetpointMeters"," m"),
-                     ("DeflectionSetpoint",""),("Setpoint",""),("Set Point","")):
-        v = number(key)
-        if v is not None:
-            sp = fmt(v,unit) if unit else str(note(key)).strip()
-            break
-    fields = {"Points/line":fmt(points), "Lines":fmt(lines),
-              "Scan rate":fmt(rate," Hz"), "Setpoint":sp,
-              "k":fmt(k," N/m"), "Defl InvOLS":fmt(inv," nm/V")}
-    metadata = item.get("meta") or {}
-    for label, val in (("Igor wave",metadata.get("wave_name")),("Date",note("Date")),
-                       ("Time",note("Time")),("Mode",note("ImagingMode","Imaging Mode","Mode")),
-                       ("Scan size",note("ScanSize","Scan Size"))):
-        if val is not None and str(val).strip():
-            fields[label] = str(val).strip()
-    return fields
-
-
-def igor_profile_panel(meta):
-    info = meta.get("igor_profile")
-    name = str(meta.get("file") or "")
-    if not info and not name.lower().endswith(".ibw"):
-        return
-    st.write(" · ".join(str(v) for v in (name, meta.get("source_cell"), meta.get("channel")) if v))
-    if meta.get("source_cell") and st.session_state.get("db_cell") and str(meta["source_cell"])!=str(st.session_state["db_cell"]):
-        st.warning(f"This profile comes from {meta['source_cell']}. The selected save destination is {st.session_state['db_cell']}.")
-    if not info:
-        st.caption("No Igor acquisition notes in this older save. Open the original IBW to read them.")
-        return
-    st.dataframe(pd.DataFrame([dict(list(info.items())[:6])]), hide_index=True, **STRETCH)
-    with st.expander("Igor acquisition details"):
-        st.caption("A dash means the file did not report a value. A bare setpoint has no explicit unit.")
-        st.dataframe(pd.DataFrame(list(info.items()),columns=["Igor field","Recorded value"]),
-                     hide_index=True, **STRETCH)
-        used = [f"{label} {meta[key]:.7g} {unit}" for key,label,unit in
-                (("k","k","N/m"),("invols","InvOLS","nm/V"),("profile_rate","Line rate","Hz"))
-                if isinstance(meta.get(key),(int,float))]
-        if used:
-            st.caption("Profile settings · " + " · ".join(used))
 
 
 def ai_cal_meta(name, nd):
@@ -39090,7 +39174,7 @@ def ai_panel():
                force_unit="nN", file_unit=meta.get("data_units", ""))
     want = st.session_state.get("ai_funit", AI_FORCE_SHOW[0])
     cal_meta = ai_cal_meta(name, nd)
-    cal_meta.update(igor_profile=igor_profile_info(item),profile_rate=timing.get("rate"))
+    cal_meta.update(igor_profile=igor_profile_info(item),acquired21=item.get("acquired21",{}),profile_rate=timing.get("rate"))
     source_cell=st.session_state.get("_ai_origins19",{}).get(selected,(name,""))[1]
     if source_cell:
         cal_meta["source_cell"] = source_cell
@@ -42795,7 +42879,7 @@ def bt_ibw_read(data, name):
     stores it with the note's k (µN), and the Z channel beside it (nm) when
     there is one.
     """
-    item = ai.load_ibw_bytes(data, name)
+    item = prepare_ibw21(ai.load_ibw_bytes(data, name))
     arr, meta, nd = item["arr"], item["meta"], item["note_dict"]
     out = {"name": name, "stem": re.sub(r"\.[A-Za-z0-9]+$", "", name),
            "taken": ai.taken_at(nd), "frame": None, "meta": None,
@@ -42848,7 +42932,7 @@ def bt_ibw_read(data, name):
         invols_from="the file's note" if iv_n else "the AFM output tab's "
         "default", y_unit="µN",
         channel=defl + (f" / {zname}" if "Z piezo (nm)" in frame else ""))
-    out["meta"].update(igor_profile=igor_profile_info(item),profile_rate=timing["rate"])
+    out["meta"].update(igor_profile=igor_profile_info(item),acquired21=item.get("acquired21",{}),profile_rate=timing["rate"])
     out["said"] = (f"{timing['rate']:g} lines/s, {frame['Time (s)'].iloc[-1]:.0f}"
                    f" s" if len(frame) else "empty")
     return out
@@ -46649,6 +46733,9 @@ def bt_db_package(sid, got, name, notes=""):
     text, _tsv = bt_report(sid, got)
     # the file's name kept in meta, so it is still known when reopened
     meta = dict(got["meta"])
+    index_ibw21(results,meta.get("acquired21"))
+    if meta.get("force_setting21"):
+        results["Saved InvOLS (nm/V)"]=meta["force_setting21"]
     if file and not meta.get("file"):
         meta["file"] = file
     tag = str(sets.get("tag") or "").strip()
@@ -56614,7 +56701,19 @@ def cell_source_text(value):
 
 def cell_file_inventory(files, rows, tags, metadata):
     sources = set()
-    for row in rows:
+    saved={}
+    for row in sorted(rows,key=lambda r:cell_source_text(r.get("saved_at"))):
+        filename=cell_source_text(row.get("file")).replace(chr(92),"/").rsplit("/",1)[-1].casefold()
+        if filename:
+            rec=saved.setdefault(filename,{})
+            for key in ("Defl InvOLS (nm/V)","Points/line","Lines","Scan rate (Hz)","Setpoint"):
+                val=cell_source_text(row.get("IBW "+key))
+                if val:
+                    rec[key]=val if key=="Setpoint" else pd.to_numeric(val,errors="coerce")
+            val=cell_source_text(row.get("Saved InvOLS (nm/V)")) or cell_source_text(row.get("InvOLS (nm/V)"))
+            if val:
+                rec["Saved InvOLS (nm/V)"]=pd.to_numeric(val,errors="coerce")
+                rec["Saved setting source"]=" · ".join(filter(None,[cell_source_text(row.get(k)) for k in ("kind","name","saved_at")]))
         for field in ("file", "video_source_name", "source"):
             name = cell_source_text(row.get(field)).replace("\\", "/").rsplit("/", 1)[-1]
             if name:
@@ -56623,7 +56722,12 @@ def cell_file_inventory(files, rows, tags, metadata):
     for f in files:
         name = f["name"]
         kind = os.path.splitext(name)[1].lstrip(".").upper() or "File"
-        info = dict(metadata.get(name, {}))
+        info = dict(saved.get(name.casefold(),{}))
+        if name in metadata:
+            info={k:v for k,v in info.items() if k.startswith("Saved ")}
+            info.update(metadata[name])
+        elif any(k.startswith("IBW ") or k=="Defl InvOLS (nm/V)" or k=="Points/line" or k=="Scan rate (Hz)" or k in ("Setpoint","Lines") for k in info):
+            info["Igor sources"]="Saved IBW metadata"
         detail = info.pop("kind", kind)
         if tags.get(name):
             detail += " · " + str(tags[name])
@@ -56631,8 +56735,8 @@ def cell_file_inventory(files, rows, tags, metadata):
             detail += f" · {f['size']/1e6:.2f} MB"
         table.append({"File name": name, "File detail": detail,
             "Analyzed": "Yes" if name.casefold() in sources else "No",
-            **{k: info.get(k) for k in ("Defl InvOLS (nm/V)", "Points/line", "Lines",
-                                        "Scan rate (Hz)", "Setpoint")}})
+            **{k: info.get(k) for k in ("Defl InvOLS (nm/V)", "Saved InvOLS (nm/V)", "Points/line",
+                    "Lines", "Scan rate (Hz)", "Setpoint", "Saved setting source", "Igor sources")}})
     return pd.DataFrame(table)
 
 
@@ -56641,64 +56745,173 @@ def cell_ibw_info(data, name):
     ibw = af.load_ibw_bytes(data, name)
     arr, note = ibw["arr"], ibw["note_dict"]
     kind = af.classify_ibw(arr, note, ibw["meta"].get("channel_labels"))[0]
-    if kind == af.FILE_KINDS[2]:
-        return {"kind": kind, "Defl InvOLS (nm/V)": af.note_calibration(note)[1]}
-    shape = list(arr.shape)
-    if len(shape) == 3:
-        shape.pop(af.guess_channel_axis(arr))
-    def read(*keys):
-        return af.first_float(af.note_lookup(note, keys))
-    points = read("ScanPoints", "PointsLines", "Points", "Points per line", "Pixels per line")
-    lines = read("ScanLines", "Lines", "Scan Lines")
-    rate = read("ScanRate", "Scan Rate", "LineRate", "Line Rate")
-    setpoint = None
-    for key, unit in (("DeflectionSetpointVolts","V"), ("SetpointVolts","V"),
-                      ("DeflectionSetpointNewtons","N"), ("DeflectionSetpointMeters","m"),
-                      ("Setpoint",""), ("DeflectionSetpoint","")):
-        raw = af.note_lookup(note, (key,))
-        if af.first_float(raw) is not None:
-            setpoint = f"{af.first_float(raw):.6g} {unit}" if unit else str(raw).strip()
-            break
-    return {"kind": "Force–time image" if kind == af.FILE_KINDS[0] else kind,
-            "Points/line": int(points or ibw["guess"].get("nx") or shape[0]),
-            "Lines": int(lines or ibw["guess"].get("ny") or shape[1]),
-            "Scan rate (Hz)": rate, "Setpoint": setpoint}
+    fields,raw=ibw_fields21(note)
+    fields["kind"]="Force–time image" if kind==af.FILE_KINDS[0] else kind
+    if kind!=af.FILE_KINDS[2] and arr.ndim in (2,3):
+        shape=list(arr.shape)
+        if len(shape)==3:
+            shape.pop(af.guess_channel_axis(arr))
+        for label,n in zip(("Points/line","Lines"),shape):
+            if label not in fields:
+                fields[label]=int(n)
+                raw[label]=label+" from wave shape"
+    fields["Igor sources"]=" · ".join(dict.fromkeys(raw.values()))
+    return fields
+
+
+def cell_details_read22(store,cell):
+    import json
+    try:
+        raw=store.cell_file(cell,"afm_details_v1.json",folder="")
+    except Exception as exc:
+        from onedrive_store import _missing
+        if _missing(exc) or isinstance(exc,FileNotFoundError):
+            return {"version":1,"files":{},"settings":{}}
+        raise
+    data=json.loads(raw)
+    if (data.get("version")!=1 or not isinstance(data.get("settings"),dict)
+            or not isinstance(data.get("files"),dict)
+            or any(not isinstance(r,dict) or not isinstance(r.get("fields"),dict)
+                   for r in data["files"].values())):
+        raise ValueError("Unsupported AFM details format")
+    return data
 
 
 def cell_raw_table(cell, files, rows, tags):
-    cache = st.session_state.setdefault("_cell_ibw_info", {})
-    stamp = cells_stamp()
-    for old in list(cache):
-        if old[-1] != stamp or (len(cache)>512 and old[0]!=cell):
-            cache.pop(old,None)
-    def key(f):
-        return (cell, f["name"], f.get("size"), stamp)
-    waves = [f for f in files if f["name"].lower().endswith(".ibw")]
-    pending = [f for f in waves if key(f) not in cache]
-    if waves:
-        a,b = st.columns([3,1])
-        if b.button("Refresh details", key=f"refresh_ibw_{cell}", **STRETCH):
-            for f in waves:
-                cache.pop(key(f), None)
-            pending = waves
-        if pending and a.button(f"Read IBW details · {min(8,len(pending))} of {len(pending)} remaining",
-                               key=f"read_ibw_{cell}"):
-            progress = st.empty()
-            for f in pending[:8]:
-                progress.caption("Reading " + f["name"])
+    import json
+    store=cell_store()
+    waves=[f for f in files if f["name"].lower().endswith(".ibw")]
+    enriched=[dict(r) for r in rows]
+    old={}
+    for row in enriched:
+        kind,item=(cell_source_text(row.get(k)) for k in ("kind","item_id"))
+        if kind in ("force","afm") and item and not any(cell_source_text(row.get(k)) for k in
+                ("Saved InvOLS (nm/V)","InvOLS (nm/V)","IBW Defl InvOLS (nm/V)")):
+            key=json.dumps([kind,item,cell_source_text(row.get("saved_at"))])
+            old[key]=(kind,item,row)
+    def identity(f):
+        return [str(f.get(k) or "") for k in ("size","id","eTag","lastModifiedDateTime")]
+    state=st.session_state
+    cache=state.setdefault("_afm22_cache",{})
+    dirty=state.setdefault("_afm22_pending",{})
+    delta=dirty.setdefault(cell,{"files":{},"settings":{}})
+    if msg:=state.pop(("_afm22_notice_"+cell),None):
+        st.success(msg)
+    def available(doc):
+        return {f["name"]:doc["files"][f["name"]]["fields"] for f in waves
+                if doc["files"].get(f["name"],{}).get("identity")==identity(f)}
+    errors=[]
+    load_error=False
+    if waves or old:
+        if cell not in cache:
+            try:
+                cache[cell]=cell_details_read22(store,cell)
+                while len(cache)>32:
+                    cache.pop(next(iter(cache)))
+            except Exception:
+                load_error=True
+                st.warning("Saved AFM details could not be read. Existing records are protected.")
+                if st.button("Retry loading details",key=f"retry_load22_{cell}"):
+                    st.rerun()
+    doc=cache.get(cell,{"files":{},"settings":{}})
+    meta=available(doc)
+    pending=[f for f in waves if f["name"] not in meta]
+    missing=[key for key in old if key not in doc["settings"]]
+    batch=[]
+    legacy=[]
+    save=False
+    if not load_error and (waves or old or any(delta.values())):
+        if waves:
+            st.caption(f"{len(meta)} of {len(waves)} IBW files have saved details. Only the small details file loads when you reopen the cell.")
+        if any(delta.values()):
+            st.warning("The new details are visible in this session only. Retry saving before closing the app.")
+            save=st.button("Retry saving details",key=f"retry_save22_{cell}")
+        else:
+            if pending and st.button(f"Read and save IBW details · {min(8,len(pending))} of {len(pending)} remaining",
+                                     key=f"read_ibw_{cell}",type="primary"):
+                batch=pending[:8]
+            if missing and st.button(f"Read and save older Force settings · {min(8,len(missing))} of {len(missing)}",
+                                     key=f"ibw21_old_{cell}"):
+                legacy=missing[:8]
+            with st.expander("Update saved details"):
+                st.caption("If a file was replaced under the same name and size, select it here to read its current values.")
+                picked=st.multiselect("IBW files to read again",[f["name"] for f in waves],
+                                      max_selections=8,key=f"pick22_{cell}")
+                if st.button("Re-read and save selected files",disabled=not picked,key=f"again22_{cell}"):
+                    batch=[f for f in waves if f["name"] in picked]
+                if st.button("Reload saved details from OneDrive",key=f"reload22_{cell}"):
+                    cache.pop(cell,None)
+                    st.rerun()
+        if batch or legacy:
+            progress=st.empty()
+            for f in batch:
+                name=f["name"]
+                progress.caption("Reading "+name)
                 try:
-                    data = cell_store().cell_file(cell, f["name"])
-                    cache[key(f)] = cell_ibw_info(data, f["name"])
-                    del data
-                except Exception as exc:
-                    st.warning(f"Could not read {f['name']}. Retry later. {str(exc)[:140]}")
-                    break
+                    fields=cell_ibw_info(store.cell_file(cell,name),name)
+                    delta["files"][name]={"identity":identity(f),"fields":fields}
+                except Exception:
+                    errors.append(name)
+            for key in legacy:
+                kind,item,row=old[key]
+                progress.caption("Reading "+item)
+                try:
+                    record=store.load_item(cell,kind,item)
+                    if not record:
+                        raise ValueError("Missing saved record")
+                    settings=record.get("settings") or {}
+                    val=settings.get("fc_invols" if kind=="force" else "ai_invols")
+                    delta["settings"][key]=float(val) if val and np.isfinite(float(val)) and float(val)>0 else None
+                except Exception:
+                    errors.append(item)
             progress.empty()
-            if all(key(f) in cache for f in pending[:8]):
-                st.rerun()
-    meta = {f["name"]:cache[key(f)] for f in waves if key(f) in cache}
-    st.dataframe(cell_file_inventory(files, rows, tags, meta), hide_index=True,
-                 height=min(395, 40+36*len(files)), **STRETCH)
+            save=any(delta.values())
+        if save:
+            try:
+                combined=cell_details_read22(store,cell)
+                for section in ("files","settings"):
+                    combined[section].update(delta[section])
+                payload=json.dumps(combined,ensure_ascii=False,allow_nan=False,default=lambda v:v.item())
+                store.upload(store.cell_folder(cell),"afm_details_v1.json",payload)
+            except Exception:
+                st.warning("Could not save AFM details to OneDrive. Your readings are kept here for retry.")
+                if batch or legacy:
+                    st.rerun()
+            else:
+                cache[cell]=doc=combined
+                dirty.pop(cell,None)
+                delta={"files":{},"settings":{}}
+                msg="AFM details saved to this cell."
+                if not errors:
+                    state["_afm22_notice_"+cell]=msg
+                    st.rerun()
+                st.success(msg)
+        if errors:
+            st.warning("Could not read " + ", ".join(errors) + ". Previously saved values were kept.")
+    meta=available(doc)
+    meta.update(available(delta))
+    for key,(_,_,row) in old.items():
+        val=delta["settings"].get(key,doc["settings"].get(key))
+        if val:
+            row["Saved InvOLS (nm/V)"]=val
+    saved_rows=[]
+    for row in enriched:
+        setting=cell_source_text(row.get("Saved InvOLS (nm/V)")) or cell_source_text(row.get("InvOLS (nm/V)"))
+        if setting:
+            saved_rows.append({"File":cell_source_text(row.get("file")),
+                "Analysis":cell_source_text(row.get("name")), "Tab":cell_source_text(row.get("kind")),
+                "Saved":cell_source_text(row.get("saved_at")), "Saved InvOLS (nm/V)":setting,
+                "Recorded InvOLS (nm/V)":cell_source_text(row.get("IBW Defl InvOLS (nm/V)"))})
+    inventory=cell_file_inventory(files,enriched,tags,meta)
+    if files:
+        st.dataframe(inventory, hide_index=True,height=min(395, 40+36*len(files)), **STRETCH)
+    if files:
+        st.download_button("Download AFM details",inventory.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="AFM_details.csv",mime="text/csv",key=f"ibw21_csv_{cell}")
+    if saved_rows:
+        with st.expander("InvOLS history by saved analysis"):
+            st.dataframe(pd.DataFrame(saved_rows).sort_values("Saved",ascending=False),hide_index=True,**STRETCH)
+    st.caption("Defl InvOLS comes from Igor. Saved InvOLS shows the latest available analysis setting, which may be a default or manual entry. A bare setpoint has no reported unit.")
     st.caption("Yes means a saved analysis or plot references this filename in this cell. "
                "Opening a file alone does not count. Older saves without a source may show No. "
                "Blank fields are unread, unavailable or do not apply.")
@@ -57202,7 +57415,7 @@ def cells_files_panel(cell, files, rows):
         st.caption("None yet: the recordings themselves (AFM .ibw, CSV…), "
                    "added below.")
     tags = cells_tags(cell)
-    if files:
+    if files or any(cell_source_text(r.get("kind")) in ("force","afm") for r in rows):
         cell_raw_table(cell, files, rows, tags)
     with st.expander("Open, tag or manage files", expanded=not files):
         cells_move_files_box(cell, [dict(f, folder="Files") for f in files], "raw")
