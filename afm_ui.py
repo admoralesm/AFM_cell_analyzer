@@ -56777,6 +56777,37 @@ def cell_details_read22(store,cell):
     return data
 
 
+def details_index23(rows, cell):
+    """Merge independently saved batches, keeping the latest value per file."""
+    import json
+    combined={"files":{},"settings":{}}
+    for row in sorted(rows,key=lambda r:cell_source_text(r.get("saved_at"))):
+        if str(row.get("cell"))!=str(cell) or row.get("kind")!="data":
+            continue
+        payload=cell_source_text(row.get("afm_details_v23"))
+        if not payload:
+            continue
+        try:
+            batch=json.loads(payload)
+            if not isinstance(batch["settings"],dict) or not isinstance(batch["files"],dict) or any(
+                not isinstance(v.get("fields"),dict) or not isinstance(v.get("identity"),list)
+                for v in batch["files"].values()):
+                raise ValueError("Invalid batch")
+            for part in combined:
+                combined[part].update(batch[part])
+        except (KeyError,TypeError,ValueError,AttributeError):
+            st.warning("A saved details entry could not be read. Re-read the affected file to add a new entry.")
+    return combined
+
+
+def save_details23(cell,delta):
+    import json,uuid
+    payload=json.dumps(delta,ensure_ascii=False,allow_nan=False,default=lambda v:v.item(),separators=(",",":"))
+    record={"source":"Igor acquisition metadata","results":{"afm_details_v23":payload}}
+    db_save_item("data",lambda *_:(record,{}),cell,"AFM file details","",
+                 str(st.session_state.get("db_analyst") or ""),item_id="AFM details "+uuid.uuid4().hex)
+
+
 def cell_raw_table(cell, files, rows, tags):
     import json
     store=cell_store()
@@ -56801,30 +56832,29 @@ def cell_raw_table(cell, files, rows, tags):
         return {f["name"]:doc["files"][f["name"]]["fields"] for f in waves
                 if doc["files"].get(f["name"],{}).get("identity")==identity(f)}
     errors=[]
-    load_error=False
-    if waves or old:
+    doc=details_index23(rows,cell)
+    if (len(available(doc))<len(waves) or any(key not in doc["settings"] for key in old)):
         if cell not in cache:
             try:
                 cache[cell]=cell_details_read22(store,cell)
                 while len(cache)>32:
                     cache.pop(next(iter(cache)))
             except Exception:
-                load_error=True
-                st.warning("Saved AFM details could not be read. Existing records are protected.")
-                if st.button("Retry loading details",key=f"retry_load22_{cell}"):
-                    st.rerun()
-    doc=cache.get(cell,{"files":{},"settings":{}})
+                st.caption("Older v22 details unavailable. You can still read and save new details.")
+        if cell in cache:
+            for section in doc:
+                doc[section]={**cache[cell][section],**doc[section]}
     meta=available(doc)
     pending=[f for f in waves if f["name"] not in meta]
     missing=[key for key in old if key not in doc["settings"]]
     batch=[]
     legacy=[]
     save=False
-    if not load_error and (waves or old or any(delta.values())):
+    if waves or old or any(delta.values()):
         if waves:
-            st.caption(f"{len(meta)} of {len(waves)} IBW files have saved details. Only the small details file loads when you reopen the cell.")
+            st.caption(f"{len(meta)} of {len(waves)} IBW files have saved details. Saved values appear automatically when you reopen this cell.")
         if any(delta.values()):
-            st.warning("The new details are visible in this session only. Retry saving before closing the app.")
+            st.warning(state.get("_details_error23_"+cell,"These readings have not been saved yet."))
             save=st.button("Retry saving details",key=f"retry_save22_{cell}")
         else:
             if pending and st.button(f"Read and save IBW details · {min(8,len(pending))} of {len(pending)} remaining",
@@ -56841,6 +56871,7 @@ def cell_raw_table(cell, files, rows, tags):
                     batch=[f for f in waves if f["name"] in picked]
                 if st.button("Reload saved details from OneDrive",key=f"reload22_{cell}"):
                     cache.pop(cell,None)
+                    db_items(refresh=True)
                     st.rerun()
         if batch or legacy:
             progress=st.empty()
@@ -56868,17 +56899,23 @@ def cell_raw_table(cell, files, rows, tags):
             save=any(delta.values())
         if save:
             try:
-                combined=cell_details_read22(store,cell)
-                for section in ("files","settings"):
-                    combined[section].update(delta[section])
-                payload=json.dumps(combined,ensure_ascii=False,allow_nan=False,default=lambda v:v.item())
-                store.upload(store.cell_folder(cell),"afm_details_v1.json",payload)
-            except Exception:
-                st.warning("Could not save AFM details to OneDrive. Your readings are kept here for retry.")
-                if batch or legacy:
-                    st.rerun()
+                save_details23(cell,delta)
+            except Exception as exc:
+                reason=str(exc).lower()
+                if "administrator" in reason or "permission" in reason or "403" in reason:
+                    message="OneDrive denied this save. Check that the cell exists and the connection can save new results."
+                elif "429" in reason or "throttl" in reason:
+                    message="OneDrive is limiting requests. Retry after the cooldown."
+                elif "401" in reason or "token" in reason or "sign in" in reason:
+                    message="The OneDrive connection needs to be renewed before saving."
+                else:
+                    message="Could not save the new table entry ("+type(exc).__name__+"). Check the OneDrive connection."
+                state["_details_error23_"+cell]=message+" Unsaved readings are kept for retry."
+                st.rerun()
             else:
-                cache[cell]=doc=combined
+                for section in doc:
+                    doc[section].update(delta[section])
+                state.pop("_details_error23_"+cell,None)
                 dirty.pop(cell,None)
                 delta={"files":{},"settings":{}}
                 msg="AFM details saved to this cell."
@@ -56905,9 +56942,6 @@ def cell_raw_table(cell, files, rows, tags):
     inventory=cell_file_inventory(files,enriched,tags,meta)
     if files:
         st.dataframe(inventory, hide_index=True,height=min(395, 40+36*len(files)), **STRETCH)
-    if files:
-        st.download_button("Download AFM details",inventory.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="AFM_details.csv",mime="text/csv",key=f"ibw21_csv_{cell}")
     if saved_rows:
         with st.expander("InvOLS history by saved analysis"):
             st.dataframe(pd.DataFrame(saved_rows).sort_values("Saved",ascending=False),hide_index=True,**STRETCH)
@@ -57533,6 +57567,11 @@ def cells_one(store, items):
     mine = pd.DataFrame()
     if items is not None and not items.empty and "cell" in items:
         mine = items[items["cell"].astype(str) == cell]
+    details_rows=[]
+    if "afm_details_v23" in mine and "kind" in mine:
+        mask=mine["kind"].eq("data") & mine["afm_details_v23"].notna()
+        details_rows=mine.loc[mask].to_dict("records")
+        mine=mine.loc[~mask].drop(columns=["afm_details_v23"])
     card = db_card(cell)
     named = str(card.get("name") or "").strip()
     heading, edit = st.columns([4, 1], vertical_alignment="center")
@@ -57632,7 +57671,7 @@ def cells_one(store, items):
         if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
             classic_history_panel(cell,mine,f"cell_history_{cell}")
         with st.container(border=True):
-            cells_files_panel(cell, files, rows)
+            cells_files_panel(cell, files, rows+details_rows)
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
