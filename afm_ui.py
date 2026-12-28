@@ -11628,6 +11628,7 @@ def send_to_analysis(name, frame, source="the video", stats=None,
     sets[sid] = {"name": str(name), "frame": frame.copy(),
                  "source": str(source), "meta": dict(meta or {})}
     s["bt_pick"] = sid
+    s.pop("_bt_unplotted",None)
     s["_vq_sent_note"] = (f"Sent to Beat analysis as “{name}”. Open that "
                           "tab to see it.")
     s["_ai_sent_note"] = s["_vq_sent_note"]
@@ -13595,40 +13596,53 @@ class CellsUpload:
 
 
 def cells_files_to_beats(cell, names, open_tab=True):
-    """💓 Raw files of a cell read in Beat analysis, as if added there, the
-    cell the one saved in; the tab opened too unless something else is
-    being opened instead."""
+    """Open the requested cell/file pair, reusing its original signal and edits."""
     s = st.session_state
     store = cell_store()
-    # what is open there already is not opened twice
-    here = {str(v.get("name")) for v in (s.get("_bt_sets") or {}).values()}
-    here |= set(s.get("_bt_files") or {})
-    names = [n for n in (names or []) if n not in here
-             and re.sub(r"\.[A-Za-z0-9]+$", "", n) not in here]
-    if not names:
-        s["db_cell"] = str(cell)
-        s["_app_toast"] = "💓 Those files are open here already."
-        if open_tab:
-            app_open_tab("💓 Beat analysis")
-        return
+    cell = str(cell)
+    requested = list(dict.fromkeys(names or []))
+    files = s.get("_bt_files") or {}
+    sets = s.get("_bt_sets") or {}
     ups, failed = [], []
-    for name in names:
+    for name in requested:
+        if (cell,name) in files:
+            files[cell,name].pop("dismissed",None)
+            continue
+        if any(v.get("raw_source")== (cell,name) for v in sets.values()):
+            continue
         try:
             ups.append(CellsUpload(name, store.cell_file(cell, name)))
         except Exception as exc:
             failed.append(f"{name}: {exc}")
-    if not ups:
-        s["_cells_note"] = "⚠️ Could not read them: " + "; ".join(failed)
-        return
-    s["_cells_tobeats"] = ups
-    bt_add_upload("_cells_tobeats")
-    s.pop("_cells_tobeats", None)
-    s["db_cell"] = str(cell)
-    s["_app_toast"] = (f"💓 {len(ups)} file{'s' if len(ups) != 1 else ''} "
-                       f"of {cell} open here.")
+    if ups:
+        s["_cells_tobeats"] = ups
+        try:
+            bt_add_upload("_cells_tobeats", source_cell=cell)
+        finally:
+            s.pop("_cells_tobeats",None)
+    elif any((cell,n) in files and files[cell,n].get("sid") not in sets
+             and files[cell,n]["type"]==ai.FILE_KINDS[0] for n in requested):
+        bt_files_arrange()
+    files = s.get("_bt_files") or {}
+    sets = s.get("_bt_sets") or {}
+    targets = {v["raw_source"]:k for k,v in sets.items() if v.get("raw_source")}
+    chosen = next((targets[cell,n] for n in reversed(requested) if (cell,n) in targets),None)
     if failed:
-        s["_bt_note"] = "⚠️ Not read: " + "; ".join(failed)
+        s["_bt_note"] = "⚠️ Could not read " + "; ".join(failed) + " " + s.get("_bt_note","")
+    if chosen:
+        bt_activate(chosen)
+        s["_app_toast"] = "Opened " + bt_tab_name(sets[chosen])
+        s.pop("_bt_unplotted",None)
+    elif any((cell,n) in files for n in requested):
+        s["_bt_unplotted"] = (cell, next(n for n in reversed(requested) if (cell,n) in files))
+        s["_app_toast"] = "File loaded. Check its recording type."
+    else:
+        msg = s.get("_bt_note") or "No readable file selected."
+        s["_cells_note"] = s["_tab_open_note"] = msg
+        return
+    s["db_cell"] = cell
     if open_tab:
+        s["_app_rerun_all"] = True
         app_open_tab("💓 Beat analysis")
 
 
@@ -30870,6 +30884,57 @@ if st.session_state.get("_afm_pause_cloud"):
         st.session_state.pop("_afm_pause_cloud",None)
         st.session_state.pop("_od_tried",None)
         st.rerun()
+def afm_visit():
+    """Small session history. Never retain a frame, a plot or file bytes."""
+    s = st.session_state
+    tab = s.get("app_tab") or "🗂 Cells"
+    mode = (s.get("cells_mode") or s.get("_cells_mode_last") or "🗂 All cells") if tab == "🗂 Cells" else ""
+    sid = s.get("bt_pick") if tab == "💓 Beat analysis" else None
+    if sid not in (s.get("_bt_sets") or {}):
+        sid = None
+    if tab == "🔬 AFM output analysis":
+        sid = s.get("ai_file")
+    cell = str(s.get("db_cell") or "")
+    place = (tab, mode, cell, sid)
+    last = s.get("_afm_visit")
+    if last and last != place:
+        # A destination change on a single page is not another page.
+        if (last[:2] != place[:2] or last[3] != sid or
+                (mode == "🧫 One cell" and last[2] != cell)):
+            s["_afm_back_stack"] = (s.get("_afm_back_stack", []) + [last])[-60:]
+    s["_afm_visit"] = place
+
+
+def afm_go_back():
+    s = st.session_state
+    stack = s.get("_afm_back_stack", [])
+    while stack:
+        tab, mode, cell, sid = stack.pop()
+        if tab not in APP_TAB_LABELS or tab in APP_TAB_HIDDEN:
+            continue
+        if tab == "🔬 AFM output analysis" and sid:
+            if sid not in (s.get("_ai_db_files") or {}) and not any(u.name==sid for u in s.get("ai_files") or []):
+                continue
+        elif sid and sid not in (s.get("_bt_sets") or {}):
+            continue
+        elif tab=="💓 Beat analysis" and not sid and s.get("_bt_sets"):
+            continue
+        break
+    else:
+        tab, mode, cell, sid = "🗂 Cells", "🗂 All cells", s.get("db_cell",""), None
+    s["_afm_back_stack"] = stack
+    s.pop("_afm_pending_cell", None)
+    s.pop("_bt_unplotted",None)
+    s["db_cell"] = cell
+    if mode:
+        s["cells_mode"] = s["_cells_mode_last"] = mode
+    if sid:
+        s["ai_file" if tab=="🔬 AFM output analysis" else "bt_pick"] = sid
+    s["app_tab"] = tab
+    s["_app_group_follow"] = True
+    s["_afm_visit"] = (tab, mode, cell, sid)
+
+
 head_left, head_right = st.columns([4, 1])
 with head_left:
     st.markdown('<p class="app-title">🔬 Single cell compression tools</p>',
@@ -30881,6 +30946,8 @@ with head_left:
                    + " to GitHub, next to app.py, and reboot the app. The "
                    "tabs that use them are paused until then.", icon="🔄")
 with head_right:
+    st.button("← Back",key="afm_back19",on_click=afm_go_back,**STRETCH,
+              help="Return to the previous view, cell or open recording. With no history, go to All cells.")
     st.toggle("Compact layout", key="ui_compact", value=True
               if "ui_compact" not in st.session_state else None,
               help="Smaller text, tighter spacing and the full width of "
@@ -31123,6 +31190,8 @@ try:
 except TypeError:
     _APP_TABS = st.tabs(APP_TAB_LABELS)
     APP_TABS_TRACKED = False
+if st.session_state.get("app_tab") not in ("🗂 Cells","💓 Beat analysis"):
+    afm_visit()
 # each tab by its label, whatever its place in the bar
 (
     tab_beats, tab_motion, tab_afm, tab_stack, tab_series, tab_fm,
@@ -31238,6 +31307,8 @@ def app_fragment(func, key=None):
         # (its figures, what its 🗄 box would save) is left as it was.
         if label and str(s.get("app_tab") or "") not in ("", label):
             return None
+        if label and label not in ("🗂 Cells","💓 Beat analysis"):
+            afm_visit()
         before = s.get("_fig_tab")
         if label:
             s["_fig_tab"] = label
@@ -38527,6 +38598,26 @@ AI_DB_SKIP = re.compile(
 
 def ai_close_saved():
     st.session_state.pop("_ai_db_files", None)
+    st.session_state.pop("_ai_origins19",None)
+
+
+def ai_open_source(name, cell, data):
+    s=st.session_state
+    cell=str(cell or "")
+    key=f"{name} · {cell}" if cell else f"{name} · Saved"
+    s.setdefault("_ai_db_files",{})[key]=data
+    s.setdefault("_ai_origins19",{})[key]=(name,cell)
+    s["ai_file"]=key
+    s.pop("_ai_for",None)
+    return key
+
+
+def ai_select_cell():
+    s=st.session_state
+    _,cell=s.get("_ai_origins19",{}).get(s.get("ai_file"),("", ""))
+    if cell and s.get("db_cell")!=cell:
+        s["db_cell"]=cell
+        db_cell_everywhere()
 
 
 def ai_files_panel():
@@ -38556,12 +38647,13 @@ def ai_files_panel():
     def step(n):
         i = names.index(st.session_state.get("ai_file", names[0]))
         st.session_state["ai_file"] = names[(i + n) % len(names)]
+        ai_select_cell()
 
     f1, f2, f3 = st.columns([1, 8, 1])
     f1.button("◀", key="ai_prev", on_click=step, args=(-1,), **STRETCH,
               disabled=len(names) < 2)
     with f2:
-        st.selectbox("File", names, key="ai_file",
+        st.selectbox("File", names, key="ai_file", on_change=ai_select_cell,
                      label_visibility="collapsed")
     f3.button("▶", key="ai_next", on_click=step, args=(1,), **STRETCH,
               disabled=len(names) < 2)
@@ -38569,7 +38661,8 @@ def ai_files_panel():
     data = (uploaded[chosen].getvalue() if chosen in uploaded
             else saved[chosen])
     try:
-        item = ai_load(data, chosen)
+        filename = s.get("_ai_origins19",{}).get(chosen,(chosen,""))[0]
+        item = ai_load(data, filename)
     except ImportError:
         st.error("Reading .ibw files needs the **igor2** package. Add the "
                  "line `igor2` to requirements.txt and reboot the app.",
@@ -38578,12 +38671,15 @@ def ai_files_panel():
     except Exception as exc:
         st.error(f"Could not read {chosen}: {exc}", icon="🚫")
         return None
-    return chosen, item
+    return filename, item
 
 
 def ai_file_bytes(name):
     """The bytes of a file on the tab, uploaded or opened from a cell."""
     s = st.session_state
+    selected=s.get("ai_file")
+    if s.get("_ai_origins19",{}).get(selected,(None,""))[0]==name:
+        return (s.get("_ai_db_files") or {}).get(selected)
     for up in s.get("ai_files") or []:
         if up.name == name:
             return up.getvalue()
@@ -38621,13 +38717,13 @@ def ai_db_restore(record, fetch):
     uploads) and every setting as it was."""
     s = st.session_state
     name = record.get("file") or "saved.ibw"
-    s.setdefault("_ai_db_files", {})[name] = fetch(record["raw"])
+    cell=(s.get("_cell_open_ctx") or {}).get("cell") or record.get("cell")
+    selected=ai_open_source(name,cell,fetch(record["raw"]))
     for key, value in (record.get("settings") or {}).items():
         if not AI_DB_SKIP.match(key):
             s[key] = value
-    s["ai_file"] = name
-    # its own settings, not a new file's
-    s["_ai_for"] = name
+    s["ai_file"] = selected
+    s["_ai_for"] = selected
 
 
 def ai_cell_box(file_name=None, tables=None):
@@ -38659,6 +38755,63 @@ def ai_use_note(nd):
         s["ai_invols"] = float(min(max(iv_n, 0.001), 100000.0))
     if sp_n is not None:
         s["ai_sp"] = float(min(max(sp_n, -1000.0), 1000.0))
+
+
+def igor_profile_info(item):
+    """Recorded values only. Do not substitute analysis defaults for missing notes."""
+    nd = item.get("note_dict") or {}
+    def note(*keys):
+        return ai.note_lookup(nd, keys)
+    def number(*keys):
+        v = ai.first_float(note(*keys))
+        return v if v is not None and np.isfinite(v) else None
+    def fmt(v, unit=""):
+        return f"{v:.7g}{unit}" if v is not None else "—"
+    k, inv, _ = ai.note_calibration(nd)
+    points = number("ScanPoints","PointsLines","Points","Points per line","Pixels per line","Samples per line")
+    lines = number("ScanLines","Scan Lines","Lines")
+    rate = number("ScanRate","Scan Rate","LineRate","Line Rate")
+    sp = "—"
+    for key,unit in (("DeflectionSetpointVolts"," V"),("SetpointVolts"," V"),
+                     ("DeflectionSetpointNewtons"," N"),("DeflectionSetpointMeters"," m"),
+                     ("DeflectionSetpoint",""),("Setpoint",""),("Set Point","")):
+        v = number(key)
+        if v is not None:
+            sp = fmt(v,unit) if unit else str(note(key)).strip()
+            break
+    fields = {"Points/line":fmt(points), "Lines":fmt(lines),
+              "Scan rate":fmt(rate," Hz"), "Setpoint":sp,
+              "k":fmt(k," N/m"), "Defl InvOLS":fmt(inv," nm/V")}
+    metadata = item.get("meta") or {}
+    for label, val in (("Igor wave",metadata.get("wave_name")),("Date",note("Date")),
+                       ("Time",note("Time")),("Mode",note("ImagingMode","Imaging Mode","Mode")),
+                       ("Scan size",note("ScanSize","Scan Size"))):
+        if val is not None and str(val).strip():
+            fields[label] = str(val).strip()
+    return fields
+
+
+def igor_profile_panel(meta):
+    info = meta.get("igor_profile")
+    name = str(meta.get("file") or "")
+    if not info and not name.lower().endswith(".ibw"):
+        return
+    st.write(" · ".join(str(v) for v in (name, meta.get("source_cell"), meta.get("channel")) if v))
+    if meta.get("source_cell") and st.session_state.get("db_cell") and str(meta["source_cell"])!=str(st.session_state["db_cell"]):
+        st.warning(f"This profile comes from {meta['source_cell']}. The selected save destination is {st.session_state['db_cell']}.")
+    if not info:
+        st.caption("No Igor acquisition notes in this older save. Open the original IBW to read them.")
+        return
+    st.dataframe(pd.DataFrame([dict(list(info.items())[:6])]), hide_index=True, **STRETCH)
+    with st.expander("Igor acquisition details"):
+        st.caption("A dash means the file did not report a value. A bare setpoint has no explicit unit.")
+        st.dataframe(pd.DataFrame(list(info.items()),columns=["Igor field","Recorded value"]),
+                     hide_index=True, **STRETCH)
+        used = [f"{label} {meta[key]:.7g} {unit}" for key,label,unit in
+                (("k","k","N/m"),("invols","InvOLS","nm/V"),("profile_rate","Line rate","Hz"))
+                if isinstance(meta.get(key),(int,float))]
+        if used:
+            st.caption("Profile settings · " + " · ".join(used))
 
 
 def ai_cal_meta(name, nd):
@@ -38696,9 +38849,10 @@ def ai_panel():
     # A new file brings its own channel axis, line rate and cantilever
     # (k, InvOLS and setpoint from its note), so every number made from it
     # (force, its peaks' energy wherever it is sent) uses the file's own.
-    fresh = st.session_state.get("_ai_for") != name
+    selected=st.session_state.get("ai_file") or name
+    fresh = st.session_state.get("_ai_for") != selected
     if fresh:
-        st.session_state["_ai_for"] = name
+        st.session_state["_ai_for"] = selected
         st.session_state["ai_axis"] = ai.guess_channel_axis(arr)
         if guess.get("scan_hz"):
             st.session_state["ai_rate"] = float(guess["scan_hz"])
@@ -38930,6 +39084,10 @@ def ai_panel():
                force_unit="nN", file_unit=meta.get("data_units", ""))
     want = st.session_state.get("ai_funit", AI_FORCE_SHOW[0])
     cal_meta = ai_cal_meta(name, nd)
+    cal_meta.update(igor_profile=igor_profile_info(item),profile_rate=timing.get("rate"))
+    source_cell=st.session_state.get("_ai_origins19",{}).get(selected,(name,""))[1]
+    if source_cell:
+        cal_meta["source_cell"] = source_cell
     traces, read_as, force_shown = {}, {}, {}
     try:
         for which, (a, b) in ((1, (a1, b1)), (2, (a2, b2))):
@@ -39129,6 +39287,7 @@ def ai_panel():
     ai_pub_controls()
     ai_quick_line_controls(2 in processed)
 
+    igor_profile_panel(cal_meta)
     fig = ai_time_figure(processed, units, tlabel)
     base = ai.default_save_base(name, (a1, b1), (a2, b2), presets,
                                 labels=names)
@@ -39599,6 +39758,8 @@ def ai_send_to_analysis(tables):
     sent = []
     for name, frame, _stats, meta in tables:
         title = ai_beats_name(name, meta, len(tables))
+        if len(tables)>1:
+            meta=dict(meta or {},profile_plot=str(name).rsplit("·",1)[-1].strip())
         send_to_analysis(title, frame, source="AFM output analysis",
                          meta=meta)
         sent.append(title)
@@ -42232,12 +42393,38 @@ def bt_short_name(name):
     return name if len(name) <= 26 else name[:25] + "…"
 
 
+def bt_tab_name(one):
+    meta = one.get("meta") or {}
+    filename = str(meta.get("file") or "").replace(chr(92),"/").split("/")[-1]
+    if not filename.lower().endswith(".ibw"):
+        return str(one.get("name") or filename)
+    cell = meta.get("source_cell") or (one.get("origin") or {}).get("cell")
+    return " · ".join(str(x) for x in (filename,cell,meta.get("profile_plot")) if x)
+
+
+def bt_activate(sid):
+    s = st.session_state
+    one = (s.get("_bt_sets") or {}).get(sid)
+    if not one:
+        return
+    s["bt_pick"] = sid
+    s.pop("_bt_unplotted",None)
+    cell = (one.get("meta") or {}).get("source_cell") or (one.get("origin") or {}).get("cell")
+    if cell and s.get("db_cell") != cell:
+        s["db_cell"] = cell
+        db_cell_everywhere()
+
+
+def bt_choose_signal():
+    bt_activate(st.session_state.get("bt_pick"))
+
+
 def bt_quick_pick():
     """The switch above the plot: show the signal clicked."""
     s = st.session_state
     pick = s.get("btq_pick")
     if pick in (s.get("_bt_sets") or {}):
-        s["bt_pick"] = pick
+        bt_activate(pick)
 
 
 def bt_switcher(sid):
@@ -42248,7 +42435,7 @@ def bt_switcher(sid):
     ids = list(sets)
     if len(ids) < 2:
         return
-    names = {k: bt_short_name(sets[k]["name"]) for k in ids}
+    names = {k: bt_tab_name(sets[k]) for k in ids}
     if len(set(names.values())) < len(names):
         names = {k: f"{i + 1}. {names[k]}" for i, k in enumerate(ids)}
     s["btq_pick"] = sid
@@ -42555,6 +42742,7 @@ def bt_ibw_read(data, name):
         invols_from="the file's note" if iv_n else "the AFM output tab's "
         "default", y_unit="µN",
         channel=defl + (f" / {zname}" if "Z piezo (nm)" in frame else ""))
+    out["meta"].update(igor_profile=igor_profile_info(item),profile_rate=timing["rate"])
     out["said"] = (f"{timing['rate']:g} lines/s, {frame['Time (s)'].iloc[-1]:.0f}"
                    f" s" if len(frame) else "empty")
     return out
@@ -42585,36 +42773,43 @@ def bt_files_arrange():
     s = st.session_state
     files = s.get("_bt_files") or {}
     sets = s.setdefault("_bt_sets", {})
-    cues, order, added = 0, bt_file_order(files), False
+    order = bt_file_order(files)
+    previous = s.get("bt_pick")
     # each recording is usually split from the next by a force curve (the
     # mechanical cue): before, after cue 1, after cue 2…; with one cue,
     # simply before and after
-    total = sum(1 for f in files.values() if f["type"] == ai.FILE_KINDS[2])
+    from collections import Counter
+    totals = Counter(f.get("source_cell","") for f in files.values() if f["type"] == ai.FILE_KINDS[2])
+    counts = Counter()
+    total = sum(totals.values())
     for fid in order:
-        f = files[fid]
+        f=files[fid]
+        cell=f.get("source_cell","")
         if f["type"] == ai.FILE_KINDS[2]:
-            cues += 1
-            f["role"] = "mechanical cue" if total == 1 else f"cue {cues}"
+            counts[cell]+=1
+            f["role"]="mechanical cue" if totals[cell]==1 else f"cue {counts[cell]}"
             continue
-        f["role"] = ("" if f["type"] != ai.FILE_KINDS[0] else "before"
-                     if cues == 0 else "after" if total == 1
-                     else f"after cue {cues}")
+        f["role"]=("" if f["type"]!=ai.FILE_KINDS[0] else "before" if not counts[cell]
+                   else "after" if totals[cell]==1 else f"after cue {counts[cell]}")
     for fid in order:
         f = files[fid]
         sid = f.get("sid")
-        wanted = f["type"] == ai.FILE_KINDS[0] and f.get("frame") is not None
+        wanted = f["type"] == ai.FILE_KINDS[0] and f.get("frame") is not None and not f.get("dismissed")
         name = f"{f['stem']} ({f['role']})" if f.get("role") else f["stem"]
         if wanted and sid not in sets:
-            added = True
             f["sid"] = send_to_analysis(
                 name, f["frame"], source=f"the AFM file {f['name']} (its "
                 "deflection, trace and retrace along time, with the AFM "
                 "output tab's defaults)", meta=f["meta"])
+            if f.get("source_cell"):
+                sets[f["sid"]]["raw_source"]=(f["source_cell"],f["name"])
         elif wanted:
-            sets[sid]["name"] = name
+            if not s.get(f"bt_name_{sid}"):
+                sets[sid]["name"] = name
         elif sid in sets:
             bt_remove(sid)
             f["sid"] = None
+            f.pop("dismissed",None)
     beating = [files[fid]["sid"] for fid in order
                if files[fid].get("sid") in sets]
     before = [files[fid]["sid"] for fid in order
@@ -42623,7 +42818,7 @@ def bt_files_arrange():
     after = [files[fid]["sid"] for fid in order
              if str(files[fid].get("role") or "").startswith("after")
              and files[fid].get("sid") in sets]
-    if before and after:
+    if before and after and len({f.get("source_cell","") for f in files.values()})==1:
         s["bt_ba0"], s["bt_ba1"] = before[-1], after[0]
     others = [k for k in (s.get("bt_cmp_ids") or []) if k in sets
               and k not in beating]
@@ -42631,15 +42826,16 @@ def bt_files_arrange():
     # 📈 labelled by the cues: before, after cue 1, after cue 2…
     roles = [files[fid]["role"] for fid in order
              if files[fid].get("sid") in sets]
-    if total and not others and all(roles):
+    if total and not others and all(roles) and len({f.get("source_cell","") for f in files.values()})==1:
         s["bt_cmp_names"] = ", ".join(roles)
     s["_bt_cmp_known"] = list(sets)
-    # open on the first recording taken (each one sent took the view)
-    if beating and (added or s.get("bt_pick") not in sets):
-        s["bt_pick"] = beating[0]
+    if previous in sets:
+        s["bt_pick"]=previous
+    elif beating and s.get("bt_pick") not in sets:
+        s["bt_pick"]=beating[-1]
 
 
-def bt_add_upload(key):
+def bt_add_upload(key, source_cell=""):
     """Files added on the tab: a table each makes a new signal; AFM .ibw
     files are read, sorted and set out by bt_files_arrange."""
     s = st.session_state
@@ -42650,6 +42846,7 @@ def bt_add_upload(key):
         ups = [ups]
     notes = []
     files = s.setdefault("_bt_files", {})
+    pending = []
     for up in ups:
         if up.name.lower().endswith(".ibw"):
             if ai is None or "afm_images.py" in OUTDATED:
@@ -42657,7 +42854,10 @@ def bt_add_upload(key):
                              "server is older than app.py. Upload the latest "
                              "afm_images.py to GitHub, then reboot the app.")
                 continue
-            if up.name in files:
+            fid = (source_cell,up.name) if source_cell else up.name
+            if fid in files:
+                files[fid].pop("dismissed",None)
+                pending.append((True,fid))
                 notes.append(f"{up.name} is here already.")
                 continue
             data = up.getvalue()
@@ -42669,17 +42869,29 @@ def bt_add_upload(key):
             s["_bt_fn"] = int(s.get("_bt_fn", 0) or 0) + 1
             info.update(bytes=data, type=info["kind"], sid=None,
                         n=s["_bt_fn"])
-            files[up.name] = info
+            info["source_cell"]=source_cell
+            if source_cell and info.get("meta") is not None:
+                info["meta"]["source_cell"]=source_cell
+            files[fid] = info
+            pending.append((True,fid))
             continue
         try:
             frame = sc_read(up.getvalue(), up.name)
         except Exception as exc:
             notes.append(f"⚠️ Could not read {up.name}: {exc}")
             continue
-        send_to_analysis(re.sub(r"\.[A-Za-z0-9]+$", "", up.name), frame,
-                         source=f"the file {up.name}")
+        sid=send_to_analysis(os.path.splitext(up.name)[0],frame,source=f"the file {up.name}",
+                             meta={"file":up.name,"source_cell":source_cell})
+        if source_cell:
+            s["_bt_sets"][sid]["raw_source"]=(source_cell,up.name)
+        pending.append((False,sid))
     if files:
         bt_files_arrange()
+    for is_ibw,entry in reversed(pending):
+        sid=files[entry].get("sid") if is_ibw else entry
+        if sid in s.get("_bt_sets",{}):
+            bt_activate(sid)
+            break
     if notes:
         s["_bt_note"] = " ".join(notes)
     s["_bt_upver"] = int(s.get("_bt_upver", 0) or 0) + 1
@@ -42691,7 +42903,10 @@ def bt_file_retype(fid, key):
     files = s.get("_bt_files") or {}
     if fid in files and s.get(key) in BT_FILE_TYPES:
         files[fid]["type"] = s[key]
+        files[fid].pop("dismissed",None)
         bt_files_arrange()
+        if files[fid].get("sid"):
+            bt_activate(files[fid]["sid"])
 
 
 def bt_file_to_afm(fid):
@@ -42700,10 +42915,10 @@ def bt_file_to_afm(fid):
     f = (s.get("_bt_files") or {}).get(fid)
     if not f:
         return
-    s.setdefault("_ai_db_files", {})[f["name"]] = f["bytes"]
-    s["ai_file"] = f["name"]
-    s["_bt_note_show"] = (f"{f['name']} is open on the 🔬 AFM output "
-                          "analysis tab.")
+    ai_open_source(f["name"],f.get("source_cell"),f["bytes"])
+    ai_select_cell()
+    s["_app_rerun_all"]=True
+    app_open_tab("🔬 AFM output analysis")
 
 
 def bt_files_clear():
@@ -42714,6 +42929,7 @@ def bt_files_clear():
         if f.get("sid") in sets:
             bt_remove(f["sid"])
     s["_bt_files"] = {}
+    s.pop("_bt_unplotted",None)
 
 
 def bt_files_panel():
@@ -42739,10 +42955,13 @@ def bt_files_panel():
             role = f.get("role") or ""
             c1.markdown(
                 f"{BT_FILE_ICONS.get(f['type'], '')} **{i}.** "
-                f"`{f['stem']}`  \n"
+                f"`{f['name']}` {f.get('source_cell','')}  \n"
                 + " · ".join(w for w in (when, f.get("said") or "",
                                          f"**{role}**" if role else "")
                              if w))
+            if f.get("sid") in (s.get("_bt_sets") or {}):
+                c1.button("Show profile",key=f"btb_profile19_{f['n']}",on_click=bt_activate,
+                          args=(f["sid"],),disabled=f["sid"]==s.get("bt_pick") and not s.get("_bt_unplotted"))
             c2.selectbox("What it is", BT_FILE_TYPES, key=key,
                          label_visibility="collapsed",
                          on_change=bt_file_retype, args=(fid, key),
@@ -42771,7 +42990,8 @@ BT_TAGS = ("before", "after", "cue", "wash", "control", "drug")
 def bt_signal_label(one):
     """A signal in the list: its name, and its tag after it."""
     tag = str(one.get("tag") or "").strip()
-    return f"{one['name']}  🏷 {tag}" if tag else str(one["name"])
+    label=bt_tab_name(one)
+    return f"{label}  🏷 {tag}" if tag else label
 
 
 def bt_rename(sid):
@@ -42834,7 +43054,14 @@ def bt_remove(sid):
     for key in [k for k in list(s.keys()) if str(k).endswith(f"_{sid}")
                 and str(k).startswith(("bt_", "_bt_"))]:
         s.pop(key, None)
-    s.pop("bt_pick", None)
+    for f in (s.get("_bt_files") or {}).values():
+        if f.get("sid")==sid:
+            f["sid"]=None
+            f["dismissed"]=True
+    if s.get("bt_pick")==sid:
+        s.pop("bt_pick",None)
+        if s.get("_bt_sets"):
+            bt_activate(next(reversed(s["_bt_sets"])))
 
 
 def bt_columns(frame):
@@ -44541,6 +44768,7 @@ def bt_plot(sid, got):
     s = st.session_state
     # one click between the signals (before and after, say), first
     bt_switcher(sid)
+    igor_profile_panel(s["_bt_sets"][sid].get("meta") or {})
     if s.get("bt_mouse") not in BT_MOUSE:
         s["bt_mouse"] = BT_ZOOM
     # the mouse modes on a row of their own (seven of them), the buttons
@@ -46404,10 +46632,14 @@ def bt_db_restore(record, fetch):
                             f"{len(record['parts'])} signals.")
         return
     frame = pd.read_csv(io.BytesIO(fetch("data.csv")))
+    restored_meta=dict(record.get("meta") or {})
+    if record.get("file") and not restored_meta.get("file"):
+        restored_meta["file"]=record["file"]
+    s.pop("_bt_unplotted",None)
     sid = send_to_analysis(record.get("signal") or record.get("name") or
                            "saved analysis", frame,
                            source=f"the database ({record.get('name', '')})",
-                           meta=record.get("meta") or {})
+                           meta=restored_meta)
     s["_bt_sets"][sid]["tag"] = str(record.get("tag") or "")
     s.pop(f"bt_name_{sid}", None)
     s.pop(f"bt_tag_{sid}", None)
@@ -47042,7 +47274,7 @@ def bt_chart_pick(figure, picks, key):
 def bt_show_beat(sid, lo, hi):
     """🔍 The main plot: this signal, zoomed onto one beat."""
     s = st.session_state
-    s["bt_pick"] = sid
+    bt_activate(sid)
     s["bt_xmin"], s["bt_xmax"] = float(lo), float(hi)
     s["_bt_note_show"] = "Shown in the main plot above (📐 Show x from " \
                          "and to, by the 🔎 window: ↔ All of it brings " \
@@ -47226,7 +47458,7 @@ def bt_ba_figure(g0, g1, groups, title, log=False, unit=None):
                                           (0.21, "After", g1, BT_AFTER)):
             v, u, ids = bt_values_ids(got, start)
             found = found or u
-            name = bt_short_name(sets[got["sid"]]["name"])
+            name = bt_tab_name(sets[got["sid"]])
             index = list(range(len(picks), len(picks) + v.size))
             for value, m in zip(v, ids):
                 picks.append(dict(m, sid=got["sid"], recording=name,
@@ -49619,7 +49851,7 @@ def bt_cmp_labels(ids, sets):
     (2)'), for the list to choose from."""
     labels, seen = {}, {}
     for k in ids:
-        name = str(sets[k]["name"])
+        name = bt_tab_name(sets[k])
         seen[name] = seen.get(name, 0) + 1
         labels[k] = name if seen[name] == 1 else f"{name} ({seen[name]})"
     return labels
@@ -49932,7 +50164,7 @@ def bt_compare_several(ids):
     if len([w for w in typed if w]) == len(chosen):
         shown = typed
     else:
-        shown = [bt_short_name(sets[k]["name"]) for k in chosen]
+        shown = [bt_tab_name(sets[k]) for k in chosen]
         if any(w for w in typed):
             st.caption(f"⚠️ {len([w for w in typed if w])} labels typed for "
                        f"{len(chosen)} recordings: showing the names.")
@@ -50184,7 +50416,17 @@ def beat_tab():
         if note:
             st.warning(note)
         bt_files_panel()
+    pending=s.get("_bt_unplotted")
+    if pending:
+        with right:
+            st.warning(f"{pending[1]} · {pending[0]} has no force–time trace. Check its type in the AFM file list.")
+            if sets:
+                st.button("Return to the open signal",key="afm_resume_signal19",on_click=bt_activate,
+                          args=(s.get("bt_pick") if s.get("bt_pick") in sets else next(reversed(sets)),))
+        afm_visit()
+        return
     if not sets:
+        afm_visit()
         with right:
             st.info("Send a signal here with **📊 Send to beat analysis** (video, "
                     "AFM output and Single force curve tabs, or a file on "
@@ -50197,11 +50439,15 @@ def beat_tab():
     if s.get("bt_pick") not in ids:
         s["bt_pick"] = ids[-1]
     sid = s["bt_pick"]
+    afm_visit()
     bt_apply_pending(sid)
     with left:
         p1, p2 = st.columns([4, 1], vertical_alignment="bottom")
-        p1.selectbox("Signal", ids, key="bt_pick",
-                     format_func=lambda k: bt_signal_label(sets[k]))
+        signal_options = {k:bt_signal_label(sets[k]) for k in ids}
+        if len(set(signal_options.values())) != len(ids):
+            signal_options = {k:f"{i}. {signal_options[k]}" for i,k in enumerate(ids,1)}
+        p1.selectbox("Signal", ids, key="bt_pick",on_change=bt_choose_signal,
+                     format_func=signal_options.get)
         p2.button("🗑", key="btb_del", on_click=bt_remove, args=(sid,),
                   help="Remove this signal from the tab.", **STRETCH)
         bt_name_box(sid, sets[sid])
@@ -56055,7 +56301,7 @@ def cells_send_things(cell, things, where=None):
     if images:
         before = set(s.get("_bt_files") or {})
         cells_files_to_beats(cell, images, open_tab=False)
-        read = sorted(set(s.get("_bt_files") or {}) - before)
+        read = sorted(s["_bt_files"][key]["name"] for key in set(s.get("_bt_files") or {})-before)
     told = []
     if done:
         told.append(f"✅ {where}: " + ", ".join(done[:6])
@@ -57308,6 +57554,7 @@ def cells_tab():
     m1.segmented_control("Show", CELLS_MODES, key="cells_mode",
                          label_visibility="collapsed")
     s["_cells_mode_last"] = s["cells_mode"]
+    afm_visit()
     m2.button("🔄 Read again", key="cellsb_refresh", on_click=cells_read_again,
               **STRETCH, help="Read the database again (after saving from "
                               "another window, say).")
