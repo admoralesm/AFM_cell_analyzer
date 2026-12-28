@@ -51274,7 +51274,7 @@ def fm_phase_box(tf, f, tm, m, offset, yu, mu):
 
 
 def fm_db_package(sid, got, mname, tm, m, mu, summary, rows, yu, how,
-                  offset, figures, name, notes):
+                  offset, figures, name, notes, aligned_force=None):
     """(record, files) for 🗄 Cell database: the force (with its Beat
     analysis settings), the length change, the offset and settings used,
     the summary and every beat, the plots, and the key values as columns
@@ -51324,6 +51324,11 @@ def fm_db_package(sid, got, mname, tm, m, mu, summary, rows, yu, how,
         "summary.csv": pd.DataFrame(summary, columns=BT_SUMMARY_COLS).to_csv(
             index=False),
         "beats.csv": fm_beat_frame(rows, yu, mu).to_csv(index=False)}
+    if aligned_force is not None:
+        tf,f,polarity=aligned_force
+        results["Overlay force unit"]=yu or "stored units"
+        results["Overlay polarity"]=int(polarity)
+        files["overlay_force.csv"]=pd.DataFrame({"Time (s)":tf,f"Force ({yu or 'stored units'})":f}).to_csv(index=False)
     for key, figure in figures.items():
         files[f"{key}.html"] = figure.to_html(include_plotlyjs="cdn")
     return record, files
@@ -51845,6 +51850,391 @@ def fm_stack_figure(drawn, bands=()):
     return fig
 
 
+def fm24_text(x):
+    return "" if x is None or pd.isna(x) else str(x).strip()
+
+
+def fm24_list(rows):
+    entries={}
+    for r in sorted(rows,key=lambda r:fm24_text(r.get("saved_at")),reverse=True):
+        k=fm24_text(r.get("kind"))
+        name=fm24_text(r.get("name"))
+        if k=="data" and ("video analysis" in name.lower() or fm24_text(r.get("video_source_hash"))):
+            k="video"
+        if k not in ("force_motion","beats","force","afm","video"):
+            continue
+        item=fm24_text(r.get("item_id"))
+        if not item:
+            continue
+        tag={"force_motion":"Pair","beats":"Beats","force":"Force","video":"Video","afm":"AFM"}[k]
+        file=fm24_text(r.get("file")) if k!="video" else fm24_text(r.get("video_source_name"))
+        label=" · ".join(dict.fromkeys(v for v in (tag,file,name,fm24_text(r.get("Condition")),fm_when(r)) if v))
+        entries[k+"/"+item]=(k,r,label)
+    return entries
+
+
+def fm24_trace(cell,entry,motion):
+    import io
+    k,r,label=entry
+    item=fm24_text(r["item_id"])
+    key=(cell,k,item,fm24_text(r.get("saved_at")),motion)
+    cache=st.session_state.setdefault("_fm24_traces",{})
+    if key in cache:
+        return cache[key]
+    store=cell_store()
+    def table(filename):
+        raw=cells_item_file(store,cell,"data" if k=="video" else k,item,filename)
+        return pd.read_csv(io.BytesIO(bytes(raw)))
+    modern=k=="force_motion" and fm24_text(r.get("Overlay force unit"))!=""
+    if motion:
+        df=table("timeseries.csv" if k=="video" else "motion.csv")
+        names={str(c).lower():c for c in df}
+        tx=next((names[n] for n in ("time_s","t_s","time (s)") if n in names),df.columns[0])
+        yc=next((names[n] for n in ("length_pct","shortening_pct") if n in names),
+                next((c for c in df if "length" in str(c).lower()),None))
+        if yc is None:
+            raise ValueError("No length channel in the saved video.")
+        unit=fm_motion_unit(yc) or bta.unit_of(yc) or "stored units"
+        factor=1.
+        polarity=1 if "shortening" in str(yc).lower() else -1
+        if k=="force_motion" and fm24_text(r.get("Overlay polarity")):
+            polarity=int(float(r["Overlay polarity"]))
+    else:
+        signal_unit=""
+        if k=="afm":
+            rec=store.load_item(cell,k,item) or {}
+            plots=rec.get("plots") or []
+            candidates=[plot for plot in plots if (plot.get("meta") or {}).get("y_unit") in
+                ("N","mN","µN","μN","uN","nN","pN")]
+            if not candidates:
+                raise ValueError("No calibrated force profile.")
+            plot=candidates[0]
+            signal_unit=plot["meta"]["y_unit"]
+            df=table(plot["path"])
+        else:
+            df=table("overlay_force.csv" if modern else {"force_motion":"force.csv","force":"curve.csv","beats":"data.csv"}[k])
+        if len(df.columns)<2:
+            raise ValueError("This recording needs a time and force column.")
+        tx,yc=df.columns[:2]
+        if k=="force_motion" and not modern:
+            rec=store.load_item(cell,k,item) or {}
+            settings=rec.get("force_settings") or {}
+            if settings.get("x") in df and settings.get("y") in df:
+                tx,yc=settings["x"],settings["y"]
+        factor=bta.seconds_per(bta.unit_of(tx))
+        if not factor and str(tx).lower() in ("time_s","t_s","time","s","time (s)"):
+            factor=1.
+        if not factor:
+            raise ValueError("The first axis needs a time unit in seconds or milliseconds.")
+        unit=signal_unit or bta.unit_of(yc) or str(yc)
+        polarity=1
+    t=pd.to_numeric(df[tx],errors="coerce").to_numpy(float)*factor
+    y=pd.to_numeric(df[yc],errors="coerce").to_numpy(float)
+    if motion and "measurable" in df:
+        y=np.where(pd.to_numeric(df["measurable"],errors="coerce").to_numpy(float)>.5,y,np.nan)
+    if not motion:
+        scale={"N":1e9,"mN":1e6,"uN":1e3,"µN":1e3,"μN":1e3,"nN":1,"pN":.001}.get(unit)
+        if scale:
+            y=y*scale
+            unit="nN"
+        elif unit not in ("V","mV","nm","µm","um","m","pN"):
+            raise ValueError("No recognized force or deflection unit.")
+    valid=np.flatnonzero(np.isfinite(t))
+    order=valid[np.argsort(t[valid],kind="stable")]
+    t,y=t[order],y[order]
+    keep=np.r_[True,np.diff(t)>0] if len(t) else []
+    t,y=t[keep],y[keep]
+    if np.isfinite(y).sum()<4:
+        raise ValueError("Fewer than four valid readings.")
+    y[~np.isfinite(y)]=np.nan
+    # Mark discontinuities so neither drawing nor fitting bridges missing intervals.
+    gaps=np.flatnonzero(np.diff(t)>4*np.median(np.diff(t)))
+    if len(gaps):
+        y=np.insert(y,gaps+1,np.nan)
+        t=np.insert(t,gaps+1,(t[gaps]+t[gaps+1])/2)
+    result=(t,y,unit,polarity,str(yc))
+    cache[key]=result
+    while len(cache)>16 or (len(cache)>1 and sum(a[0].nbytes+a[1].nbytes for a in cache.values())>64000000):
+        cache.pop(next(iter(cache)))
+    return result
+
+
+def fm24_match(a,b,offset,window):
+    # Pearson correlation on valid overlapping samples only, evaluated at each lag.
+    ta,ya=a[:2]
+    tb,yb=b[:2]
+    dt=max(np.median(np.diff(ta)),np.median(np.diff(tb)),max(np.ptp(ta),np.ptp(tb))/60000,.0001)
+    def sample(t,y):
+        v=np.interp(np.arange(t[0],t[-1],dt),t,y)
+        mask=np.isfinite(v)
+        if mask.sum()<10 or np.std(v[mask])==0:
+            return None
+        v=np.where(mask,(v-np.mean(v[mask]))/np.std(v[mask]),0.)
+        return [mask.astype(float),v,v*v]
+    x,z=sample(ta,ya),sample(tb,yb)
+    if x is None or z is None:
+        return None
+    n,m=len(x[0]),len(z[0])
+    size=1<<int(n+m-2).bit_length()
+    X=np.fft.rfft(x,size)
+    Z=np.fft.rfft(np.array(z)[:,::-1],size)
+    def cross(i,j):
+        return np.fft.irfft(X[i]*Z[j],size)[:n+m-1]
+    count=np.rint(cross(0,0))
+    total=np.maximum(count,1)
+    sx,sz=cross(1,0),cross(0,1)
+    vx,vz=cross(2,0)-sx*sx/total,cross(0,2)-sz*sz/total
+    lags=ta[0]-tb[0]+np.arange(1-m,n)*dt
+    ok=(count>=max(10,.6*min(x[0].sum(),z[0].sum())))&(vx>1e-7)&(vz>1e-7)&(abs(lags-offset)<=window)
+    if not ok.any():
+        return None
+    score=(cross(1,1)-sx*sz/total)/np.sqrt(np.maximum(vx*vz,1e-18))
+    i=np.argmax(np.where(ok,score,-np.inf))
+    return float(lags[i]),float(np.clip(score[i],-1,1)),float(count[i]*dt)
+
+
+def fm24_thin(t,y):
+    if len(t)<=12000:
+        return t,y
+    w=int(np.ceil(len(t)/4000))
+    pad=(-len(t))%w
+    matrix=np.pad(y,(0,pad),constant_values=np.nan).reshape(-1,w)
+    base=np.arange(len(matrix))*w
+    lo=base+np.argmin(np.where(np.isfinite(matrix),matrix,np.inf),axis=1)
+    hi=base+np.argmax(np.where(np.isfinite(matrix),matrix,-np.inf),axis=1)
+    missing=~np.isfinite(matrix)
+    ix=np.unique(np.r_[0,lo,hi,(base+np.argmax(missing,axis=1))[missing.any(axis=1)],len(t)-1])
+    ix=ix[ix<len(t)]
+    return t[ix],y[ix]
+
+
+def fm24_chart(runs,mode,zoom):
+    from plotly.subplots import make_subplots
+    relative=mode=="Relative amplitude"
+    relationship=mode=="Force vs motion"
+    fig=make_subplots(specs=[[{"secondary_y":True}]])
+    colors=["#1365ae","#dd6a27","#16836b","#9451b3","#b32352","#63712b"]
+    units=[set(line[j][2] for line in runs if line[j] is not None) for j in (1,2)]
+    if any(len(u)>1 for u in units) and not relative:
+        st.info("Different units detected. Select Relative amplitude to compare shapes.")
+        return None
+    for i,(label,a,b,delay,shift) in enumerate(runs):
+        color=colors[i%len(colors)]
+        if relationship:
+            if a is None or b is None:
+                continue
+            x=np.interp(b[0]+delay,a[0],a[1],left=np.nan,right=np.nan)
+            sel=np.isfinite(x)&np.isfinite(b[1])
+            if zoom:
+                sel&=(b[0]+delay+shift>=zoom[0])&(b[0]+delay+shift<=zoom[1])
+            ix=np.flatnonzero(sel)
+            if not len(ix):
+                continue
+            ix=ix[::max(1,int(np.ceil(len(ix)/12000)))]
+            fig.add_trace(go.Scattergl(x=b[1][ix],y=x[ix],mode="markers",name=label,
+                marker=dict(color=color,size=4,opacity=.42),customdata=b[0][ix]+delay+shift,
+                hovertemplate="Motion %{x:.4g}<br>Force %{y:.4g}<br>%{customdata:.4f} s<extra>%{fullData.name}</extra>"))
+            continue
+        for j,trace in enumerate((a,b)):
+            if trace is None:
+                continue
+            t,y,unit,_,channel=trace
+            t=t+shift+(delay if j else 0.)
+            if relative:
+                center=np.nanmedian(y)
+                y=(y-center)/(np.nanmax(abs(y-center)) or 1.)
+            if zoom:
+                l,r=np.searchsorted(t,zoom)
+                sel=slice(max(0,l-1),r+1)
+                t,y=t[sel],y[sel]
+            t,y=fm24_thin(t,y)
+            fig.add_trace(go.Scattergl(x=t,y=y,name=label+(" · motion" if j else " · force"),
+                mode="lines",connectgaps=False,line=dict(color=color,width=1.8,dash="dash" if j else "solid"),
+                hovertemplate="%{x:.4f} s · %{y:.4g}"+("" if relative else " "+unit)+"<extra>%{fullData.name}</extra>"),
+                secondary_y=bool(j and not relative))
+    if not fig.data:
+        st.info("No paired samples in this interval. Check the offsets or widen the time window.")
+        return None
+    force=("Force" if "nN" in units[0] else "Signal")+" ("+next(iter(units[0]),"")+")"
+    motion="Motion ("+next(iter(units[1]),"")+")"
+    fig.update_layout(height=450,margin=dict(l=12,r=12,t=16,b=10),template="plotly_white",
+        legend=dict(orientation="h",y=-.21),hovermode="closest" if relationship else "x unified",
+        xaxis_title=motion if relationship else "Aligned time (s)",
+        yaxis_title="Relative amplitude" if relative else force if units[0] else "")
+    fig.update_yaxes(secondary_y=True,showgrid=False,visible=bool(units[1] and not relationship and not relative),title_text=motion)
+    if zoom and not relationship:
+        fig.update_xaxes(range=zoom)
+    return fig
+
+
+def fm24_panel(cell,rows,scope):
+    import hashlib,json,uuid
+    entries=fm24_list(rows)
+    pairs=[k for k,v in entries.items() if v[0]=="force_motion"]
+    forces=[k for k,v in entries.items() if v[0] in ("beats","force","afm")]
+    videos=[k for k,v in entries.items() if v[0]=="video"]
+    if not pairs and len(entries)<2:
+        return
+    prefix="overlay24_"+scope+"_"+str(cell)+"_"
+    state=st.session_state
+    saved={}
+    for row in sorted(rows,key=lambda r:fm24_text(r.get("saved_at")),reverse=True):
+        if fm24_text(row.get("fm_overlay24")):
+            try:
+                saved=json.loads(row["fm_overlay24"])
+                if not isinstance(saved,dict):
+                    saved={}
+                break
+            except Exception:
+                continue
+    def uid(x):
+        return hashlib.sha256(str(x).encode()).hexdigest()[:14]
+    def label(k):
+        return (str(list(entries).index(k)+1)+" · "+entries[k][2]) if k in entries else "None"
+    defaults=[(p,p) for p in pairs]
+    for i in range(max(len(forces),len(videos))):
+        defaults.append((forces[i] if i<len(forces) else "",videos[i] if i<len(videos) else ""))
+    wanted=saved.get("runs",[])
+    valid=[v for v in wanted if v.get("a","") in forces+pairs+[""] and v.get("b","") in videos+pairs+[""]]
+    if len(valid)!=len(wanted):
+        st.warning("Some saved overlay sources are missing. Review the selection.")
+    st.markdown("### Force and motion")
+    st.caption("One color per recording · solid force · dashed motion. Positive offsets move motion later. Display settings leave the original measurements unchanged.")
+    if state.pop(prefix+"done",False):
+        st.success("Overlay saved as this cell’s default comparison.")
+    modes=["Original units","Relative amplitude","Force vs motion"]
+    c1,c2,c3=st.columns([2,1,1])
+    mode=c1.selectbox("View",modes,index=modes.index(saved.get("mode")) if saved.get("mode") in modes else 0,key=prefix+"mode")
+    count=int(c2.number_input("Recordings",1,6,value=min(6,len(valid) or min(2,len(pairs) or len(defaults))),step=1,key=prefix+"count"))
+    limit=c3.checkbox("Time window",value=bool(saved.get("zoom")),key=prefix+"limit")
+    zoom=None
+    if limit:
+        u,v=st.columns(2)
+        bounds=saved.get("zoom") or [0.,10.]
+        left=u.number_input("Start (s)",value=float(bounds[0]),format="%.3f",key=prefix+"from")
+        right=v.number_input("End (s)",value=float(bounds[1]),format="%.3f",key=prefix+"to")
+        if right<=left:
+            st.warning("Choose an end time later than the start.")
+            return
+        zoom=[left,right]
+    chart=st.empty()
+    note=st.empty()
+    runs,config=[],[]
+    bad=False
+    with st.expander("Choose recordings and adjust alignment",expanded=scope=="tab"):
+        st.caption("A saved pair keeps its clock offset. Separate force and video sources are suggested by save order. Check that each pair covers the same experiment.")
+        search=st.number_input("Search around the current shift (± s)",min_value=.01,value=2.,step=.25,key=prefix+"search")
+        st.caption("Suggestions maximize correlation over valid samples with at least 60% overlap of the shorter sampled trace. Repeating beats can match the wrong cycle. Use independent timing for delay measurements.")
+        for i in range(count):
+            old=valid[i] if i<len(valid) else {}
+            af,bf=defaults[i] if i<len(defaults) else ("","")
+            p=prefix+str(i)+"_"
+            c,d=st.columns(2)
+            opts=[""]+pairs+forces
+            akey=c.selectbox(f"{i+1} · Force",opts,index=opts.index(old.get("a",af)),format_func=label,key=p+"f")
+            opts=[""]+pairs+videos
+            bkey=d.selectbox(f"{i+1} · Motion",opts,index=opts.index(old.get("b",bf)),format_func=label,key=p+"m")
+            if not akey and not bkey:
+                continue
+            if (akey,bkey)!=(old.get("a"),old.get("b")):
+                old={}
+            q=p+uid((akey,bkey))
+            a=b=None
+            try:
+                if akey:
+                    a=fm24_trace(cell,entries[akey],False)
+                if bkey:
+                    b=fm24_trace(cell,entries[bkey],True)
+            except Exception as exc:
+                bad=True
+                st.warning(f"Recording {i+1} could not be fully read. Check the saved time series or change the selection. ({type(exc).__name__})")
+            if a is not None and a[2]!="nN":
+                st.caption("This signal is uncalibrated. The axis uses the stored signal unit.")
+            if a is not None and akey in pairs and not fm24_text(entries[akey][1].get("Overlay force unit")):
+                st.caption("Older pair. Showing the saved input signal before Beat analysis filtering.")
+            if a is None and b is None:
+                continue
+            pair=akey==bkey and akey in pairs
+            row=entries[akey or bkey][1]
+            start=pd.to_numeric(row.get("Clock offset (s)"),errors="coerce") if pair else None
+            start=float(start) if pd.notna(start) else 0.
+            title=fm24_text(row.get("Condition")) or fm24_text(row.get("file")) or fm24_text(row.get("name")) or str(i+1)
+            c,d,e,h=st.columns([2,1,1,1])
+            title=c.text_input("Legend",value=old.get("name",title),key=q+"name")
+            shift=d.number_input("Move both (s)",value=float(old.get("shift",0.)),step=.01,format="%.4f",key=q+"shift")
+            delay=e.number_input("Motion offset (s)",value=float(old.get("offset",start)),step=.01,format="%.4f",key=q+"offset",disabled=a is None or b is None)
+            flip=h.checkbox("Invert motion",value=old.get("flip",bool(b and b[3]<0)),disabled=b is None,key=q+"flip")
+            if flip and b:
+                b=(b[0],-b[1],*b[2:])
+            if a and b:
+                fitkey=q+"fit"
+                if st.button("Suggest motion offset",key=q+"suggest"):
+                    state[fitkey]=(delay,search,flip,fm24_match(a,b,delay,search))
+                fit=state.get(fitkey)
+                if fit and fit[:3]==(delay,search,flip):
+                    if fit[3] is None:
+                        st.caption("Too little overlap or variation to propose a shift.")
+                    else:
+                        val,r,n=fit[3]
+                        st.button(f"Apply {val:+.4f} s · r = {r:.3f} · {n:.2f} s overlap",key=q+"apply",
+                                  on_click=fm_take_offset,args=(q+"offset",val))
+                if min(a[0][-1],b[0][-1]+delay)<=max(a[0][0],b[0][0]+delay):
+                    st.warning("No shared time interval. Adjust the motion offset.")
+            if runs:
+                ref=runs[0]
+                j=1 if a and ref[1] else 2 if b and ref[2] else 0
+                if j:
+                    delta=(delay-ref[3]) if j==2 else 0.
+                    if st.button("Suggest shift to first recording",key=q+"compare"):
+                        state[q+"relative"]=(shift,delay,search,flip,ref[0],ref[3],ref[4],
+                            fm24_match(ref[j],a if j==1 else b,shift-ref[4]+delta,search))
+                    result=state.get(q+"relative")
+                    if result and result[:-1]==(shift,delay,search,flip,ref[0],ref[3],ref[4]):
+                        if result[-1]:
+                            lag,r,n=result[-1]
+                            value=lag+ref[4]-delta
+                            st.button(f"Move both to {value:+.4f} s · r = {r:.3f}",key=q+"applyboth",
+                                      on_click=fm_take_offset,args=(q+"shift",value))
+                        else:
+                            st.caption("No reliable overlap in the search range.")
+            st.button("Reset shifts",key=q+"reset",on_click=fm24_reset,args=(q,start))
+            if akey and entries[akey][0]=="afm":
+                st.caption("AFM output · first calibrated force plot")
+            st.caption(" · ".join([f"{i+1}",label(akey),label(bkey) if not pair else "Saved pair",
+                "Motion sign reversed for display" if flip else "Recorded motion sign"]))
+            runs.append((f"{i+1} · {title}",a,b,delay,shift))
+            config.append(dict(a=akey,b=bkey,name=title,shift=shift,offset=delay,flip=flip))
+    if bad:
+        note.warning("Some sources were unavailable. Check the recording choices below.")
+    if not runs:
+        chart.info("Choose a saved force or motion trace in the alignment controls.")
+        return
+    fig=fm24_chart(runs,mode,zoom)
+    if fig is not None:
+        chart.plotly_chart(fig,key=prefix+"chart",config={"displaylogo":False,"scrollZoom":True},**STRETCH)
+    message={"Relative amplitude":"Each trace is median-centered and divided by its largest absolute deviation.",
+             "Original units":"Force uses the left axis and motion the right. Motion marked ↓ is inverted to display shortening upward.",
+             "Force vs motion":"Each point uses force interpolated at a shifted video sample. Only paired recordings contribute."}[mode]
+    if bad:
+        message="Partial overlay. Check unavailable sources below. "+message
+    note.caption(message+"  "+"  |  ".join(f"{i+1} · {r['offset']:+.3f} s motion · {r['shift']:+.3f} s both"+(" ↓" if r["flip"] else "") for i,r in enumerate(config)))
+    if st.button("Save overlay to cell",key=prefix+"save",disabled=bad or fig is None):
+        try:
+            record={"source":"Force and motion overlay","results":{"fm_overlay24":json.dumps(dict(runs=config,mode=mode,zoom=zoom))}}
+            db_save_item("data",lambda *_:(record,{}),cell,"Force and motion overlay","",
+                         str(state.get("db_analyst") or ""),item_id="Overlay "+uuid.uuid4().hex)
+        except Exception as exc:
+            st.warning(f"Overlay settings could not be saved ({type(exc).__name__}). Your selections are still open.")
+        else:
+            state[prefix+"done"]=True
+            st.rerun()
+
+
+def fm24_reset(q,start):
+    st.session_state[q+"shift"]=0.
+    st.session_state[q+"offset"]=start
+
+
 def fm_cell_first_box():
     """
     1️⃣ The cell, 2️⃣ what it holds, and the plot — before anything else.
@@ -51864,6 +52254,12 @@ def fm_cell_first_box():
         st.caption("Pick a cell, or make one, and its recordings appear "
                    "here with the date each was saved.")
         return ""
+    items=db_items()
+    if items is not None and "cell" in items:
+        comparison_rows=items[items["cell"].astype(str)==str(cell)].to_dict("records")
+        fm24_panel(cell,comparison_rows,"tab")
+        if fm24_list(comparison_rows) and not st.toggle("Show separate recording panels",key="fm24_stack_"+cell):
+            return cell
     srcs = fm_cell_sources(cell)
     if not srcs:
         st.info(
@@ -52013,7 +52409,7 @@ def fm_tab():
     if not sets:
         st.markdown("#### 3️⃣ A force and a length against each other")
         st.info(
-            "The panels above are each on their own. To line a force up "
+            "For detailed beat-by-beat analysis, line a force up "
             "against a length — the offset between their clocks worked "
             "out, the beats paired, the 3D view — the force has to be "
             "open on 💓 Beat analysis. Open one of this cell's below, "
@@ -52307,7 +52703,7 @@ def fm_tab():
     cell_db_box("force_motion",
                 lambda name, notes: fm_db_package(
                     s["fm_sig"], got, mname, tm, m, mu, summary, rows, yu,
-                    how, offset, figures, name, notes),
+                    how, offset, figures, name, notes,aligned_force=(tf,f,sign)),
                 fm_db_restore,
                 default_name=f"{sets[s['fm_sig']]['name']} · "
                              f"{s['fm_cond']}")
@@ -57567,6 +57963,11 @@ def cells_one(store, items):
     mine = pd.DataFrame()
     if items is not None and not items.empty and "cell" in items:
         mine = items[items["cell"].astype(str) == cell]
+    overlay_rows=[]
+    if "fm_overlay24" in mine and "kind" in mine:
+        mask=mine["kind"].eq("data") & mine["fm_overlay24"].notna()
+        overlay_rows=mine.loc[mask].to_dict("records")
+        mine=mine.loc[~mask].drop(columns=["fm_overlay24"])
     details_rows=[]
     if "afm_details_v23" in mine and "kind" in mine:
         mask=mine["kind"].eq("data") & mine["afm_details_v23"].notna()
@@ -57662,6 +58063,7 @@ def cells_one(store, items):
         if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
             filed.setdefault(of_item, []).append(str(r.get("name") or ""))
     with st.container():
+        fm24_panel(cell,rows+overlay_rows,"cell")
         st.markdown("#### Cell image and video data")
         cells_at_a_glance(store, cell, card, mine)
         cells_width_panel(cell)
