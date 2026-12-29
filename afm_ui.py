@@ -51912,8 +51912,8 @@ def fm26_sarco(df):
     return None
 
 
-def fm26_match(video,force,lo,hi,start,radius=None):
-    """Masked, locally normalized correlation with beat-timing confirmation."""
+def fm26_match(video,force,lo,hi,start,radius=None,tolerance_ms=100):
+    """Match ordered peak intervals. Use correlation only as a secondary score."""
     tv,yv=video[:2]
     tf,yf=force[:2]
     tf=tf-tf[0]
@@ -51961,15 +51961,10 @@ def fm26_match(video,force,lo,hi,start,radius=None):
                 keep.append(i)
                 blocked[max(0,i-gap):i+gap+1]=True
         return np.sort(np.asarray(keep,int))
-    def pulses(ids,length):
-        p=np.zeros(length)
-        p[ids]=1
-        w=min((length-1)//2,max(1,int(.12/dt)))
-        return np.convolve(p,np.exp(-.5*(np.arange(-w,w+1)*dt/.045)**2),mode="same")
     px=peaks(x,m)
     py=[peaks(y,n),peaks(-y,n)]
-    X=np.fft.rfft([m,x,x*x,pulses(px,len(x))],size)
-    Y=np.fft.rfft(np.array([n,y,y*y]+[pulses(ids,len(y)) for ids in py])[:,::-1],size)
+    X=np.fft.rfft([m,x,x*x],size)
+    Y=np.fft.rfft(np.array([n,y,y*y])[:,::-1],size)
     def corr(i,j):
         return np.fft.irfft(X[i]*Y[j],size)[:len(x)+len(y)-1]
     cnt=np.rint(corr(0,0))
@@ -51985,38 +51980,88 @@ def fm26_match(video,force,lo,hi,start,radius=None):
     if not ok.any():
         return None
     r=np.clip((corr(1,1)-sx*sy/denom)/np.sqrt(np.maximum(vx*vy,1e-20)),-1,1)
-    scores=[]
-    for j,sign in enumerate((1,-1)):
-        sc=sign*r
-        if len(px)>=2 and len(py[j])>=2:
-            scale=np.sqrt(np.sum(pulses(px,len(x))**2)*np.sum(pulses(py[j],len(y))**2))
-            sc=.65*sc+.35*corr(3,3+j)/max(scale,1e-9)
-        coverage=np.minimum(1,cnt/min(m.sum(),n.sum()))
-        scores.append(np.where(ok,sc*(.65+.35*coverage),-np.inf))
-    score=np.maximum(*scores)
-    i=int(np.argmax(score))
-    j=int(scores[1][i]>scores[0][i])
-    if score[i]<.16 or abs(r[i])<.10:
+    # An interval votes only if its duration agrees in both recordings.
+    # Each vote places the midpoint of the AFM interval on the video clock.
+    if len(px)<2:
         return None
-    # Keep a runner-up from a distinct lag to flag periodic ambiguity.
-    other=ok&(abs(lags-lags[i])>max(.22,4*dt))
-    rival=int(np.argmax(np.where(other,score,-np.inf))) if other.any() else None
-    ambiguous=rival is not None and score[rival]>=score[i]-.06
-    lag=float(lags[i])
-    # Avoid double-counting beats when two force peaks flank one shortening.
-    candidates=py[j]+i-len(y)+1
-    matches=[]
-    pos=0
-    tol=max(.12,2*dt)
-    for idx in candidates:
-        while pos<len(px) and (idx-px[pos])*dt>tol:
-            pos+=1
-        if pos<len(px) and abs(px[pos]-idx)*dt<=tol:
-            matches.append((px[pos]-idx)*dt)
-            pos+=1
-    return dict(start=lag,r=float(r[i]),beats=len(matches),overlap=float(cnt[i]*dt),
-                rival=float(lags[rival]) if ambiguous else None,
-                residual=float(np.median(np.abs(matches))) if matches else None)
+    tol=max(float(tolerance_ms)/1000.,dt)
+    dx=np.diff(px)
+    candidates=[]
+    for j,fp in enumerate(py):
+        if len(fp)<2:
+            continue
+        dy=np.diff(fp)
+        votes=np.zeros(len(lags))
+        order=np.argsort(dx)
+        sorted_dx=dx[order]
+        low=np.searchsorted(sorted_dx,dy-tol/dt-1e-8)
+        high=np.searchsorted(sorted_dx,dy+tol/dt+1e-8,side="right")
+        for p in np.flatnonzero(high>low):
+            q=order[low[p]:high[p]]
+            offsets=np.rint(px[q]-fp[p]+(dx[q]-dy[p])*.5).astype(int)+len(y)-1
+            np.add.at(votes,offsets,1-.3*np.abs(dx[q]-dy[p])*dt/tol)
+        half=max(1,int(np.ceil(tol/dt)))
+        # Pool votes separated by frame quantization or peak detection jitter.
+        weight=np.convolve(votes,np.ones(min(len(votes),2*half+1)),mode="same")
+        valid=np.flatnonzero(ok&(votes>0))
+        if not len(valid):
+            continue
+        ranked=valid[np.argsort(-(weight[valid]+votes[valid]*.25))]
+        skip=np.zeros(len(lags),bool)
+        attempts=0
+        for seed in ranked:
+            if skip[seed]:
+                continue
+            skip[max(0,seed-half):seed+half+1]=True
+            attempts+=1
+            if attempts>96:
+                break
+            i=int(seed)
+            # Ordered, one-to-one peak pairs. A missed detection breaks the
+            # sequence locally without changing the spacing of later beats.
+            for iteration in range(2):
+                shifted=fp+i-len(y)+1
+                q=np.searchsorted(px,shifted).clip(1,len(px)-1)
+                q-= (np.abs(px[q-1]-shifted)<np.abs(px[q]-shifted)).astype(int)
+                errors=np.abs(px[q]-shifted)
+                validp=np.flatnonzero(errors*dt<=tol+1e-8)
+                if len(validp)<2:
+                    break
+                best=validp[np.argsort(errors[validp],kind="stable")]
+                p=best[np.unique(q[best],return_index=True)[1]]
+                q=q[p]
+                links=np.flatnonzero((np.diff(p)==1)&(np.diff(q)==1)&
+                    (np.abs(np.diff(fp[p])-np.diff(px[q]))*dt<=tol+1e-8))
+                if not len(links):
+                    break
+                used=np.unique(np.r_[links,links+1])
+                if iteration==0:
+                    refined=int(np.rint(np.median(px[q[used]]-fp[p[used]])))+len(y)-1
+                    if 0<=refined<len(ok) and ok[refined]:
+                        i=refined
+                    continue
+                afm=dy[p[links]]*dt
+                vid=dx[q[links]]*dt
+                diff=np.abs(afm-vid)
+                residual=np.abs(px[q[used]]-fp[p[used]]-i+len(y)-1)*dt
+                longest=max(map(len,np.split(links,np.flatnonzero(np.diff(links)>1)+1)))
+                coverage=len(links)/max(1,min(len(dx),len(dy)))
+                merit=(len(links)+.5*longest-.25*diff.sum()/tol
+                       -.12*np.median(residual)/tol+.08*coverage+.05*abs(r[i]))
+                candidates.append(dict(start=float(lags[i]),r=float(r[i]),beats=len(used),
+                    overlap=float(cnt[i]*dt),residual=float(np.median(residual)),
+                    intervals=len(links),longest=longest,tolerance=tol,merit=float(merit),
+                    median_error=float(np.median(diff)),coverage=coverage,
+                    rows=[(float(lo+px[q[h]]*dt),float(dx[q[h]]*dt),float(dy[p[h]]*dt),
+                           float(abs(dx[q[h]]-dy[p[h]])*dt*1000)) for h in links]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c:(-round(c["merit"],8),abs(c["start"]-start)))
+    best=candidates[0]
+    rival=next((v for v in candidates if abs(v["start"]-best["start"])>max(.15,2*tol)
+                and v["merit"]>=best["merit"]*.90),None)
+    best["rival"]=rival["start"] if rival else None
+    return best
 
 
 def fm26_apply(keys,values):
@@ -52347,6 +52392,9 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         motion=video[1]*video[3]
         local=st.checkbox("Refine near current starts only",value=False,key=base+"local")
         radius=st.number_input("Search within ± s",value=2.,min_value=.01,step=.1,key=base+"radius") if local else None
+        tolerance=st.select_slider("Peak interval tolerance (ms)",options=[10,20,30,50,75,100,125,150,200,250],
+            value=int(saved.get("interval_ms",100)),key=base+"tol27",
+            help="Maximum difference between corresponding beat intervals. The minimum effective tolerance is one comparison sample.")
         both=st.button("Suggest both AFM starts",key=base+"both")
         fits=[]
         starts=[]
@@ -52360,29 +52408,33 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
                 starts.append(start)
                 st.caption(f"Original duration {durations[i]:.3f} s")
                 requested=st.button(f"Suggest AFM {i+1} start",key=k+"find")
-                config_key=(split,radius,start if local else None)
+                config_key=(split,radius,start if local else None,tolerance)
                 if both or requested:
-                    fit=fm26_match((vt,motion),forces[i],lo,hi,start,radius)
+                    fit=fm26_match((vt,motion),forces[i],lo,hi,start,radius,tolerance)
                     state[k+"fit"]=(config_key,fit)
                 result=state.get(k+"fit")
                 fit=result[1] if result and result[0]==config_key else None
                 fits.append(fit)
                 if fit:
-                    st.button(f"Apply {fit['start']:.4f} s · r = {fit['r']:.3f}",key=k+"apply",
+                    st.button(f"Apply {fit['start']:.4f} s · {fit['intervals']} matching intervals",key=k+"apply",
                               on_click=fm_take_offset,args=(k+"start",fit["start"]))
                     st.caption(f"{fit['beats']} peak matches · {fit['overlap']:.2f} s valid overlap")
+                    st.caption(f"Longest sequence · {fit['longest']} intervals in a row. Median spacing difference · {fit['median_error']*1000:.1f} ms.")
+                    st.caption(f"Effective tolerance · {fit['tolerance']*1000:.1f} ms. Signal correlation · {fit['r']:.3f}.")
+                    if st.checkbox("Show matched intervals",key=k+"details27"):
+                        st.dataframe(pd.DataFrame(fit["rows"],columns=["Video peak (s)","Video interval (s)","AFM interval (s)","Difference (ms)"]).round(4),hide_index=True,**STRETCH)
                     if fit["residual"] is not None:
                         st.caption(f"Median absolute peak separation {1000*fit['residual']:.0f} ms after alignment")
                     if fit["rival"] is not None:
                         st.warning(f"Another shift at {fit['rival']:.3f} s fits nearly as well. Verify the beat or narrow the search.")
-                    if fit["beats"]<2 or abs(fit["r"])<.3:
+                    if fit["longest"]<2 or fit["coverage"]<.4:
                         st.caption("Limited agreement. Review the proposed position manually.")
                 elif result and result[0]==config_key:
-                    st.caption("Insufficient agreement or coverage. Keep the manual start or try another search window.")
-        if all(f and f["rival"] is None and f["beats"]>=2 and abs(f["r"])>=.3 for f in fits):
+                    st.caption("No matching peak intervals with enough overlap. Check the reference and timing or adjust the tolerance.")
+        if all(f and f["rival"] is None and f["longest"]>=2 and f["coverage"]>=.4 for f in fits):
             st.button("Apply both suggested starts",key=base+"acceptboth",on_click=fm26_apply,
                 args=([base+"0start",base+"1start"],[f["start"] for f in fits]))
-        st.caption("The search uses shortening peaks and detrended force of either polarity in each interval. The signed correlation refers to the processed traces. For physiological delay measurements use independent timestamps.")
+        st.caption("The search matches successive peak spacings and favors longer matching sequences. Each AFM moves as one recording. Repeated rhythms can give several possible start times. Use independent timestamps for physiological delays.")
     if direct:
         st.caption(f"Reference · Sarcomere shortening from video · {np.isfinite(sarco).mean():.1%} valid samples")
     else:
@@ -52401,7 +52453,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         st.caption("Only samples in each assigned interval are shown. Hidden samples · "+", ".join(
                    f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
     if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
-        config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref)
+        config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance)
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
