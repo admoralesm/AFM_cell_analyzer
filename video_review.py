@@ -305,6 +305,7 @@ def flag_indices(result):
              "Cell match below threshold": frames[~np.isfinite(score) | (score < CELL_MATCH_THRESHOLD)]}
     if result.get("tracking_method")=="adaptive_reference_v1":
         flags["Cell recovered"] = frames[arr("cell_tracking_state")==2]
+        flags["Partially visible endpoint"] = frames[arr("cell_tracking_state")==4]
         flags["Single visible cell piece"] = frames[arr("cell_tracking_state")==3]
         if result.get("probe"):
             flags["Sphere recovered"] = frames[arr("sphere_tracking_state")==2]

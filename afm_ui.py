@@ -17990,7 +17990,7 @@ def classic_tracking_inspector(res):
     if res.get("probe") and not state["sphere_ok"]:
         st.warning("Sphere center unavailable or outside the visible frame. No measured sphere circle is drawn.")
     if res.get("tracking_method")=="adaptive_reference_v1" and state["row"] is not None and not state["unread"]:
-        labels={0:"Unavailable",1:"Continuous match",2:"Recovered",3:"One visible piece"}
+        labels={0:"Unavailable",1:"Continuous match",2:"Recovered",3:"One visible piece",4:"Partially visible endpoint"}
         cc=state.get("cell_tracking_state")
         ss=state.get("sphere_tracking_state")
         conf_=state.get("sphere_tracking_score")
@@ -18224,6 +18224,9 @@ def standard_trace_window(res):
 def classic_auto_results_panel(res):
     """Primary chart first. Do not build any expensive details on ordinary reruns."""
     st.subheader("Cell shortening over time")
+    partial35=np.asarray(res.get("cell_tracking_state",[]))==4
+    if np.any(partial35):
+        st.caption(f"Partial endpoint matches · {int(partial35.sum()):,} of {len(partial35):,} frames. One end was partly covered. Check these estimates in frame review before interpreting peak heights.")
     if hasattr(st,"fragment"):st.fragment(standard_trace_window)(res)
     else:standard_trace_window(res)
     if hasattr(st,"fragment"):
@@ -18745,7 +18748,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|standard16"
+    signature += "|partial35"
     if box_params is not None:signature+="|box"+repr(box_params)
 
     s=st.session_state

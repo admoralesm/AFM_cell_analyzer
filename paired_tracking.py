@@ -27,8 +27,90 @@ class EndPair:
                     self.ready=False
         self.shift=np.zeros((2,2)); self.lost=0
 
+        self.partial=False
+        self.anchor=0
+    def _partial(self,img,k,anchor):
+        """Correlate the observable part of an endpoint, excluding the dark probe.
+
+        Recompute both means and variances for the visible pixels at each
+        translation. The other end only seeds the search, never the length.
+        """
+        cv=self.cv
+        t=self.templates[k]
+        h,w=t.shape
+        pad=max(10,int(self.L*.21))
+        center=self.origin[k]+anchor
+        lt=np.maximum(0,np.rint(center-pad).astype(int))
+        x,y=lt
+        roi=img[y:int(center[1]+h+pad),x:int(center[0]+w+pad)]
+        if roi.shape[0]<h or roi.shape[1]<w or roi.min()>.35:return None
+        m=np.ones_like(t) if self.masks is None else self.masks[k].astype('float32')
+        v=(roi>.34).astype('float32')
+        z=roi*v
+        def dot(a,b):
+            return cv.matchTemplate(a,b,cv.TM_CCORR)
+        n=np.maximum(dot(v,m),1)
+        a=dot(z,m); b=dot(v,m*t)
+        var=np.maximum(0,dot(z*z,m)-a*a/n)
+        refvar=np.maximum(0,dot(v,m*t*t)-b*b/n)
+        score=(dot(z,m*t)-a*b/n)/np.sqrt(np.maximum(1e-9,var*refvar))
+        # Require structure in both views and a meaningful visible fraction.
+        ok=(n>=max(60,.22*m.sum()))&(n<.93*m.sum())&(refvar>.025**2*n)&(var>.02**2*n)
+        yy,xx=np.indices(n.shape)
+        dx=xx+x-center[0];dy=yy+y-center[1]
+        ok&=np.abs(dx*self.axis[1]-dy*self.axis[0])<max(5,.055*self.L)
+        # Compare differential endpoint motion, cancelling rigid stage travel.
+        prior=self.shift[k]-self.shift[1-k] if self.lost<4 else np.zeros(2)
+        change=np.hypot(dx-prior[0],dy-prior[1])
+        near=change<=max(4.,.05*self.L)
+        ok &= ((score>.54)|((score>.49)&near&(self.lost<4)))
+        ok &= ((np.hypot(dx,dy)<.11*self.L)|(score>.72))
+        ok &= ((change<max(9.,.09*self.L))|(score>.72))
+        quality=np.where(ok,score-.009*change-.002*np.hypot(dx,dy),-2.)
+        j,i=np.unravel_index(quality.argmax(),quality.shape)
+        if not (0<i<n.shape[1]-1 and 0<j<n.shape[0]-1 and .49<score[j,i]<=1.001):return None
+        def sub(l,c,r):
+            d=l+r-2*c
+            return float(np.clip(.5*(l-r)/d,-.5,.5)) if d<-1e-6 else 0.
+        u=sub(*score[j,i-1:i+2]);v1=sub(*score[j-1:j+2,i])
+        shift=lt+[i+u,j+v1]-self.origin[k]
+        return shift,float(score[j,i])
+
+    def _recover(self,img,wide):
+        cv=self.cv
+        for k in (self.anchor,1-self.anchor):
+            t=self.templates[k]
+            pad=int(max(60,1.25*self.L)) if wide else max(14,self.r)
+            for x,y,confidence in _peak_candidates(cv,img,t,self.origin[k]+self.shift[k],pad,2):
+                if confidence<(.78 if wide else .70):continue
+                tile=_crop(img,x,y,*t.shape)
+                if tile is None or np.mean(tile<.47)>.1:continue
+                anchor=np.array([x,y])-self.origin[k]
+                found=self._partial(img,1-k,anchor)
+                if found is None:continue
+                other,score=found
+                a,b=(anchor,other) if k==0 else (other,anchor)
+                vector=self.axis*self.L+b-a
+                length=np.linalg.norm(vector)
+                if not .77*self.L<length<1.10*self.L:continue
+                self.anchor=k
+                self.shift=np.array([a,b])
+                self.lost=0
+                self.partial=True
+                return (a+b)/2,vector/length,length,min(score,confidence),4
+        return None
+
     def step(self,img):
-        for pad in ([max(8,int(.7*self.r)),max(45,3*self.r)] if not self.lost else [max(45,3*self.r)]):
+        if self.partial:
+            hit=self._recover(img,False)
+            if hit is not None:return hit
+
+        pads=[max(45,3*self.r)]
+        if not self.lost:
+            pads.insert(0,max(8,int(.7*self.r)))
+        if self.lost and self.lost%8==1:
+            pads.append(int(1.25*self.L))
+        for pad in pads:
             choices=[]
             for k,t in enumerate(self.templates):
                 origin=self.origin[k]+self.shift[k]
@@ -36,6 +118,7 @@ class EndPair:
                        masked_candidates(self.cv,img,t,self.masks[k],origin,pad))
                 candidates=[]
                 for x,y,s in peaks:
+                    if pad>max(45,3*self.r) and s<.78:continue
                     if s<((.63 if pad<40 else .65) if self.masks is not None else (.53 if pad<40 else .60)):continue
                     tile=_crop(img,x,y,*t.shape)
                     if tile is None:continue
@@ -62,9 +145,12 @@ class EndPair:
             if best is not None:
                 _,a,b,conf,axis,length=best
                 self.shift=np.array([a,b])
+                self.partial=False
                 state=2 if self.lost or pad>=40 else 1
                 self.lost=0
                 return (a+b)/2,axis,length,conf,state
+        hit=self._recover(img,self.lost%8==0)
+        if hit is not None:return hit
         self.lost+=1
         return None
 
