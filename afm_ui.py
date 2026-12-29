@@ -52327,10 +52327,166 @@ def fm25_plot(video,forces,split,starts,flip,names):
     return fig,segments
 
 
+def fm28_portrait(cell,entries,v,saved,prefix,slot):
+    import html
+    previous=saved.get("portrait28",{})
+    try:
+        pics=db_pictures([cell]).get(cell,[]) or []
+        pics=[p for p in pics if p.get("kind") in ("video","image") and
+              (p.get("large") or p.get("thumb") or p.get("kind")=="image")]
+    except Exception:
+        pics=[]
+    if not pics:
+        slot.caption("Add a cell image or a video with a preview in the cell gallery.")
+        return previous
+    target=fm24_text(entries[v][1].get("video_source_name"))
+    names=[p["name"] for p in pics]
+    pick=next((k for k in [previous.get("source"),target,
+               next((p["name"] for p in pics if p["kind"]=="image"),"")] if k in names),names[0])
+    with st.expander("Adjust cell profile"):
+        name=st.selectbox("Image or video frame",names,index=names.index(pick),key=prefix+"source28")
+        zoom=st.slider("Zoom",1.,5.,float(previous.get("zoom",1.6)),.1,key=prefix+"zoom28")
+        x=st.slider("Horizontal center (%)",0,100,int(previous.get("x",50)),key=prefix+"x28")
+        y=st.slider("Vertical center (%)",0,100,int(previous.get("y",50)),key=prefix+"y28")
+    pic=pics[names.index(name)]
+    try:
+        src=cells_picture_src(cell,pic,height=760)
+    except Exception:
+        src=""
+    with slot.container():
+        st.markdown("**Cell profile**")
+        if src and str(src).startswith(("https://","data:image/")):
+            st.markdown(f'<div style="overflow:hidden;background:#101c27;height:355px;border-radius:12px;position:relative">'
+                f'<img alt="Cell profile" src="{html.escape(str(src),quote=True)}" style="position:absolute;left:50%;top:50%;width:{zoom*100}%;max-width:none;height:{zoom*100}%;object-fit:contain;transform:translate(-{x}%,-{y}%)"></div>',unsafe_allow_html=True)
+        else:
+            st.caption("No preview available. Choose another image.")
+        st.caption(("Video frame · " if pic["kind"]=="video" else "Image · ")+name)
+    return dict(source=name,zoom=zoom,x=x,y=y)
+
+
+def fm28_place(curve,anchor):
+    t,y=curve[:2]
+    if len(t)<4 or np.isfinite(y).sum()<4 or curve[2]!="nN":
+        raise ValueError("Choose a calibrated force curve recorded against time.")
+    base=np.nanmedian(y[:max(3,len(y)//10)])
+    if not np.isfinite(base):
+        base=np.nanmedian(y)
+    peak=int(np.nanargmax(abs(y-base)))
+    if np.nanmax(y)==np.nanmin(y):
+        raise ValueError("The curve is flat.")
+    return t-t[peak]+anchor,peak
+
+
+def fm28_probe(cell,entry,lo,hi):
+    import io
+    if entry[0]!="video":
+        return None
+    for filename in ("timeseries.csv","classic_timeseries.csv"):
+        try:
+            raw=cells_item_file(cell_store(),cell,"data",entry[1],filename)
+            frame=pd.read_csv(io.BytesIO(bytes(raw)))
+            t=pd.to_numeric(frame["t_s" if "t_s" in frame else "time_s"],errors="coerce").to_numpy(float)
+            t=t-t[0]
+            gap=pd.to_numeric(frame["probe_cell_gap_px"],errors="coerce").to_numpy(float)
+            valid=(t>=lo)&(t<=hi)&np.isfinite(gap)
+            if valid.sum()<5:
+                continue
+            smooth=pd.Series(np.where(valid,gap,np.nan)).rolling(5,center=True,min_periods=3).median().to_numpy()
+            smooth[~valid]=np.nan
+            if np.nanmax(smooth)>np.nanmin(smooth):
+                return float(t[np.nanargmin(smooth)])
+        except Exception:
+            continue
+    return None
+
+
+def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig):
+    options=[k for k,e in entries.items() if e[0] in ("force","beats") and k not in (first,last)]
+    try:
+        tags=cells_tags(cell) if options else {}
+    except Exception:
+        tags={}
+    suggested=[k for k in options if "compression" in (entries[k][2]+" "+
+        str(tags.get(fm24_text(entries[k][1].get("file")),""))).lower()]
+    singles=[k for k in options if entries[k][0]=="force"]
+    initial=suggested[0] if len(suggested)==1 else singles[0] if len(singles)==1 and not suggested else ""
+    old=saved.get("compression28") or {}
+    if not options and not old:
+        st.caption("To add the compression trace, save its time profile in Single force curve for this cell.")
+        return None,True
+    with st.expander("Compression between AFM recordings",expanded=False):
+        opts=[""]+options
+        if "compression28" not in saved:
+            old={"source":initial}
+        chosen=st.selectbox("Compression source",opts,
+            index=opts.index(old["source"]) if old.get("source") in opts else 0,
+            format_func=lambda k:entries[k][2] if k else "No compression curve",key=base+"compression28")
+        if not chosen:
+            if old.get("source") and old["source"] not in opts:
+                st.caption("Previously saved curve unavailable. Choose another source.")
+            return None,True
+        if not all(len(t) for t,_,_ in segments):
+            return None,False
+        lo,hi=float(segments[0][0][-1]),float(segments[1][0][0])
+        try:
+            curve=fm24_trace(cell,entries[chosen],False)
+            shifted,peak=fm28_place(curve,0.)
+        except Exception:
+            st.warning("This curve needs calibrated force and elapsed time. Save it from Single force curve first.")
+            return old,False
+        import hashlib
+        key=base+hashlib.sha256(chosen.encode()).hexdigest()[:12]
+        center=(lo+hi)/2
+        end=float(fig.layout.xaxis.range[1])
+        padding=max(1.,float(np.ptp(shifted))/2)
+        searchlo,searchhi=max(0.,lo-padding),min(end,hi+padding)
+        prev=old if old.get("source")==chosen else {}
+        st.caption(f"AFM transition {lo:.3f}–{hi:.3f} s · compression duration {np.ptp(shifted):.3f} s. The peak starts at the midpoint between the recordings.")
+        st.caption("The compression uses a separate vertical scale. Its timing is approximate unless independently verified.")
+        anchor=st.number_input("Video time of compression peak (s)",value=float(prev.get("anchor",center)),step=.01,format="%.4f",key=key+"anchor")
+        st.button("Center peak between recordings",key=key+"center",on_click=fm_take_offset,args=(key+"anchor",float(center)))
+        if st.button("Find closest probe approach in video",key=key+"find"):
+            st.session_state[key+"probe"]=(lo,hi,fm28_probe(cell,entries[v],searchlo,searchhi))
+        result=st.session_state.get(key+"probe")
+        if result and result[:2]==(lo,hi):
+            if result[2] is None:
+                st.caption("No varying probe-to-cell gap saved in this interval. Use a known video event time.")
+            else:
+                st.button(f"Match peak to closest approach at {result[2]:.3f} s",key=key+"use",
+                          on_click=fm_take_offset,args=(key+"anchor",result[2]))
+        st.caption("Peak uses the largest absolute departure from the initial baseline. Closest approach is a visual timing estimate.")
+        t=shifted+anchor
+        if not 0<=anchor<=end:
+            st.warning("Choose a peak time inside the video.")
+            return old,False
+        if t[0]<0 or t[-1]>end:
+            st.caption("Parts of this curve extend outside the video window.")
+        fig.update_layout(height=530,yaxis=dict(domain=[.68,1]),yaxis2=dict(domain=[0,.36]))
+        tx,yy=fm24_thin(t,curve[1])
+        fig.add_trace(go.Scattergl(x=tx,y=yy,mode="lines",name="Compression",xaxis="x",yaxis="y3",
+                      line=dict(color="#a03985",width=2.4),hovertemplate="%{x:.4f} s · %{y:.4g} nN<extra>Compression</extra>"))
+        fig.update_layout(yaxis3=dict(title="Press (nN)",domain=[.415,.615],anchor="x",side="left",showgrid=False,
+                                      color="#a03985",zeroline=False,automargin=True))
+        fig.add_shape(type="rect",xref="x",yref="paper",x0=float(t[0]),x1=float(t[-1]),y0=0,y1=1,fillcolor="#a03985",opacity=.075,line_width=0,layer="below")
+        fig.add_shape(type="line",xref="x",yref="paper",x0=anchor,x1=anchor,y0=0,y1=1,line=dict(color="#a03985",width=1,dash="dot"))
+        fig.add_trace(go.Scatter(x=[anchor],y=[curve[1][peak]],xaxis="x",yaxis="y3",mode="markers",marker=dict(color="#a03985",size=7),showlegend=False,
+                     hovertemplate="Estimated peak · %{x:.3f} s · %{y:.4g} nN<extra></extra>"))
+        fig.add_annotation(x=anchor,xref="x",y=.635,yref="paper",text=f"Compression ≈ {anchor:.2f} s",showarrow=False,
+                           font=dict(color="#902265",size=12),bgcolor="rgba(255,255,255,.85)")
+        st.caption(f"Compression {t[0]:.3f}–{t[-1]:.3f} s · peak {curve[1][peak]:.4g} nN")
+        if st.checkbox("Magnify compression curve",key=key+"magnify"):
+            detail=go.Figure(go.Scattergl(x=tx,y=yy,mode="lines",line=dict(color="#a03985",width=2)))
+            detail.add_vline(x=anchor,line_dash="dot",line_color="#a03985")
+            detail.update_layout(height=260,margin=dict(l=8,r=8,t=12,b=10),template="plotly_white",
+                xaxis_title="Estimated video time (s)",yaxis_title="Compression (nN)")
+            st.plotly_chart(detail,key=key+"detail",**STRETCH)
+        return dict(source=chosen,anchor=anchor,estimated=True),True
+
+
 def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     import hashlib,json,uuid
     state=st.session_state
-    st.markdown("### Two AFM recordings on one video timeline")
+    st.markdown("### Force and motion" if scope=="cell" else "### Two AFM recordings on one video timeline")
     if state.pop(prefix+"done",False):
         st.success("Timeline saved to this cell.")
     saved=saved.get("timeline25",{})
@@ -52338,7 +52494,14 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         return st.selectbox(title,keys,index=keys.index(default) if default in keys else 0,
             format_func=lambda k:str(list(entries).index(k)+1)+" · "+entries[k][2] if k in entries else "—",
             key=prefix+key)
-    chart=st.empty()
+    profile_slot28=None
+    if scope=="cell" and saved:
+        left28,right28=st.columns([1,2.5],gap="medium")
+        profile_slot28=left28.empty()
+        chart=right28.empty()
+    else:
+        chart=st.empty()
+
     summary=st.empty()
     with st.expander("Choose the video and place each AFM recording",expanded=scope=="tab"):
         v=choose("Continuous video",video_ids,saved.get("video"),"vid")
@@ -52441,6 +52604,14 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     else:
         st.caption("Reference · Whole-cell motion. Individual sarcomere spacing is not used.")
     fig,segments=fm25_plot(video,forces,split,starts,flip,["AFM 1","AFM 2"])
+    portrait28=saved.get("portrait28",{})
+    if profile_slot28 is not None:
+        portrait28=fm28_portrait(cell,entries,v,saved,base,profile_slot28)
+    compression28,ready28=fm28_compression(cell,entries,v,first,last,saved,base,segments,fig)
+    if not ready28:
+        st.warning("Compression could not be placed. Check the compression settings before saving.")
+    if compression28 and ready28:
+        st.caption(f"Compression · estimated peak at {compression28['anchor']:.3f} s · {entries[compression28['source']][2]}")
     chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
     spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
            for i,(t,y,n) in enumerate(segments)]
@@ -52453,8 +52624,10 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     elif any(n for t,y,n in segments):
         st.caption("Only samples in each assigned interval are shown. Hidden samples · "+", ".join(
                    f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
+    usable=usable and ready28
     if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
         config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance)
+        config.update(compression28=compression28,portrait28=portrait28)
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
@@ -52495,7 +52668,8 @@ def fm24_panel(cell,rows,scope):
         layout=st.radio("Layout",["Two AFM intervals above one video","Other comparisons"],
                         horizontal=True,key=prefix+"layout25")
         if layout=="Two AFM intervals above one video":
-            return fm25_panel(cell,entries,forces+pairs,videos+pairs,timeline,"timeline25_"+prefix,scope)
+            ordered=[k for k in forces if entries[k][0]!="force"]+pairs+[k for k in forces if entries[k][0]=="force"]
+            return fm25_panel(cell,entries,ordered,videos+pairs,timeline,"timeline25_"+prefix,scope)
     def uid(x):
         return hashlib.sha256(str(x).encode()).hexdigest()[:14]
     def label(k):
@@ -58563,7 +58737,11 @@ def cells_one(store, items):
     with st.container():
         fm24_panel(cell,rows+overlay_rows,"cell")
         st.markdown("#### Cell image and video data")
-        cells_at_a_glance(store, cell, card, mine)
+        if any("timeline25" in str(row.get("fm_overlay24","")) for row in overlay_rows):
+            with st.expander("Cell measurements and video details"):
+                cells_at_a_glance(store, cell, card, mine)
+        else:
+            cells_at_a_glance(store, cell, card, mine)
         cells_width_panel(cell)
         cells_normal_panel(store,cell,mine,files)
         if st.toggle("Show recording and saved contraction profile", value=True, key=f"afm_video_preview_{cell}"):
