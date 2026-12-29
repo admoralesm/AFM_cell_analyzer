@@ -16209,7 +16209,10 @@ def fm_trace_csv(res, um):
     L = np.asarray(res.get("length_seen_px"), dtype=np.float64)
     ok = (np.asarray(res.get("measurable"), dtype=bool)
           if res.get("measurable") is not None else np.isfinite(L))
+    sl=res.get("sl_px")
+    extra={"sarcomere_length_px":np.asarray(sl,float)} if res.get("sl_found") and np.shape(sl)==L.shape and L.ndim==1 else {}
     return pd.DataFrame({
+        **extra,
         "t_s": np.asarray(res.get("t"), dtype=np.float64),
         "length_pct": np.asarray(res.get("length_pct"), dtype=np.float64),
         f"length_{'µm' if k else 'px'}": L * (k or 1.0),
@@ -17235,6 +17238,8 @@ def classic_save_run_panel(res, path):
                          "shortening_rate_pct_s":-np.asarray(sp["rate_pct"],float),
                          "shortening_speed":-np.asarray(sp["rate_u"],float),
                          "sarcomere_length":np.asarray(sp["sl_u"],float)})
+                if "sl_pct" in sp and np.shape(sp["sl_pct"])==(len(trace),):
+                    trace["sarcomere_shortening_pct"]=-np.asarray(sp["sl_pct"],float)
                 for key in ("cell_dx","cell_dy","cell_score","cell_tracking_state","cell_matching_parts",
                             "probe_x","probe_y","sphere_tracking_state","sphere_tracking_score"):
                     if key in edited and np.asarray(edited[key]).shape==(len(trace),):
@@ -17608,6 +17613,8 @@ def classic_keep_box(res, sp, files, stem):
                           "length_pct": pct, "shortening_pct": -pct,
                           "measurable": good.astype(int),
                           "length_px": ref * (1 + pct/100.0)})
+    if res.get("sl_found") and np.shape(res.get("sl_px"))==(len(trace),):
+        trace["sarcomere_length_px"]=np.asarray(res["sl_px"],float)
     if scale:
         trace["length_um"] = trace["length_px"] * scale
     keep = {"timeseries.csv": trace.to_csv(index=False)}
@@ -51873,11 +51880,155 @@ def fm24_list(rows):
     return entries
 
 
+def fm26_sarco(df):
+    """Return shortening positive, preserving missing frames and the original clock."""
+    for key in ("sarcomere_shortening_pct","sarcomere_length_change_pct",
+                "sarcomere_length","sarcomere_length_um","sarcomere_length_px"):
+        if key not in df:
+            continue
+        x=pd.to_numeric(df[key],errors="coerce").to_numpy(dtype=float,copy=True)
+        x[~np.isfinite(x)]=np.nan
+        for flag in ("measurable","sarcomere_valid","sl_valid"):
+            if flag in df:
+                x[~(pd.to_numeric(df[flag],errors="coerce").to_numpy(float)>.5)]=np.nan
+        if key.endswith("_pct"):
+            if "change" in key:
+                x=-x
+        else:
+            x[x<=0]=np.nan
+            if np.isfinite(x).sum()<10:
+                continue
+            # Use the video engine's five-second baseline convention.
+            tcol=next((c for c in ("t_s","time_s","Time (s)") if c in df),df.columns[0])
+            t=pd.to_numeric(df[tcol],errors="coerce").to_numpy(float)
+            dt=np.diff(t)
+            if not np.any(dt>0):
+                continue
+            w=max(5,min(len(x),int(round(5/np.median(dt[dt>0])))))|1
+            baseline=pd.Series(x).rolling(w,center=True,min_periods=3).median().to_numpy()
+            x=100*(1-x/baseline)
+        if np.isfinite(x).sum()>=10 and np.nanstd(x)>1e-9:
+            return x
+    return None
+
+
+def fm26_match(video,force,lo,hi,start,radius=None):
+    """Masked, locally normalized correlation with beat-timing confirmation."""
+    tv,yv=video[:2]
+    tf,yf=force[:2]
+    tf=tf-tf[0]
+    dt=max(float(np.median(np.diff(tv))),float(np.median(np.diff(tf))),
+           max(hi-lo,tf[-1])/90000,.001)
+    def features(t,y,left,right):
+        grid=np.arange(left,right,dt)
+        if grid.size<15:
+            return None
+        z=np.interp(grid,t,y,left=np.nan,right=np.nan)
+        valid=np.isfinite(z)
+        if valid.sum()<max(12,.25*len(z)):
+            return None
+        series=pd.Series(z)
+        base=series.rolling(max(5,int(2./dt)|1),center=True,min_periods=3).median()
+        residual=(series-base).rolling(max(1,int(.035/dt)|1),center=True,min_periods=1).mean().to_numpy()
+        valid &= np.isfinite(residual)
+        if valid.sum()<12:
+            return None
+        amp=np.abs(residual[valid])
+        cap=max(float(np.percentile(amp,99.5))*1.5,float(np.median(amp))*6)
+        if cap<=1e-14:
+            cap=float(np.max(amp))
+        if cap<=1e-14:
+            return None
+        values=np.where(valid,np.clip(residual/cap,-1,1),0.)
+        return values,valid
+    a=features(tv,yv,lo,hi)
+    b=features(tf,yf,0,tf[-1])
+    if a is None or b is None:
+        return None
+    x,m=a
+    y,n=b
+    size=1<<(len(x)+len(y)-2).bit_length()
+    def peaks(v,mask):
+        # Select prominent local maxima, keeping separated beats.
+        threshold=max(.15*np.max(v),4*np.median(np.abs(v[mask])))
+        c=np.flatnonzero((v[1:-1]>v[:-2])&(v[1:-1]>=v[2:])&(v[1:-1]>threshold))+1
+        c=c[mask[c-1]&mask[c]&mask[c+1]]
+        blocked=np.zeros(len(v),bool)
+        keep=[]
+        gap=max(1,round(.16/dt))
+        for i in c[np.argsort(-v[c])]:
+            if not blocked[i]:
+                keep.append(i)
+                blocked[max(0,i-gap):i+gap+1]=True
+        return np.sort(np.asarray(keep,int))
+    def pulses(ids,length):
+        p=np.zeros(length)
+        p[ids]=1
+        w=min((length-1)//2,max(1,int(.12/dt)))
+        return np.convolve(p,np.exp(-.5*(np.arange(-w,w+1)*dt/.045)**2),mode="same")
+    px=peaks(x,m)
+    py=[peaks(y,n),peaks(-y,n)]
+    X=np.fft.rfft([m,x,x*x,pulses(px,len(x))],size)
+    Y=np.fft.rfft(np.array([n,y,y*y]+[pulses(ids,len(y)) for ids in py])[:,::-1],size)
+    def corr(i,j):
+        return np.fft.irfft(X[i]*Y[j],size)[:len(x)+len(y)-1]
+    cnt=np.rint(corr(0,0))
+    denom=np.maximum(1,cnt)
+    sx,sy=corr(1,0),corr(0,1)
+    vx,vy=corr(2,0)-sx*sx/denom,corr(0,2)-sy*sy/denom
+    lags=lo+np.arange(1-len(y),len(x))*dt
+    overlap=min(len(x),len(y))
+    ok=(cnt>=max(10,.55*min(m.sum(),n.sum()),.20*overlap))&(vx>1e-8)&(vy>1e-8)
+    ok&=(lags>=lo-.15*tf[-1])&(lags+tf[-1]<=hi+.15*tf[-1]+max(0,tf[-1]-(hi-lo)))
+    if radius is not None:
+        ok&=abs(lags-start)<=radius
+    if not ok.any():
+        return None
+    r=np.clip((corr(1,1)-sx*sy/denom)/np.sqrt(np.maximum(vx*vy,1e-20)),-1,1)
+    scores=[]
+    for j,sign in enumerate((1,-1)):
+        sc=sign*r
+        if len(px)>=2 and len(py[j])>=2:
+            scale=np.sqrt(np.sum(pulses(px,len(x))**2)*np.sum(pulses(py[j],len(y))**2))
+            sc=.65*sc+.35*corr(3,3+j)/max(scale,1e-9)
+        coverage=np.minimum(1,cnt/min(m.sum(),n.sum()))
+        scores.append(np.where(ok,sc*(.65+.35*coverage),-np.inf))
+    score=np.maximum(*scores)
+    i=int(np.argmax(score))
+    j=int(scores[1][i]>scores[0][i])
+    if score[i]<.16 or abs(r[i])<.10:
+        return None
+    # Keep a runner-up from a distinct lag to flag periodic ambiguity.
+    other=ok&(abs(lags-lags[i])>max(.22,4*dt))
+    rival=int(np.argmax(np.where(other,score,-np.inf))) if other.any() else None
+    ambiguous=rival is not None and score[rival]>=score[i]-.06
+    lag=float(lags[i])
+    # Avoid double-counting beats when two force peaks flank one shortening.
+    candidates=py[j]+i-len(y)+1
+    matches=[]
+    pos=0
+    tol=max(.12,2*dt)
+    for idx in candidates:
+        while pos<len(px) and (idx-px[pos])*dt>tol:
+            pos+=1
+        if pos<len(px) and abs(px[pos]-idx)*dt<=tol:
+            matches.append((px[pos]-idx)*dt)
+            pos+=1
+    return dict(start=lag,r=float(r[i]),beats=len(matches),overlap=float(cnt[i]*dt),
+                rival=float(lags[rival]) if ambiguous else None,
+                residual=float(np.median(np.abs(matches))) if matches else None)
+
+
+def fm26_apply(keys,values):
+    for key,value in zip(keys,values):
+        st.session_state[key]=float(value)
+
+
 def fm24_trace(cell,entry,motion):
     import io
     k,r,label=entry
     item=fm24_text(r["item_id"])
-    key=(cell,k,item,fm24_text(r.get("saved_at")),motion)
+    key=("v26",cell,k,item,fm24_text(r.get("saved_at")),motion)
     cache=st.session_state.setdefault("_fm24_traces",{})
     if key in cache:
         return cache[key]
@@ -51886,8 +52037,24 @@ def fm24_trace(cell,entry,motion):
         raw=cells_item_file(store,cell,"data" if k=="video" else k,item,filename)
         return pd.read_csv(io.BytesIO(bytes(raw)))
     modern=k=="force_motion" and fm24_text(r.get("Overlay force unit"))!=""
+    sarco=None
     if motion:
         df=table("timeseries.csv" if k=="video" else "motion.csv")
+        sarco=fm26_sarco(df)
+        if k=="video" and sarco is None and not any("sarcomere" in str(c).lower() for c in df):
+            # Legacy exports kept the frame-level striation channel in a companion file.
+            try:
+                companion=table("classic_timeseries.csv")
+                key_t="t_s" if "t_s" in df else "time_s"
+                if len(companion)==len(df) and np.allclose(
+                        df[key_t].to_numpy(float),companion["time_s"].to_numpy(float),
+                        rtol=0,atol=.0006):
+                    if "measurable" in df:
+                        companion["measurable"]=df["measurable"]
+                    sarco=fm26_sarco(companion)
+            except Exception:
+                # Some older analyses only saved whole-cell motion.
+                pass
         names={str(c).lower():c for c in df}
         tx=next((names[n] for n in ("time_s","t_s","time (s)") if n in names),df.columns[0])
         yc=next((names[n] for n in ("length_pct","shortening_pct") if n in names),
@@ -51952,9 +52119,13 @@ def fm24_trace(cell,entry,motion):
     if len(gaps):
         y=np.insert(y,gaps+1,np.nan)
         t=np.insert(t,gaps+1,(t[gaps]+t[gaps+1])/2)
-    result=(t,y,unit,polarity,str(yc))
+    if sarco is not None:
+        sarco=sarco[order][keep]
+        if len(gaps):
+            sarco=np.insert(sarco,gaps+1,np.nan)
+    result=(t,y,unit,polarity,str(yc),sarco)
     cache[key]=result
-    while len(cache)>16 or (len(cache)>1 and sum(a[0].nbytes+a[1].nbytes for a in cache.values())>64000000):
+    while len(cache)>16 or (len(cache)>1 and sum(sum(x.nbytes for x in a if isinstance(x,np.ndarray)) for a in cache.values())>64000000):
         cache.pop(next(iter(cache)))
     return result
 
@@ -52038,7 +52209,7 @@ def fm24_chart(runs,mode,zoom):
         for j,trace in enumerate((a,b)):
             if trace is None:
                 continue
-            t,y,unit,_,channel=trace
+            t,y,unit,_,channel=trace[:5]
             t=t+shift+(delay if j else 0.)
             if relative:
                 center=np.nanmedian(y)
@@ -52093,12 +52264,15 @@ def fm25_plot(video,forces,split,starts,flip,names):
                           opacity=.055,line_width=0,layer="below",row=1,col=1)
     vt,vy=video[:2]
     tx,vy=fm24_thin(vt-vt[0],-vy if flip else vy)
-    fig.add_trace(go.Scattergl(x=tx,y=vy,mode="lines",name="Video",
+    direct=video[4]=="Sarcomere shortening"
+    fig.add_trace(go.Scattergl(x=tx,y=vy,mode="lines",name="Sarcomere shortening" if direct else "Video · whole cell",
                   line=dict(color="#087c71",width=1.6),connectgaps=False),row=2,col=1)
     fig.add_vline(x=split,line_dash="dot",line_width=1,line_color="#8494a7",row=1,col=1)
     unit=forces[0][2]
     fig.update_yaxes(title_text="Force (nN)" if unit=="nN" else "Signal ("+unit+")",row=1,col=1)
     ylabel="Shortening" if (flip and video[3]<0) or (not flip and video[3]>0) else "Length change"
+    if direct:
+        ylabel="Sarcomere shortening" if not flip else "Sarcomere length change"
     fig.update_yaxes(title_text=ylabel+" ("+video[2]+")",row=2,col=1)
     fig.update_xaxes(title_text="Elapsed video time (s)",row=2,col=1)
     fig.update_xaxes(range=[0,float(vt[-1]-vt[0])],showspikes=True,spikemode="across")
@@ -52156,8 +52330,25 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         if not 0<split<end:
             st.warning(f"Set the boundary between 0 and {end:.4f} seconds.")
             return
-        flip=st.checkbox("Invert video motion for display",value=saved.get("flip",video[3]<0),key=base+"flip")
-        motion=-video[1] if flip else video[1]
+        sarco=video[5]
+        if sarco is not None:
+            direct=st.radio("Alignment reference",["Sarcomere shortening","Whole-cell motion"],
+                index=0 if saved.get("reference","sarco")=="sarco" else 1,
+                key=base+"reference",horizontal=True)=="Sarcomere shortening"
+        else:
+            direct=False
+            st.caption("This trace has no usable frame-by-frame sarcomere series. Select a saved video analysis containing sarcomere length to use that reference.")
+        if direct:
+            video=(vt,sarco,"%",1,"Sarcomere shortening")
+        ref="sarco" if direct else "cell"
+        base+=ref
+        default_flip=saved.get("flip",video[3]<0) if saved.get("reference","cell")==ref else video[3]<0
+        flip=st.checkbox("Invert video motion for display",value=default_flip,key=base+"flip")
+        motion=video[1]*video[3]
+        local=st.checkbox("Refine near current starts only",value=False,key=base+"local")
+        radius=st.number_input("Search within ± s",value=2.,min_value=.01,step=.1,key=base+"radius") if local else None
+        both=st.button("Suggest both AFM starts",key=base+"both")
+        fits=[]
         starts=[]
         for i,col in enumerate(st.columns(2)):
             with col:
@@ -52168,21 +52359,34 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
                     step=.01,format="%.4f",key=k+"start")
                 starts.append(start)
                 st.caption(f"Original duration {durations[i]:.3f} s")
-                if st.button(f"Suggest AFM {i+1} start",key=k+"find"):
-                    mask=(vt>=lo)&((vt<hi) if not i else (vt<=hi))
-                    a=forces[i]
-                    fit=fm24_match((vt[mask],motion[mask]),(a[0]-a[0][0],a[1]),
-                                   (lo+hi)/2,end+durations[i]) if mask.sum()>=10 else None
-                    state[k+"fit"]=(split,flip,fit)
+                requested=st.button(f"Suggest AFM {i+1} start",key=k+"find")
+                config_key=(split,radius,start if local else None)
+                if both or requested:
+                    fit=fm26_match((vt,motion),forces[i],lo,hi,start,radius)
+                    state[k+"fit"]=(config_key,fit)
                 result=state.get(k+"fit")
-                if result and result[:2]==(split,flip):
-                    fit=result[2]
-                    if fit:
-                        st.button(f"Apply {fit[0]:.4f} s · r = {fit[1]:.3f}",key=k+"apply",
-                                  on_click=fm_take_offset,args=(k+"start",fit[0]))
-                    else:
-                        st.caption("Insufficient signal or overlap.")
-        st.caption("Each suggestion searches only its own video portion. Repeating beats can match the wrong cycle. Use measured timestamps for delay analysis.")
+                fit=result[1] if result and result[0]==config_key else None
+                fits.append(fit)
+                if fit:
+                    st.button(f"Apply {fit['start']:.4f} s · r = {fit['r']:.3f}",key=k+"apply",
+                              on_click=fm_take_offset,args=(k+"start",fit["start"]))
+                    st.caption(f"{fit['beats']} peak matches · {fit['overlap']:.2f} s valid overlap")
+                    if fit["residual"] is not None:
+                        st.caption(f"Median absolute peak separation {1000*fit['residual']:.0f} ms after alignment")
+                    if fit["rival"] is not None:
+                        st.warning(f"Another shift at {fit['rival']:.3f} s fits nearly as well. Verify the beat or narrow the search.")
+                    if fit["beats"]<2 or abs(fit["r"])<.3:
+                        st.caption("Limited agreement. Review the proposed position manually.")
+                elif result and result[0]==config_key:
+                    st.caption("Insufficient agreement or coverage. Keep the manual start or try another search window.")
+        if all(f and f["rival"] is None and f["beats"]>=2 and abs(f["r"])>=.3 for f in fits):
+            st.button("Apply both suggested starts",key=base+"acceptboth",on_click=fm26_apply,
+                args=([base+"0start",base+"1start"],[f["start"] for f in fits]))
+        st.caption("The search uses shortening peaks and detrended force of either polarity in each interval. The signed correlation refers to the processed traces. For physiological delay measurements use independent timestamps.")
+    if direct:
+        st.caption(f"Reference · Sarcomere shortening from video · {np.isfinite(sarco).mean():.1%} valid samples")
+    else:
+        st.caption("Reference · Whole-cell motion. Individual sarcomere spacing is not used.")
     fig,segments=fm25_plot(video,forces,split,starts,flip,["AFM 1","AFM 2"])
     chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
     spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
@@ -52197,7 +52401,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         st.caption("Only samples in each assigned interval are shown. Hidden samples · "+", ".join(
                    f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
     if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
-        config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip)
+        config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref)
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
