@@ -52412,9 +52412,9 @@ def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig):
     initial=suggested[0] if len(suggested)==1 else singles[0] if len(singles)==1 and not suggested else ""
     old=saved.get("compression28") or {}
     if not options and not old:
-        st.caption("To add the compression trace, save its time profile in Single force curve for this cell.")
+        st.caption("To add the middle graph, open the compression file in Single force curve and save its force–time profile to this cell.")
         return None,True
-    with st.expander("Compression between AFM recordings",expanded=False):
+    with st.expander("Add or adjust the middle compression curve",expanded=False):
         opts=[""]+options
         if "compression28" not in saved:
             old={"source":initial}
@@ -52584,7 +52584,196 @@ def fm29_marks(fig,t,y,ids,label,color,row,style,window,selected):
     fig.layout.annotations=tuple(fig.layout.annotations)+tuple(labels)
 
 
-def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance):
+def fm30_refine(vt,motion,force,start,lo,hi,radius):
+    """Score small translations of the same force samples on the video clock."""
+    ft,fy=force[:2]
+    ft=ft-ft[0]+start
+    use=(vt>=lo)&(vt<=hi)
+    force_use=(ft>=lo-radius)&(ft<=hi+radius)
+    if use.sum()<12 or force_use.sum()<12:
+        return None
+    vt,motion=vt[use],motion[use]
+    ft,fy=ft[force_use],fy[force_use]
+    left=max(vt[0],ft[0]-radius)
+    right=min(vt[-1],ft[-1]+radius)
+    if right<=left:
+        return None
+    dt=max(float(np.median(np.diff(vt))),float(np.median(np.diff(ft))),(right-left)/90000,.0001)
+    grid=np.arange(left,right,dt)
+    if grid.size<12:
+        return None
+    def prepare(t,y):
+        # Remove local drift and cap isolated extremes without filling gaps.
+        samples=np.interp(grid,t,y,left=np.nan,right=np.nan)
+        smooth=pd.Series(samples)
+        w=min(len(grid)|1,max(7,int(round(2./dt))|1))
+        residual=(smooth-smooth.rolling(w,center=True,min_periods=3).median()).to_numpy()
+        mask=np.isfinite(residual)
+        if mask.sum()<12:
+            return None
+        scale=np.percentile(abs(residual[mask]),99.7)*1.5
+        if scale<=1e-14:
+            scale=np.max(abs(residual[mask]))
+        if scale<=1e-14:
+            return None
+        z=np.where(mask,np.clip(residual/scale,-1,1),0.)
+        return np.array([mask.astype(float),z,z*z])
+    a,b=prepare(vt,motion),prepare(ft,fy)
+    if a is None or b is None:
+        return None
+    n=len(grid)
+    size=1<<int(2*n-2).bit_length()
+    x=np.fft.rfft(a,size)
+    y=np.fft.rfft(b[:,::-1],size)
+    steps=min(n-1,int(np.floor(radius/dt+1e-7)))
+    if steps<1:
+        return None
+    def corr(i,j):
+        return np.fft.irfft(x[i]*y[j],size)[n-1-steps:n+steps]
+    count=np.rint(corr(0,0))
+    total=np.maximum(1,count)
+    sx,sy=corr(1,0),corr(0,1)
+    vx,vy=corr(2,0)-sx*sx/total,corr(0,2)-sy*sy/total
+    ok=(count>=max(12,.75*count[steps],.5*min(a[0].sum(),b[0].sum())))&(vx>1e-8)&(vy>1e-8)
+    if not ok[steps]:
+        return None
+    signed=np.clip((corr(1,1)-sx*sy/total)/np.sqrt(np.maximum(vx*vy,1e-18)),-1,1)
+    score=np.where(ok,abs(signed),-np.inf)
+    near=np.flatnonzero(score>=score.max()-1e-8)
+    i=int(near[np.argmin(abs(near-steps))])
+    if score[i]<.15:
+        return None
+    lags=(np.arange(len(score))-steps)*dt
+    # Only compare separate local maxima for possible cycle ambiguity.
+    alternatives=(score>=np.r_[-np.inf,score[:-1]])&(score>=np.r_[score[1:],-np.inf])
+    alternatives&=abs(lags-lags[i])>max(.16,4*dt)
+    ambiguous=bool(np.any(alternatives & (score>=score[i]-.04)))
+    return dict(start=float(start+lags[i]),delta=float(lags[i]),before=float(signed[steps]),
+                after=float(signed[i]),seconds=float(count[i]*dt),step=float(dt),
+                ambiguous=ambiguous,edge=i in (0,2*steps))
+
+
+def fm30_move(key,value):
+    s=st.session_state
+    s["_undo30_"+key]=float(s[key])
+    s[key]=float(value)
+
+
+def fm30_controls(box,base,saved,video,forces,starts,split,flip):
+    s=st.session_state
+    prefs=saved.get("visual30") or {}
+    vt=video[0]-video[0][0]
+    end=float(vt[-1])
+    p=base+"visual30"
+    with box.container():
+        a,b,c=st.columns([1.2,1,1.6])
+        edit=a.toggle("Visual alignment",value=prefs.get("edit",False),key=p+"edit")
+        show=b.checkbox("Show peaks",value=prefs.get("peaks",True),key=p+"show")
+        overlay=c.checkbox("Overlay shortening on force",value=prefs.get("overlay",True),key=p+"overlay",disabled=not edit)
+        settings=dict(edit=edit,peaks=show,overlay=overlay,drop=int(prefs.get("drop",12)))
+        if not edit:
+            return settings,None,None
+        a,b,c,d=st.columns([1.2,1.2,1,1],vertical_alignment="bottom")
+        side=a.selectbox("Move recording",["AFM 1","AFM 2"],key=p+"side")
+        i=int(side=="AFM 2")
+        key=base+str(i)+"start"
+        start=float(starts[i])
+        step=b.selectbox("Nudge (s)",[.01,.05,.1,.25,.5,1.,5.],index=2,key=p+"step")
+        c.button("← Earlier",key=p+"left",on_click=fm30_move,args=(key,start-step),**STRETCH)
+        d.button("Later →",key=p+"right",on_click=fm30_move,args=(key,start+step),**STRETCH)
+        lo,hi=(float(split),end) if i else (0.,float(split))
+        if overlay:
+            settings["drop"]=st.slider("Separate force and shortening (%)",0,65,settings["drop"],key=p+"drop",
+                help="Raise force and lower the translucent motion copy using independent axes. The original samples and timing stay fixed.")
+        focus=st.checkbox("Zoom and fit only a selected time window",key=p+"focus")
+        window=None
+        if focus:
+            lo,hi=st.slider("Video time (s)",lo,hi,(lo,hi),step=min(.1,(hi-lo)/100),format="%.3f",
+                            key=p+str(i)+str(split)+"window")
+            if hi<=lo:
+                st.caption("Widen the time window to compare the traces.")
+                return settings,None,None
+            window=(lo,hi)
+        c,d,e=st.columns([1,1.6,1],vertical_alignment="bottom")
+        radius=c.selectbox("Search ± (s)",[.05,.1,.25,.5,1.,2.,5.],index=3,key=p+"radius")
+        request=d.button("Refine my placement",type="primary",key=p+"refine",**STRETCH)
+        undo=s.get("_undo30_"+key)
+        e.button("Undo move",disabled=undo is None,key=p+"undo",on_click=fm30_move,args=(key,undo),**STRETCH)
+        sig=(i,start,lo,hi,radius)
+        if request:
+            result=fm30_refine(vt,video[1]*video[3],forces[i],start,lo,hi,radius)
+            s[p+"proposal"]=(sig,result)
+        proposal=s.get(p+"proposal")
+        preview=None
+        st.caption(f"{side} starts at {start:.4f} s. The video clock and the other AFM stay fixed.")
+        if proposal and proposal[0]==sig:
+            fit=proposal[1]
+            if fit is None:
+                st.info("Insufficient variation, time resolution or overlap. Widen the window or adjust the placement.")
+            else:
+                st.caption(f"Proposed shift {fit['delta']:+.4f} s · detrended r {fit['before']:+.3f} → {fit['after']:+.3f} · {fit['seconds']:.2f} s valid overlap · step {fit['step']*1000:.1f} ms")
+                if fit["ambiguous"] or fit["edge"]:
+                    st.warning("Multiple shifts fit similarly or the best shift is at the search limit. Review the beats before applying.")
+                if abs(fit["delta"])>1e-10:
+                    preview=(i,fit["start"])
+                    st.button(f"Apply {side} start at {fit['start']:.4f} s",key=p+"apply",on_click=fm30_move,args=(key,fit["start"]))
+                    st.caption("The purple dashed line previews the proposed force position. Apply it before saving.")
+                else:
+                    st.caption("Your placement is the best local match at this resolution.")
+        st.caption("The fit maximizes absolute correlation after removing baseline drift. Use independent timing to measure a physiological delay.")
+        return settings,window,preview
+
+
+def fm30_draw(fig,video,forces,split,starts,flip,settings,window,preview,base):
+    if not settings.get("edit"):
+        return
+    end=float(video[0][-1]-video[0][0])
+    left,right=window or (0.,end)
+    fig.update_xaxes(range=[left,right])
+    fig.update_layout(uirevision=base+str((left,right,settings["overlay"],settings["drop"])),height=700 if "yaxis3" in fig.layout else 620)
+    if settings["overlay"]:
+        t=video[0]-video[0][0]
+        y=-video[1] if flip else video[1]
+        idx=(t>=left)&(t<=right)
+        valid=y[idx&np.isfinite(y)]
+        if valid.size:
+            lo,hi=float(valid.min()),float(valid.max())
+            span=max(hi-lo,1e-8)
+            # Use a separate display scale without changing the video samples.
+            fraction=settings["drop"]/100.
+            # Both traces use the same fraction of their respective axis.
+            # Vertical separation raises force and lowers the motion copy.
+            room=1./(.78-.7*fraction)
+            yrange=[lo-.07*room*span,lo+.93*room*span]
+            vals=[]
+            for j,force in enumerate(forces):
+                times=force[0]-force[0][0]+starts[j]
+                shown=(times>=left)&(times<=right)&((times<split) if j==0 else (times>=split))
+                vals.append(force[1][shown&np.isfinite(force[1])])
+            finite=np.concatenate(vals)
+            if finite.size and np.ptp(finite)>0:
+                vmin=float(finite.min())
+                fspan=float(np.ptp(finite))
+                ymin=vmin-(.07+.7*fraction)*room*fspan
+                fig.layout.yaxis.range=[ymin,ymin+room*fspan]
+            tx,vy=fm24_thin(t[idx],y[idx])
+            fig.update_layout(yaxis4=dict(overlaying="y",anchor="x",side="right",showgrid=False,zeroline=False,
+                range=yrange,title=dict(text="<b>Motion ("+video[2]+")</b>",font=dict(size=13)),color="#087c71",automargin=True))
+            fig.add_trace(go.Scattergl(x=tx,y=vy,xaxis="x",yaxis="y4",mode="lines",name="Video overlay",
+                    line=dict(color="#087c71",width=1.8),opacity=.72,connectgaps=False,
+                    hovertemplate="%{x:.4f} s · %{y:.4g} "+video[2]+"<extra>Video</extra>"))
+    if preview:
+        i,proposed=preview
+        trial=list(starts)
+        trial[i]=proposed
+        t,y,_=fm25_segments(video,forces,split,trial)[i]
+        ix=(t>=left)&(t<=right)
+        tx,vy=fm24_thin(t[ix],y[ix])
+        fig.add_trace(go.Scattergl(x=tx,y=vy,mode="lines",name="Proposed force",xaxis="x",yaxis="y",
+                      line=dict(color="#7a39ba",dash="dash",width=1.9),connectgaps=False))
+
+
+def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance,show=True):
     vt=video[0]-video[0][0]
     end=float(vt[-1])
     params=saved.get("peaks29") or {}
@@ -52598,12 +52787,14 @@ def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance)
             ax.tickfont.size=13
     fig.data[2].line.width=2.1
     fig.update_layout(height=615 if "yaxis3" in fig.layout else 555,margin=dict(t=39,b=26,r=26,l=12))
+    if not show:
+        return params
     prefix=base+"p29"
     with st.expander("Identify and match peaks"):
         st.caption("A = first AFM · B = second AFM · V = video. IDs follow time within each trace. Identical numbers do not imply a match.")
         c,d,e=st.columns(3)
-        styles=["Spaced labels","All labels","Markers only","Off"]
-        style=c.selectbox("Peak labels",styles,index=styles.index(params.get("style",styles[0])),key=prefix+"labels")
+        styles=["Spaced labels","All labels","Markers only"]
+        style=c.selectbox("Peak labels",styles,index=styles.index(params["style"]) if params.get("style") in styles else 0,key=prefix+"labels")
         spacing=d.select_slider("Minimum spacing (s)",options=[.1,.2,.3,.5,1.,1.5,2.,3.],value=params.get("spacing",.3),key=prefix+"spacing")
         pct=e.select_slider("Prominence (%)",options=[3,5,8,12,18,25,35,50],value=params.get("pct",12),key=prefix+"pct")
         invert=st.multiselect("Use downward force peaks",["A","B"],default=params.get("invert",[]),key=prefix+"invert")
@@ -52690,6 +52881,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         return st.selectbox(title,keys,index=keys.index(default) if default in keys else 0,
             format_func=lambda k:str(list(entries).index(k)+1)+" · "+entries[k][2] if k in entries else "—",
             key=prefix+key)
+    visual_box=st.empty()
     profile_slot28=None
     if scope=="cell" and saved:
         left28,right28=st.columns([1,2.5],gap="medium")
@@ -52699,7 +52891,8 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         chart=st.empty()
 
     summary=st.empty()
-    with st.expander("Choose the video and place each AFM recording",expanded=scope=="tab"):
+    middle30=st.empty()
+    with st.expander("Choose the video and place each AFM recording",expanded=scope=="tab" and not saved):
         v=choose("Continuous video",video_ids,saved.get("video"),"vid")
         # Suggest acquisition order by filename for numbered Igor files.
         order=sorted(force_ids[:2],key=lambda k:(fm24_text(entries[k][1].get("file")),fm24_text(entries[k][1].get("saved_at"))))
@@ -52803,12 +52996,15 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     portrait28=saved.get("portrait28",{})
     if profile_slot28 is not None:
         portrait28=fm28_portrait(cell,entries,v,saved,base,profile_slot28)
-    compression28,ready28=fm28_compression(cell,entries,v,first,last,saved,base,segments,fig)
+    with middle30.container():
+        compression28,ready28=fm28_compression(cell,entries,v,first,last,saved,base,segments,fig)
     if not ready28:
         st.warning("Compression could not be placed. Check the compression settings before saving.")
     if compression28 and ready28:
         st.caption(f"Compression · estimated peak at {compression28['anchor']:.3f} s · {entries[compression28['source']][2]}")
-    peaks29=fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance)
+    visual30,window30,preview30=fm30_controls(visual_box,base,saved,video,forces,starts,split,flip)
+    peaks29=fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance,visual30["peaks"])
+    fm30_draw(fig,video,forces,split,starts,flip,visual30,window30,preview30,base)
     chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
     spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
            for i,(t,y,n) in enumerate(segments)]
@@ -52822,9 +53018,9 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         st.caption("Only samples in each assigned interval are shown. Hidden samples · "+", ".join(
                    f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
     usable=usable and ready28
-    if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
+    if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save",help="Saves the current applied positions, excluding a dashed preview."):
         config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance)
-        config.update(compression28=compression28,portrait28=portrait28,peaks29=peaks29)
+        config.update(compression28=compression28,portrait28=portrait28,peaks29=peaks29,visual30=visual30)
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
