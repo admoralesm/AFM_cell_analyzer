@@ -52292,6 +52292,46 @@ def fm24_chart(runs,mode,zoom):
     return fig
 
 
+def fm38_end(video,forces,starts):
+    return max(float(np.ptp(video[0])),*(float(start)+float(np.ptp(f[0])) for f,start in zip(forces,starts)))
+
+
+def fm38_video(cell,entries,video_ids,v,video,saved,key,profile):
+    old=saved.get("continuation38") or {}
+    options=[""]+[i for i in video_ids if i!=v]
+    second=old.get("id","")
+    if not profile:
+        second=st.selectbox("Continue with a second video",options,
+            index=options.index(second) if second in options else 0,
+            format_func=lambda i:entries[i][2] if i else "No second video",key=key+"part38")
+    if not second:
+        return video,None
+    if second not in options:
+        raise ValueError("Second video missing. Open Force & Motion to select it again.")
+    other=fm24_trace(cell,entries[second],True)
+    if video[2:4]!=other[2:4]:
+        raise ValueError("Choose video analyses with matching motion units and sign.")
+    t=video[0]-video[0][0]
+    u=other[0]-other[0][0]
+    step=float(np.median(np.diff(t)))
+    default=float(old["start"]) if old.get("id")==second else float(t[-1])+step
+    at=default if profile else st.number_input("Video 2 start on timeline (s)",value=default,
+        format="%.4f",step=.1,key=key+"join38"+str(options.index(second)),
+        help="Starts one sample after video 1 by default. Set the actual start if recording paused.")
+    if not np.isfinite(at) or at<=t[-1]:
+        raise ValueError(f"Video 2 must start after {t[-1]:.4f} s.")
+    if not profile:
+        st.caption(f"Video 1 ends at {t[-1]:.3f} s. Verify the start of video 2. Each recording keeps its own baseline.")
+    # Separate the clips even when the nominal sampling intervals are contiguous.
+    joined=np.r_[t,(t[-1]+at)/2,at+u]
+    sarco=None
+    if video[5] is not None and other[5] is not None:
+        sarco=np.r_[video[5],np.nan,other[5]]
+    elif profile and saved.get("reference")=="sarco":
+        raise ValueError("Both videos need sarcomere data. Select whole-cell motion in Force & Motion.")
+    return (joined,np.r_[video[1],np.nan,other[1]],*video[2:5],sarco),dict(id=second,start=float(at),first_end=float(t[-1]))
+
+
 def fm25_segments(video,forces,split,starts):
     end=float(video[0][-1]-video[0][0])
     if not 0<split<end or len(forces)!=2 or len(starts)!=2:
@@ -52299,7 +52339,7 @@ def fm25_segments(video,forces,split,starts):
     result=[]
     for i,((t,y,*_),start) in enumerate(zip(forces,starts)):
         x=t-t[0]+start
-        keep=(x>=0)&(x<=end)
+        keep=x>=0
         result.append((x[keep],y[keep],int((~keep).sum())))
     return result
 
@@ -52327,8 +52367,8 @@ def fm25_plot(video,forces,split,starts,flip,names):
     if direct:
         ylabel="Sarcomere shortening" if not flip else "Sarcomere length change"
     fig.update_yaxes(title_text=ylabel+" ("+video[2]+")",row=2,col=1)
-    fig.update_xaxes(title_text="Elapsed video time (s)",row=2,col=1)
-    fig.update_xaxes(range=[0,float(vt[-1]-vt[0])],showspikes=True,spikemode="across")
+    fig.update_xaxes(title_text="Elapsed time (s)",row=2,col=1)
+    fig.update_xaxes(range=[0,fm38_end(video,forces,starts)],showspikes=True,spikemode="across")
     fig.update_layout(template="plotly_white",height=505,margin=dict(l=10,r=12,t=12,b=10),
                       hovermode="x unified",legend=dict(orientation="h",y=-.15))
     return fig,segments
@@ -52706,7 +52746,7 @@ def fm30_move(key,value):
     s[key]=float(value)
 
 
-FM31_HTML='<!doctype html><html><head><meta charset="utf-8"><style>\n*{box-sizing:border-box} body{margin:0;font:14px system-ui;color:#20334a;background:#fff}\nmain{border:1px solid #d7e1ec;border-radius:13px;padding:12px}\nheader,footer,.controls{display:flex;align-items:center;gap:7px;flex-wrap:wrap}\nbutton,select{background:white;padding:7px 10px;border:1px solid #cad6e1;border-radius:8px;color:inherit;font:inherit;cursor:pointer}\nbutton:hover{background:#f2f6fb}button.active{color:white;background:var(--h);border-color:var(--h)}\ncanvas{width:100%;height:365px;display:block;touch-action:none;cursor:grab;margin:5px 0;outline-offset:-2px}\ncanvas:active{cursor:grabbing}label{display:flex;align-items:center;gap:7px;flex:1 1 200px;font-size:13px;font-weight:600}input{flex:1;min-width:60px;accent-color:#2157a1}\noutput{font-variant-numeric:tabular-nums;white-space:nowrap}footer{margin-top:10px;color:#53667a;font-size:12px}#note{flex:1 1 190px}#mode{margin-left:auto}#now{font-weight:650}\n</style></head><body><main>\n<header id="tools"><select id="mode" aria-label="Drag direction"><option>Free drag</option><option>Time only</option><option>Height only</option></select></header>\n<canvas tabindex="0" aria-label="Drag a trace horizontally or vertically, or use arrow keys"></canvas>\n<details><summary style="cursor:pointer;color:#526579">Fine adjustments</summary><label style="margin:10px 0"><input style="flex:none;min-width:auto" type="checkbox" id="shared" checked>Share force axis</label><div class="controls"><label>Time <input id="time" type="range" step=".001"><output id="secs"></output></label>\n<label>Height <input id="height" type="range" min="0" max="100" step=".1"><output id="level"></output></label></div>\n</details><footer><span id="note"></span><button id="fit">Full view</button><button id="minus">−</button><button id="plus">+</button><button id="reset">Reset heights</button></footer>\n</main><script>\nconst el=id=>document.getElementById(id),canvas=document.querySelector(\'canvas\'),ctx=canvas.getContext(\'2d\')\nconst send=(type,data)=>parent.postMessage({isStreamlitMessage:true,type:\'streamlit:\'+type,...data},\'*\')\nlet data=null,active=0,drag=null,lo=0,hi=0,W,H,points=[],dirty=false,seq=0,localId=\'\',frame=0\nconst colors=[\'#1d5aaf\',\'#ba4d15\',\'#962a80\',\'#007765\'],names=[\'AFM 1\',\'AFM 2\',\'Compression\',\'Shortening\']\nconst initial=[80,80,44,15],clamp=(x,l,h)=>Math.max(l,Math.min(h,x))\nfunction request(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}\nfunction choose(i){active=i;request()}\nfor(let i=0;i<4;i++){\n const b=document.createElement(\'button\');b.id=\'b\'+i;b.textContent=names[i];b.style.setProperty(\'--h\',colors[i]);b.onclick=()=>choose(i);el(\'tools\').insertBefore(b,el(\'mode\'))\n}\nfunction range(i){\n let end=data.end, split=data.split\n if(i===0)return [-data.traces[0].duration+.001,Math.min(end-.001,data.starts[1]-data.traces[0].duration)]\n if(i===1)return [Math.max(-data.traces[1].duration+.001,data.starts[0]+data.traces[0].duration),end-.001]\n if(i===2)return [0,end]\n return [0,0]\n}\nlet L=68,R=68\nconst x=t=>L+(t-lo)/(hi-lo)*(W-L-R)\nfunction draw(){\n if(!data)return\n W=canvas.clientWidth;H=canvas.clientHeight\n if(W<60)return\n let ratio=window.devicePixelRatio||1\n if(canvas.width!==Math.round(W*ratio)||canvas.height!==Math.round(H*ratio)){canvas.width=W*ratio;canvas.height=H*ratio}\n ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,W,H)\n let top=12,bot=H-36,span=bot-top,amp=span*.36\n names[3]=data.motion\n el(\'b3\').textContent=names[3]\n const separate=!data.shared\n const columns=[]\n const axes=[]\n for(const i of [0,1,3,2]){\n   if(!data.traces[i]||(i===1&&!separate))continue\n   const y=(span-amp)*data.levels[i]/100\n   let j=columns.findIndex(col=>col.every(v=>Math.abs(v-y)>=amp+15))\n   if(j<0){j=columns.length;columns.push([])}\n   columns[j].push(y);axes.push([i,j])\n }\n const pad=Math.min(68,Math.max(38,Math.floor(W*.48/columns.length)))\n L=pad*columns.length;R=22\n el(\'shared\').checked=data.shared\n ctx.font=\'12px system-ui\';ctx.textAlign=\'center\'\n const count=Math.max(2,Math.min(6,Math.floor((W-L-R)/64)))\n for(let i=0;i<=count;i++){\n   let t=lo+(hi-lo)*i/count,px=x(t)\n   ctx.strokeStyle=\'#e2e9ef\';ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bot);ctx.stroke()\n   ctx.fillStyle=\'#53667a\';ctx.fillText(t.toFixed(hi-lo<10?2:1),px,bot+15)\n }\n ctx.fillText(\'Elapsed video time (s)\',(W+L-R)/2,H-3)\n function axis(i,px,dir){\n   const tr=data.traces[i],c=bot-amp/2-(span-amp)*data.levels[i]/100\n   ctx.save();ctx.fillStyle=ctx.strokeStyle=i===0&&!separate?\'#334960\':colors[i]\n   ctx.textAlign=dir===1?\'left\':\'right\';ctx.textBaseline=\'middle\';ctx.font=\'11px system-ui\'\n   ctx.beginPath();ctx.moveTo(px,c-amp/2);ctx.lineTo(px,c+amp/2)\n   for(let k=0;k<=4;k++){\n     let y=c+amp*(.5-k/4),v=tr.low+(tr.high-tr.low)*k/4\n     ctx.moveTo(px,y);ctx.lineTo(px+dir*4,y)\n     ctx.fillText(String(Math.abs(v)<1e-9*(tr.high-tr.low)?0:Number(v.toPrecision(4))),px+dir*6,y,pad-23)\n   }\n   ctx.stroke();ctx.translate(px+dir*(pad-9),c);ctx.rotate(dir*Math.PI/2)\n   ctx.textAlign=\'center\';ctx.font=\'600 12px system-ui\';ctx.fillText(tr.label,0,0,amp+10);ctx.restore()\n }\n for(const [i,j] of axes)axis(i,L-j*pad,-1)\n ctx.save();ctx.beginPath();ctx.rect(L,top,W-L-R,span);ctx.clip()\n points=[]\n for(let i of [0,1,2,3].filter(i=>i!==active).concat(active)){\n   const tr=data.traces[i];if(!tr)continue\n   let center=bot-amp/2-(span-amp)*data.levels[i]/100\n   const shift=data.starts[i],selected=active===i\n   ctx.strokeStyle=colors[i];ctx.globalAlpha=selected?1:.8;ctx.lineWidth=selected?2:1.4\n   ctx.beginPath();let pen=false\n   for(let n=0;n<tr.t.length;n++){\n     const t=tr.t[n]+shift,v=tr.y[n]\n     if(v===null||t<lo||t>hi){pen=false;continue}\n     const X=x(t),Y=center-v*amp\n     if(pen)ctx.lineTo(X,Y);else ctx.moveTo(X,Y)\n     pen=true;points.push([X,Y,i])\n   }\n   ctx.stroke()\n   if(i===2&&shift>=lo&&shift<=hi){ctx.fillStyle=colors[i];ctx.beginPath();ctx.arc(x(shift),center-tr.peak*amp,4,0,Math.PI*2);ctx.fill()}\n }\n ctx.restore()\n for(let i=0;i<4;i++){el(\'b\'+i).hidden=!data.traces[i];el(\'b\'+i).classList.toggle(\'active\',i===active)}\n let bounds=range(active),t=el(\'time\')\n t.disabled=active===3;t.min=bounds[0];t.max=bounds[1];t.value=data.starts[active]\n el(\'secs\').textContent=active===3?\'Fixed\':data.starts[active].toFixed(3)+\' s\'\n el(\'height\').value=data.levels[active];el(\'level\').textContent=Math.round(data.levels[active])+\'%\'\n el(\'note\').textContent=(active===3?\'Video clock fixed · drag vertically\':names[active]+(active===2?\' peak\':\' start\')+\' · drag or use arrows\')+\'\'\n}\nfunction move(t,h){\n const [l,r]=range(active)\n if(active!==3)data.starts[active]=clamp(t,l,r)\n data.levels[active]=clamp(h,0,100)\n if(data.shared&&active<2)data.levels[1-active]=data.levels[active]\n dirty=true;request()\n}\nfunction commit(){\n if(!dirty)return\n dirty=false;seq++;localId=Date.now()+\'-\'+seq\n try{sessionStorage.setItem(\'focus\'+data.token,JSON.stringify([Date.now(),document.activeElement.id||\'\']))}catch{}\n send(\'setComponentValue\',{value:{id:localId,shared:data.shared,active,lo,hi,starts:data.starts,levels:data.levels,token:data.token},dataType:\'json\'})\n}\ncanvas.onpointerdown=e=>{\n if(!data||drag)return\n canvas.focus({preventScroll:true});canvas.setPointerCapture(e.pointerId)\n let dist=14*14\n for(const [X,Y,i] of points){let d=(X-e.offsetX)**2+(Y-e.offsetY)**2;if(d<dist){active=i;dist=d}}\n drag=[e.clientX,e.clientY,data.starts[active],data.levels[active],W-L-R];request()\n}\ncanvas.onpointermove=e=>{\n if(!drag)return\n const mode=el(\'mode\').selectedIndex\n move(drag[2]+(mode===2?0:(e.clientX-drag[0])*(hi-lo)/drag[4]),drag[3]-(mode===1?0:(e.clientY-drag[1])*100/((H-48)*.64)))\n}\ncanvas.onpointerup=canvas.onpointercancel=()=>{drag=null;commit()}\ncanvas.onkeydown=e=>{\n if(!e.key.startsWith(\'Arrow\'))return\n e.preventDefault();const step=e.shiftKey?1:.05\n move(data.starts[active]+(e.key===\'ArrowRight\'?step:e.key===\'ArrowLeft\'?-step:0),\n data.levels[active]+(e.key===\'ArrowUp\'?2:e.key===\'ArrowDown\'?-2:0))\n}\ncanvas.onkeyup=canvas.onblur=()=>{if(!drag)commit()}\nfor(const id of [\'time\',\'height\']){\n el(id).oninput=()=>move(id===\'time\'?Number(el(id).value):data.starts[active],id===\'height\'?Number(el(id).value):data.levels[active])\n el(id).onchange=commit\n}\nfunction zoom(f,position=.5){if(!data)return;let w=Math.min(data.end,Math.max(.25,(hi-lo)*f))\n lo=clamp(lo+position*(hi-lo-w),0,data.end-w);hi=lo+w;request()}\nel(\'plus\').onclick=()=>zoom(.5);el(\'minus\').onclick=()=>zoom(2)\nel(\'fit\').onclick=()=>{lo=0;hi=data.end;request()}\ncanvas.onwheel=e=>{if(!data)return;e.preventDefault();zoom(e.deltaY>0?1.25:.8,clamp((e.offsetX-L)/(W-L-R),0,1))}\nel(\'shared\').onchange=()=>{\n data.shared=el(\'shared\').checked\n if(data.shared)data.levels[0]=data.levels[1]=data.levels[active===1?1:0]\n dirty=true;request();commit()\n}\nel(\'reset\').onclick=()=>{data.levels=initial.slice();dirty=true;request();commit()}\nwindow.addEventListener(\'message\',e=>{\n if(e.source!==parent||e.data.type!==\'streamlit:render\')return\n const next=e.data.args.model\n if(!data||data.token!==next.token){lo=next.view[0];hi=next.view[1];active=next.view[2]\n   try{\n    let key=\'focus\'+next.token,[at,id]=JSON.parse(sessionStorage.getItem(key)||\'[0,""]\')\n    sessionStorage.removeItem(key)\n    if(Date.now()-at<4000&&[\'time\',\'height\',\'\'].includes(id))(el(id)||canvas).focus({preventScroll:true})\n   }catch{}\n }\n if(!drag&&!dirty)data=next\n request()\n})\nnew ResizeObserver(()=>{send(\'setFrameHeight\',{height:document.querySelector(\'main\').offsetHeight+4});request()}).observe(document.querySelector(\'main\'))\nsend(\'componentReady\',{apiVersion:1})\n</script></body></html>\n'
+FM31_HTML='<!doctype html><html><head><meta charset="utf-8"><style>\n*{box-sizing:border-box} body{margin:0;font:14px system-ui;color:#20334a;background:#fff}\nmain{border:1px solid #d7e1ec;border-radius:13px;padding:12px}\nheader,footer,.controls{display:flex;align-items:center;gap:7px;flex-wrap:wrap}\nbutton,select{background:white;padding:7px 10px;border:1px solid #cad6e1;border-radius:8px;color:inherit;font:inherit;cursor:pointer}\nbutton:hover{background:#f2f6fb}button.active{color:white;background:var(--h);border-color:var(--h)}\ncanvas{width:100%;height:365px;display:block;touch-action:none;cursor:grab;margin:5px 0;outline-offset:-2px}\ncanvas:active{cursor:grabbing}label{display:flex;align-items:center;gap:7px;flex:1 1 200px;font-size:13px;font-weight:600}input{flex:1;min-width:60px;accent-color:#2157a1}\noutput{font-variant-numeric:tabular-nums;white-space:nowrap}footer{margin-top:10px;color:#53667a;font-size:12px}#note{flex:1 1 190px}#mode{margin-left:auto}#now{font-weight:650}\n</style></head><body><main>\n<header id="tools"><select id="mode" aria-label="Drag direction"><option>Free drag</option><option>Time only</option><option>Height only</option></select></header>\n<canvas tabindex="0" aria-label="Drag a trace horizontally or vertically, or use arrow keys"></canvas>\n<details><summary style="cursor:pointer;color:#526579">Fine adjustments</summary><label style="margin:10px 0"><input style="flex:none;min-width:auto" type="checkbox" id="shared" checked>Share force axis</label><label style="margin:10px 0"><input style="flex:none;min-width:auto" type="checkbox" id="pair38">Move both AFM recordings together in time</label><div class="controls"><label>Time <input id="time" type="range" step=".001"><output id="secs"></output></label>\n<label>Height <input id="height" type="range" min="0" max="100" step=".1"><output id="level"></output></label></div>\n</details><footer><span id="note"></span><button id="extend" title="Extend timeline to the right by 60 seconds">+60 s</button><button id="fit">Full view</button><button id="minus">−</button><button id="plus">+</button><button id="reset">Reset heights</button></footer>\n</main><script>\nconst el=id=>document.getElementById(id),canvas=document.querySelector(\'canvas\'),ctx=canvas.getContext(\'2d\')\nconst send=(type,data)=>parent.postMessage({isStreamlitMessage:true,type:\'streamlit:\'+type,...data},\'*\')\nlet data=null,active=0,drag=null,lo=0,hi=0,W,H,points=[],dirty=false,seq=0,localId=\'\',frame=0\nconst colors=[\'#1d5aaf\',\'#ba4d15\',\'#962a80\',\'#007765\'],names=[\'AFM 1\',\'AFM 2\',\'Compression\',\'Shortening\']\nconst initial=[80,80,44,15],clamp=(x,l,h)=>Math.max(l,Math.min(h,x))\nfunction request(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}\nfunction choose(i){active=i;request()}\nfor(let i=0;i<4;i++){\n const b=document.createElement(\'button\');b.id=\'b\'+i;b.textContent=names[i];b.style.setProperty(\'--h\',colors[i]);b.onclick=()=>choose(i);el(\'tools\').insertBefore(b,el(\'mode\'))\n}\nfunction range(i){\n let end=data.end, split=data.split\n if(i<2&&el(\'pair38\').checked)return [data.starts[i]-data.starts[0]-data.traces[0].duration+.001,end+Math.max(60,data.videoEnd)]\n if(i===0)return [-data.traces[0].duration+.001,data.starts[1]-data.traces[0].duration]\n if(i===1)return [Math.max(-data.traces[1].duration+.001,data.starts[0]+data.traces[0].duration),end+Math.max(60,data.videoEnd)]\n if(i===2)return [0,end]\n return [0,0]\n}\nlet L=68,R=68\nconst x=t=>L+(t-lo)/(hi-lo)*(W-L-R)\nfunction draw(){\n if(!data)return\n W=canvas.clientWidth;H=canvas.clientHeight\n if(W<60)return\n let ratio=window.devicePixelRatio||1\n if(canvas.width!==Math.round(W*ratio)||canvas.height!==Math.round(H*ratio)){canvas.width=W*ratio;canvas.height=H*ratio}\n ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,W,H)\n let top=12,bot=H-36,span=bot-top,amp=span*.36\n names[3]=data.motion\n el(\'b3\').textContent=names[3]\n const separate=!data.shared\n const columns=[]\n const axes=[]\n for(const i of [0,1,3,2]){\n   if(!data.traces[i]||(i===1&&!separate))continue\n   const y=(span-amp)*data.levels[i]/100\n   let j=columns.findIndex(col=>col.every(v=>Math.abs(v-y)>=amp+15))\n   if(j<0){j=columns.length;columns.push([])}\n   columns[j].push(y);axes.push([i,j])\n }\n const pad=Math.min(68,Math.max(38,Math.floor(W*.48/columns.length)))\n L=pad*columns.length;R=22\n el(\'shared\').checked=data.shared\n ctx.font=\'12px system-ui\';ctx.textAlign=\'center\'\n const count=Math.max(2,Math.min(6,Math.floor((W-L-R)/64)))\n for(let i=0;i<=count;i++){\n   let t=lo+(hi-lo)*i/count,px=x(t)\n   ctx.strokeStyle=\'#e2e9ef\';ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bot);ctx.stroke()\n   ctx.fillStyle=\'#53667a\';ctx.fillText(t.toFixed(hi-lo<10?2:1),px,bot+15)\n }\n ctx.fillText(\'Elapsed time (s)\',(W+L-R)/2,H-3)\n function axis(i,px,dir){\n   const tr=data.traces[i],c=bot-amp/2-(span-amp)*data.levels[i]/100\n   ctx.save();ctx.fillStyle=ctx.strokeStyle=i===0&&!separate?\'#334960\':colors[i]\n   ctx.textAlign=dir===1?\'left\':\'right\';ctx.textBaseline=\'middle\';ctx.font=\'11px system-ui\'\n   ctx.beginPath();ctx.moveTo(px,c-amp/2);ctx.lineTo(px,c+amp/2)\n   for(let k=0;k<=4;k++){\n     let y=c+amp*(.5-k/4),v=tr.low+(tr.high-tr.low)*k/4\n     ctx.moveTo(px,y);ctx.lineTo(px+dir*4,y)\n     ctx.fillText(String(Math.abs(v)<1e-9*(tr.high-tr.low)?0:Number(v.toPrecision(4))),px+dir*6,y,pad-23)\n   }\n   ctx.stroke();ctx.translate(px+dir*(pad-9),c);ctx.rotate(dir*Math.PI/2)\n   ctx.textAlign=\'center\';ctx.font=\'600 12px system-ui\';ctx.fillText(tr.label,0,0,amp+10);ctx.restore()\n }\n for(const [i,j] of axes)axis(i,L-j*pad,-1)\n ctx.save();ctx.beginPath();ctx.rect(L,top,W-L-R,span);ctx.clip()\n if(hi>data.videoEnd){\n   const a=Math.max(L,x(data.videoEnd))\n   ctx.fillStyle=\'rgba(87,111,146,.075)\';ctx.fillRect(a,top,W-R-a,span)\n   if(W-R-a>84){ctx.fillStyle=\'#52637a\';ctx.fillText(\'AFM only\',(a+W-R)/2,top+12)}\n }\n if(data.join){\n   const a=x(data.join.start)\n   ctx.fillStyle=\'#087c71\';ctx.fillText(\'Video 2\',a+24,top+12)\n }\n points=[]\n for(let i of [0,1,2,3].filter(i=>i!==active).concat(active)){\n   const tr=data.traces[i];if(!tr)continue\n   let center=bot-amp/2-(span-amp)*data.levels[i]/100\n   const shift=data.starts[i],selected=active===i\n   ctx.strokeStyle=colors[i];ctx.globalAlpha=selected?1:.8;ctx.lineWidth=selected?2:1.4\n   ctx.beginPath();let pen=false\n   for(let n=0;n<tr.t.length;n++){\n     const t=tr.t[n]+shift,v=tr.y[n]\n     if(v===null||t<lo||t>hi){pen=false;continue}\n     const X=x(t),Y=center-v*amp\n     if(pen)ctx.lineTo(X,Y);else ctx.moveTo(X,Y)\n     pen=true;points.push([X,Y,i])\n   }\n   ctx.stroke()\n   if(i===2&&shift>=lo&&shift<=hi){ctx.fillStyle=colors[i];ctx.beginPath();ctx.arc(x(shift),center-tr.peak*amp,4,0,Math.PI*2);ctx.fill()}\n }\n ctx.restore()\n for(let i=0;i<4;i++){el(\'b\'+i).hidden=!data.traces[i];el(\'b\'+i).classList.toggle(\'active\',i===active)}\n let bounds=range(active),t=el(\'time\')\n t.disabled=active===3;if(!t.matches(\':active\')){t.min=bounds[0];t.max=bounds[1]}t.value=data.starts[active]\n el(\'secs\').textContent=active===3?\'Fixed\':data.starts[active].toFixed(3)+\' s\'\n el(\'height\').value=data.levels[active];el(\'level\').textContent=Math.round(data.levels[active])+\'%\'\n el(\'note\').textContent=(active===3?\'Video clock fixed · drag vertically\':names[active]+(active===2?\' peak\':\' start\')+\' · drag or use arrows\')+\'\'\n}\nfunction move(t,h){\n const [l,r]=range(active)\n if(active!==3){\n  const prior=data.starts[active]\n  data.starts[active]=clamp(t,l,r)\n  if(active<2&&el(\'pair38\').checked)data.starts[1-active]+=data.starts[active]-prior\n }\n if(active<2){\n  const edge=extent()\n  if(edge>data.end+1e-6){\n   data.end=edge\n   hi=edge\n  }\n }\n data.levels[active]=clamp(h,0,100)\n if(data.shared&&active<2)data.levels[1-active]=data.levels[active]\n dirty=true;request()\n}\nfunction commit(){\n if(!dirty)return\n dirty=false;seq++;localId=Date.now()+\'-\'+seq\n try{sessionStorage.setItem(\'focus\'+data.token,JSON.stringify([Date.now(),document.activeElement.id||\'\']))}catch{}\n send(\'setComponentValue\',{value:{id:localId,shared:data.shared,active,lo,hi,starts:data.starts,levels:data.levels,token:data.token},dataType:\'json\'})\n}\ncanvas.onpointerdown=e=>{\n if(!data||drag)return\n canvas.focus({preventScroll:true});canvas.setPointerCapture(e.pointerId)\n let dist=14*14\n for(const [X,Y,i] of points){let d=(X-e.offsetX)**2+(Y-e.offsetY)**2;if(d<dist){active=i;dist=d}}\n drag=[e.clientX,e.clientY,data.starts[active],data.levels[active],W-L-R,hi-lo];request()\n}\ncanvas.onpointermove=e=>{\n if(!drag)return\n const mode=el(\'mode\').selectedIndex\n move(drag[2]+(mode===2?0:(e.clientX-drag[0])*drag[5]/drag[4]),drag[3]-(mode===1?0:(e.clientY-drag[1])*100/((H-48)*.64)))\n}\ncanvas.onpointerup=canvas.onpointercancel=()=>{drag=null;commit()}\ncanvas.onkeydown=e=>{\n if(!e.key.startsWith(\'Arrow\'))return\n e.preventDefault();const step=e.shiftKey?1:.05\n move(data.starts[active]+(e.key===\'ArrowRight\'?step:e.key===\'ArrowLeft\'?-step:0),\n data.levels[active]+(e.key===\'ArrowUp\'?2:e.key===\'ArrowDown\'?-2:0))\n}\ncanvas.onkeyup=canvas.onblur=()=>{if(!drag)commit()}\nfor(const id of [\'time\',\'height\']){\n el(id).oninput=()=>move(id===\'time\'?Number(el(id).value):data.starts[active],id===\'height\'?Number(el(id).value):data.levels[active])\n el(id).onchange=commit\n}\nfunction zoom(f,position=.5){if(!data)return;let w=Math.min(data.end,Math.max(.25,(hi-lo)*f))\n lo=clamp(lo+position*(hi-lo-w),0,data.end-w);hi=lo+w;request()}\nel(\'plus\').onclick=()=>zoom(.5);el(\'minus\').onclick=()=>zoom(2)\nfunction extent(){return Math.max(data.videoEnd,...[0,1].map(i=>data.starts[i]+data.traces[i].duration))}\nel(\'extend\').onclick=()=>{lo=0;hi=data.end=Math.max(hi,extent())+60;request()}\nel(\'fit\').onclick=()=>{lo=0;hi=data.end=extent();request()}\ncanvas.onwheel=e=>{if(!data)return;e.preventDefault();zoom(e.deltaY>0?1.25:.8,clamp((e.offsetX-L)/(W-L-R),0,1))}\nel(\'pair38\').onchange=request\nel(\'shared\').onchange=()=>{\n data.shared=el(\'shared\').checked\n if(data.shared)data.levels[0]=data.levels[1]=data.levels[active===1?1:0]\n dirty=true;request();commit()\n}\nel(\'reset\').onclick=()=>{data.levels=initial.slice();dirty=true;request();commit()}\nwindow.addEventListener(\'message\',e=>{\n if(e.source!==parent||e.data.type!==\'streamlit:render\')return\n const next=e.data.args.model\n if(!data||data.token!==next.token){lo=next.view[0];hi=next.view[1];active=next.view[2]\n   try{\n    let key=\'focus\'+next.token,[at,id]=JSON.parse(sessionStorage.getItem(key)||\'[0,""]\')\n    sessionStorage.removeItem(key)\n    if(Date.now()-at<4000&&[\'time\',\'height\',\'\'].includes(id))(el(id)||canvas).focus({preventScroll:true})\n   }catch{}\n }\n if(!drag&&!dirty){\n   if(data&&data.token===next.token&&next.end>hi&&next.starts.some((v,i)=>v!==data.starts[i]))hi=next.end\n   data=next\n   data.end=Math.max(data.end,hi)\n }\n request()\n})\nnew ResizeObserver(()=>{send(\'setFrameHeight\',{height:document.querySelector(\'main\').offsetHeight+4});request()}).observe(document.querySelector(\'main\'))\nsend(\'componentReady\',{apiVersion:1})\n</script></body></html>\n'
 
 def fm31_component():
     from afm_drag_component import register
@@ -52727,7 +52767,7 @@ def fm31_accept(widget,base,anchor,token,end,split,durations):
         return
     try:
         lo,hi,idx=float(msg["lo"]),float(msg["hi"]),int(msg["active"])
-        if 0<=lo<hi<=end and idx in range(4):
+        if 0<=lo<hi and np.isfinite(hi) and idx in range(4):
             s[base+token+"view31"]=[lo,hi,idx]
     except (KeyError,ValueError,TypeError,OverflowError):
         pass
@@ -52738,7 +52778,7 @@ def fm31_accept(widget,base,anchor,token,end,split,durations):
     s[base+"_heights31"]=np.clip(levels,0.,100.).tolist()
     for i in range(2):
         key=base+str(i)+"start"
-        low,high=-durations[i],end
+        low,high=-durations[i],float("inf")
         if low<times[i]<high and abs(s.get(key,times[i])-times[i])>1e-8:
             fm30_move(key,round(float(times[i]),6))
     if anchor and 0<=times[2]<=end and abs(s.get(anchor,times[2])-times[2])>1e-8:
@@ -52760,7 +52800,7 @@ def fm31_trace(t,y,peak=None,bounds=None,label="Compression (nN)"):
                 duration=float(t[-1]-t[0]))
 
 
-def fm31_editor(slot,cell,entries,video,forces,split,starts,flip,base,saved,compression,ready,profile=False):
+def fm31_editor(slot,cell,entries,video,forces,split,starts,flip,base,saved,compression,ready,profile=False,join=None):
     import hashlib
     s=st.session_state
     prefs=saved.get("drag31") or {}
@@ -52775,7 +52815,8 @@ def fm31_editor(slot,cell,entries,video,forces,split,starts,flip,base,saved,comp
         active=profile or st.toggle("Drag traces live",value=False,key=base+"drag31")
         if active:
             vt=video[0]-video[0][0]
-            end=float(vt[-1])
+            video_end=float(vt[-1])
+            end=fm38_end(video,forces,starts)
             bounds=(min(float(np.nanmin(a[1])) for a in forces),max(float(np.nanmax(a[1])) for a in forces))
             unit=forces[0][2]
             force_label="Force (nN)" if unit=="nN" else f"Signal ({unit})"
@@ -52793,9 +52834,12 @@ def fm31_editor(slot,cell,entries,video,forces,split,starts,flip,base,saved,comp
                 anchor=base+hashlib.sha256(source.encode()).hexdigest()[:12]+"anchor"
             motion="Shortening" if (video[3]<0)==bool(flip) and video[2]=="%" else "Motion"
             traces.extend([press,fm31_trace(vt,-video[1] if flip else video[1],label=f"{motion} ({video[2]})")])
-            token=hashlib.sha256(str((base,source,split,end)).encode()).hexdigest()[:16]
+            token=hashlib.sha256(str((base,source,split,video_end,join)).encode()).hexdigest()[:16]
             widget=base+"canvas31"+token
-            model=dict(shared=shared,motion=motion,view=s.get(base+token+"view31",[0.,end,0]),traces=traces,starts=[*map(float,starts),at,0.],levels=levels,end=end,split=float(split),token=token)
+            view=list(s.get(base+token+"view31",[0.,end,0]))
+            if view[0]==0 and view[1]<end and end>video_end:
+                view[1]=end
+            model=dict(join=join,videoEnd=video_end,shared=shared,motion=motion,view=view,traces=traces,starts=[*map(float,starts),at,0.],levels=levels,end=end,split=float(split),token=token)
             try:
                 component = fm31_component()
             except (ImportError, RuntimeError, OSError, ValueError, AttributeError) as exc:
@@ -52876,7 +52920,7 @@ def fm30_draw(fig,video,forces,split,starts,flip,settings,window,preview,base):
     if not settings.get("edit"):
         return
     end=float(video[0][-1]-video[0][0])
-    left,right=window or (0.,end)
+    left,right=window or (0.,fm38_end(video,forces,starts))
     fig.update_xaxes(range=[left,right])
     fig.update_layout(uirevision=base+str((left,right,settings["overlay"],settings["drop"])),height=700 if "yaxis3" in fig.layout else 620)
     if settings["overlay"]:
@@ -52954,6 +52998,7 @@ def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance,
         times=vt[vi]
         st.caption(f"Detected A · {len(ix[0])}   /   B · {len(ix[1])}   /   V · {len(vi)}. Detection uses full-resolution traces. Changing sensitivity can renumber peaks.")
         view=st.radio("Inspect",["Full timeline","AFM 1","AFM 2","Selected peaks"],horizontal=True,key=prefix+"view")
+        end=fm38_end(video,forces,starts)
         window={"AFM 1":(0.,min(end,max(float(split),starts[0]+float(np.ptp(forces[0][0]))))),"AFM 2":(max(0.,min(float(split),starts[1])),end)}.get(view,(0.,end))
         selected=[None,None,None]
         active=st.checkbox("Match an AFM peak to a video peak",key=prefix+"pick") or view=="Selected peaks"
@@ -53068,6 +53113,13 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
             open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,{}))
             return
         root=prefix+hashlib.sha256(str((v,first,last)).encode()).hexdigest()[:16]
+        try:
+            video,join38=fm38_video(cell,entries,video_ids,v,video,saved,root,profile)
+        except Exception as exc:
+            st.warning(str(exc) if isinstance(exc,ValueError) else "Could not load the second video.")
+            if profile:
+                open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,saved))
+            return
         vt=video[0]-video[0][0]
         end=float(vt[-1])
         durations=[float(np.ptp(a[0])) for a in forces]
@@ -53095,7 +53147,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         starts=[state.setdefault(base+str(i)+"start",float(default[i])) for i in range(2)]
     else:
         with st.expander("Choose the video and place each AFM recording",expanded=scope=="tab" and not saved):
-            v=choose("Continuous video",video_ids,saved.get("video"),"vid")
+            v=choose("First video",video_ids,saved.get("video"),"vid")
             # Suggest acquisition order by filename for numbered Igor files.
             order=sorted(force_ids[:2],key=lambda k:(fm24_text(entries[k][1].get("file")),fm24_text(entries[k][1].get("saved_at"))))
             c,d=st.columns(2)
@@ -53118,6 +53170,13 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
             if not saved:
                 st.caption("Initial positions are estimates. Confirm the order and timing against the experiment before saving.")
             base=prefix+hashlib.sha256(str((v,first,last)).encode()).hexdigest()[:16]
+            try:
+                video,join38=fm38_video(cell,entries,video_ids,v,video,saved,base,profile)
+            except Exception as exc:
+                st.warning(str(exc) if isinstance(exc,ValueError) else "Could not load the second video.")
+                if profile:
+                    open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,saved))
+                return
             vt=video[0]-video[0][0]
             end=float(vt[-1])
             durations=[float(np.ptp(a[0])) for a in forces]
@@ -53207,7 +53266,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     if compression28 and ready28:
         source33=entries[compression28["source"]]
         st.caption(f"Compression · {fm33_file(cell,source33) or source33[2]} · estimated peak at {compression28['anchor']:.3f} s")
-    drag31=fm31_editor(drag_box31,cell,entries,video,forces,split,starts,flip,base,saved,compression28,ready28,scope=="cell")
+    drag31=fm31_editor(drag_box31,cell,entries,video,forces,split,starts,flip,base,saved,compression28,ready28,scope=="cell",join38)
     if scope=="cell" and drag31["active"]:
         visual30=saved.get("visual30") or {}
         peaks29=saved.get("peaks29") or {}
@@ -53218,20 +53277,26 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
     spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
            for i,(t,y,n) in enumerate(segments)]
-    summary.caption("   |   ".join(spans)+f"   |   Video · 0–{end:.3f} s")
+    if join38:
+        spans.extend([f"Video 1 · 0–{join38['first_end']:.3f} s",f"Video 2 · {join38['start']:.3f}–{end:.3f} s"])
+    else:
+        spans.append(f"Video · 0–{end:.3f} s")
+    summary.caption("   |   ".join(spans))
+    if fm38_end(video,forces,starts)>end:
+        st.caption("Force continues beyond the available video. Open Force & Motion to add a second video. No shortening values are extrapolated.")
     if not saved:
         st.caption("Preview · Check the recording order and timing before saving. Initial positions are estimates.")
     usable=all(np.isfinite(y).sum()>=2 for t,y,n in segments)
     if not usable:
-        st.warning("Move each AFM recording onto the video timeline.")
+        st.warning("Move each AFM recording so it has samples after time zero.")
     elif any(n for t,y,n in segments):
-        st.caption("Samples outside the video time range · "+", ".join(
+        st.caption("Samples before time zero · "+", ".join(
                    f"AFM {i+1} = {n:,}" for i,(t,y,n) in enumerate(segments))+". Original files are unchanged.")
     if starts[0]+durations[0]>starts[1]+1e-6:
         st.warning("AFM recordings overlap. Move AFM 1 earlier or AFM 2 later before saving.")
         usable=False
     usable=usable and ready28
-    config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance,
+    config=dict(video=v,continuation38=join38,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance,
                 compression28=compression28,portrait28=portrait28,peaks29=peaks29,visual30=visual30,drag31=drag31)
     if profile:
         open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,config))
