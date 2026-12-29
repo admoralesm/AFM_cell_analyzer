@@ -50642,7 +50642,8 @@ with tab_beats:
 # one clock and read beat by beat (force_motion.py). Its settings are fm_*.
 
 FM_CLOCK = ("Match one beat by hand", "Find it: the best match anywhere",
-            "Find it near my value", "Use my value")
+            "Find it near my value", "Use my value",
+            "Find it from one stretch of the force")
 FM_CONDITIONS = ("Before compression", "After compression", "Control",
                  "Other")
 FM_OUTLINE = "This session's whole-cell outline"
@@ -52864,8 +52865,33 @@ def fm_tab():
         s.setdefault(key, value)
     if s.get("fm_clock") not in FM_CLOCK:
         s["fm_clock"] = FM_CLOCK[0]
+    # The stretch of the force recording to match on. The whole thing by
+    # default; narrowed to one press when the rest of the recording is
+    # of something else, or when one press is the one that matters.
+    f_from, f_to = (float(tf[0]), float(tf[-1])) if tf.size else (0.0, 0.0)
+    s.setdefault("fm_span", (f_from, f_to))
+    span = s.get("fm_span") or (f_from, f_to)
+    try:
+        span = (max(f_from, float(span[0])), min(f_to, float(span[1])))
+        if span[1] - span[0] < max(3.0 * fmo.step_of(tf), 1e-3):
+            span = (f_from, f_to)
+    except Exception:
+        span = (f_from, f_to)
+    whole = abs(span[0] - f_from) < 1e-9 and abs(span[1] - f_to) < 1e-9
     # the automatic match, always worked out: a suggestion, or the answer
-    auto = fmo.best_offset(tf, f, tm, m)
+    auto = fmo.best_offset(tf, f, tm, m,
+                           on=None if whole else span)
+    # Matching on one press cannot say which press in the video it is:
+    # one press looks much like another, so there is a real answer for
+    # each and nothing in the recordings to choose between them. The
+    # few that fit are offered instead of one being guessed at.
+    picks = []
+    if s.get("fm_clock") == FM_CLOCK[4] and not whole:
+        try:
+            picks = fmo.offset_choices(tf, f, tm, m, on=span, most=4)
+        except Exception:
+            picks = []
+    s["_fm_picks"] = picks
     s["_fm_auto"] = float(auto["offset"]) if auto else None
     sign = {fmo.SIGNS[1]: -1, fmo.SIGNS[2]: 1}.get(
         s.get("fm_sign"), auto["sign"] if auto else -1)
@@ -52933,6 +52959,29 @@ def fm_tab():
         c2.number_input("Look within ± (s)", key="fm_window",
                         min_value=0.05, format="%.3g", step=0.5,
                         disabled=s["fm_clock"] != FM_CLOCK[2])
+        if s["fm_clock"] == FM_CLOCK[4] and f_to > f_from:
+            st.slider("The stretch of the force to match on (s)",
+                      min_value=f_from, max_value=f_to, key="fm_span",
+                      step=max((f_to - f_from) / 500.0, 1e-3),
+                      help="Only this part of the force recording is laid "
+                           "against the video. Narrow it to the one press "
+                           "you want aligned when the rest of the "
+                           "recording is of something else.")
+            st.caption(f"Matching on {span[1] - span[0]:.3g} s of "
+                       f"{f_to - f_from:.3g} s of force.")
+            if len(picks) > 1:
+                if s.get("fm_pick") not in range(len(picks)):
+                    s["fm_pick"] = 0
+                st.radio(
+                    "Which of these fits", range(len(picks)), key="fm_pick",
+                    format_func=lambda i: (
+                        f"{picks[i]['offset']:+.4g} s"
+                        + ("  (the best fit)" if i == 0 else
+                           f"  ({picks[i]['score'] * 100:.0f}% as good)")),
+                    help="That stretch of force fits the video at more "
+                         "than one place, because one press looks much "
+                         "like another. Each of these lines it up with a "
+                         "different press: pick the one that is right.")
         st.markdown("**Contraction**")
         st.selectbox("A contraction makes the length", fmo.SIGNS,
                      key="fm_sign", format_func=lambda v: {
@@ -52964,7 +53013,18 @@ def fm_tab():
         elif clock == FM_CLOCK[2]:
             found = fmo.best_offset(tf, f, tm, m,
                                     centre=float(s["fm_offset"]),
-                                    window=float(s["fm_window"]))
+                                    window=float(s["fm_window"]),
+                                    on=None if whole else span)
+        elif clock == FM_CLOCK[4]:
+            found = auto
+            chosen = int(s.get("fm_pick") or 0)
+            if picks and 0 <= chosen < len(picks) and chosen:
+                found = fmo.best_offset(
+                    tf, f, tm, m, on=None if whole else span,
+                    centre=float(picks[chosen]["offset"]),
+                    window=max(0.6 * float(auto.get("beat_period", 1.0)
+                                           if auto else 1.0), 0.2),
+                    min_overlap=0.05) or auto
         if clock != FM_CLOCK[3] and found is None:
             with right:
                 st.warning("The two recordings do not overlap enough to "
@@ -52974,7 +53034,9 @@ def fm_tab():
         offset = float(found["offset"]) if found else float(s["fm_offset"])
         how = {FM_CLOCK[1]: "found, best match anywhere",
                FM_CLOCK[2]: "found, near the typed value",
-               FM_CLOCK[3]: "typed"}[clock]
+               FM_CLOCK[3]: "typed",
+               FM_CLOCK[4]: (f"found, from {span[0]:.4g}–{span[1]:.4g} s "
+                             "of the force")}[clock]
     # the match at the offset used, for the sign and to report
     fit = found or fmo.best_offset(
         tf, f, tm, m, centre=offset,
@@ -52988,6 +53050,34 @@ def fm_tab():
             f"**Video time + {offset:.4g} s = force time** ({how}"
             + (f", match r = {fit['r']:.2f}" if fit else "") + "). "
             f"{len(seen)} of {len(rows)} beats have video frames.")
+        # How much to believe it, when it was searched for rather than
+        # typed or matched by hand. The presses are what say which press
+        # is which; the beats then place the two within one beat. With
+        # no press in the video there is nothing that happens only once,
+        # so any whole number of beats would fit as well as this one.
+        if found is not None:
+            sure = float(found.get("confidence") or 0.0)
+            if found.get("only_to_a_beat"):
+                st.warning(
+                    "The video shows no press, only beating, so the "
+                    "beats alone place it: this offset fits, and so "
+                    f"would one a whole number of beats "
+                    f"({found.get('beat_period', 0.0):.3g} s) away. "
+                    "Match a beat by hand, or match on a stretch of the "
+                    "force where the video shows the press.", icon="⚠️")
+            elif sure < 0.05:
+                st.caption(
+                    f"⚠️ A close second: another shift matches almost as "
+                    f"well ({sure * 100:.0f}% apart). Worth checking "
+                    "against a beat you can see in both.")
+            else:
+                st.caption(
+                    f"✅ Clear match: the next best shift is {sure * 100:.0f}% "
+                    "behind, so the presses pick this one out."
+                    + (f" The beats then place it to about "
+                       f"{1e3 * abs(found.get('offset', 0.0) - found.get('coarse', found.get('offset', 0.0))):.0f} ms "
+                       "of where the presses alone put it."
+                       if found.get("coarse") is not None else ""))
         if clock != FM_CLOCK[3]:
             b.button("Keep this offset", key="fmb_keep", on_click=fm_use_found,
                      args=(offset,), **STRETCH,

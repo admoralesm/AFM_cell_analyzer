@@ -41,59 +41,258 @@ def step_of(t):
     return float(np.median(np.diff(t))) if t.size > 1 else float("nan")
 
 
-def best_offset(tf, f, tm, m, dt=None, centre=None, window=None,
-                min_overlap=0.3):
-    """
-    The shift of the motion's clock onto the force's: a frame at motion
-    time t happened at force time t + offset. Found as the shift where
-    the force and the length change are most alike (the largest
-    correlation, of either sign, of the two resampled on one grid of step
-    ``dt``), over every shift where at least ``min_overlap`` of the shorter
-    recording overlaps the other, or only within ``window`` s of
-    ``centre`` when those are given.
+def _on_grid(t, y, dt):
+    g = np.arange(t[0], t[-1], dt)
+    return g, np.interp(g, t, y)
 
-    Returns offset (s), r (the correlation there; negative when the length
-    falls as the force rises), sign (+1/−1), overlap (s), and lags / rs:
-    the correlation at every shift tried.
+
+def _detrend(v):
+    """The straight line through it taken off."""
+    if v.size < 3:
+        return v
+    x = np.linspace(-1.0, 1.0, v.size)
+    return v - np.polyval(np.polyfit(x, v, 1), x)
+
+
+def _smooth(v, n):
+    n = int(max(1, min(n, v.size)))
+    if n <= 1 or v.size < 3:
+        return np.asarray(v, float).copy()
+    pad = n // 2
+    wide = np.r_[np.full(pad, v[0]), v, np.full(n - 1 - pad, v[-1])]
+    return np.convolve(wide, np.ones(n) / n, mode="valid")[:v.size]
+
+
+def _unit(v):
+    v = v - v.mean()
+    return v / (v.std() or 1.0)
+
+
+def _band(v, dt, period, which):
     """
-    tf, f = clean(tf, f)
-    tm, m = clean(tm, m)
-    if tf.size < 4 or tm.size < 4:
-        return None
-    if dt is None:
-        dt = max(min(step_of(tm), step_of(tf) * 4) / 2.0, 1e-4)
-    gf = np.arange(tf[0], tf[-1], dt)
-    gm = np.arange(tm[0], tm[-1], dt)
-    if gf.size < 4 or gm.size < 4:
-        return None
-    a = np.interp(gf, tf, f)
-    b = np.interp(gm, tm, m)
-    a = (a - a.mean()) / (a.std() or 1.0)
-    b = (b - b.mean()) / (b.std() or 1.0)
-    n = gf.size + gm.size - 1
-    size = 1 << int(np.ceil(np.log2(n)))
-    # c[k]: sum of a[i] b[i − k'] for every shift; by FFT
+    One of the two things both instruments see.
+
+    "slow" is the presses: each happens once, so it says which press is
+    which. The instrument's own slow wander is taken off, because it is
+    slower than any press and would otherwise be the largest thing in
+    the band and decide the match by itself.
+
+    "fast" is the beats: they repeat, so they cannot say which beat is
+    which, but within one beat they place the two recordings against
+    each other far more finely than the presses can.
+    """
+    slow_n = max(int(round(1.5 * period / dt)), 3)
+    v = _detrend(v)
+    if which == "slow":
+        very = max(slow_n * 8, int(v.size / 5), slow_n + 2)
+        return _smooth(v, slow_n) - _smooth(v, very)
+    return v - _smooth(v, slow_n)
+
+
+def _shifts(ga, a, gb, b, dt, min_overlap, centre=None, window=None,
+            prefer_overlap=False):
+    """The agreement at every shift: (lags, rs, overlap counts)."""
+    n = ga.size + gb.size - 1
+    size = 1 << int(np.ceil(np.log2(max(n, 2))))
     full = np.fft.irfft(np.fft.rfft(a, size) * np.conj(np.fft.rfft(b, size)),
                         size)
-    # shifts k from −(len b − 1) to len a − 1: a[i] lines up with b[i − k]
-    c = np.r_[full[-(gm.size - 1):], full[:gf.size]]
-    ks = np.arange(-(gm.size - 1), gf.size)
-    # the points that overlap at each shift, to make a mean of the products
-    count = np.minimum(gf.size, ks + gm.size) - np.maximum(0, ks)
-    rs = np.where(count > 0, c / np.maximum(count, 1), 0.0)
-    # motion grid point j is at gm[0] + j·dt; it lines up with force grid
-    # point j + k, at gf[0] + (j + k)·dt: offset = gf[0] − gm[0] + k·dt
-    lags = gf[0] - gm[0] + ks * dt
-    ok = count >= min_overlap * min(gf.size, gm.size)
+    c = np.r_[full[-(gb.size - 1):], full[:ga.size]]
+    ks = np.arange(-(gb.size - 1), ga.size)
+    count = np.minimum(ga.size, ks + gb.size) - np.maximum(0, ks)
+    if prefer_overlap:
+        # divided by the most that could overlap rather than by what
+        # does, so a shift lining up two presses out of three cannot
+        # score as well as one lining up all three
+        rs = c / float(max(count.max(), 1))
+    else:
+        rs = np.where(count > 0, c / np.maximum(count, 1), 0.0)
+    lags = ga[0] - gb[0] + ks * dt
+    ok = count >= min_overlap * min(ga.size, gb.size)
     if centre is not None and window is not None:
         ok &= np.abs(lags - float(centre)) <= float(window)
     if not ok.any():
         return None
-    i = int(np.flatnonzero(ok)[np.argmax(np.abs(rs[ok]))])
-    return {"offset": float(lags[i]), "r": float(rs[i]),
-            "sign": 1 if rs[i] >= 0 else -1,
-            "overlap": float(count[i] * dt),
-            "lags": lags[ok], "rs": rs[ok]}
+    return lags[ok], rs[ok], count[ok]
+
+
+def _top(lags, rs, counts, dt, refine=True, apart=0.0):
+    """
+    The best shift, read between the samples either side of it, and how
+    far it beats the best rival that is nowhere near it.
+
+    That margin is the honest measure of whether to believe it: a second
+    peak almost as good somewhere else means the two recordings do not
+    say which is right. Measured instead against the spread of all the
+    shifts, it looked surest exactly when it was wrong, because many
+    equally good peaks make a wide spread.
+    """
+    i = int(np.argmax(np.abs(rs)))
+    off, r = float(lags[i]), float(rs[i])
+    if refine and 0 < i < rs.size - 1:
+        a, b, c = abs(rs[i - 1]), abs(rs[i]), abs(rs[i + 1])
+        under = a - 2 * b + c
+        if abs(under) > 1e-12:
+            step = 0.5 * (a - c) / under
+            if -1.0 < step < 1.0:
+                off += step * dt
+    size = np.abs(rs)
+    best = float(size[i])
+    away = np.abs(lags - lags[i]) > float(apart)
+    rival = float(size[away].max()) if away.any() else 0.0
+    return {"offset": off, "r": r, "sign": 1 if r >= 0 else -1,
+            "overlap": float(counts[i] * dt), "lags": lags, "rs": rs,
+            "peak": best, "rival": rival,
+            "confidence": float((best - rival) / (best or 1e-9))}
+
+
+PRESS_ENOUGH = 0.25      # below this share, the video shows no press
+
+
+def offset_choices(tf, f, tm, m, most=4, **kw):
+    """
+    The shifts worth considering, best first, each well clear of the
+    others. -> [{"offset", "r", "score"}], or [].
+
+    Matching on one press alone cannot say which press in the video it
+    is: one press looks much like another, so there is a real answer
+    for each of them and nothing in the recordings to choose between.
+    Rather than pick one and be wrong a third of the time, the few that
+    fit are offered and the person says which. ``score`` is each one's
+    agreement as a fraction of the best.
+    """
+    got = best_offset(tf, f, tm, m, **kw)
+    if not got:
+        return []
+    lags = np.asarray(got.get("coarse_lags", got.get("lags", ())), float)
+    rs = np.abs(np.asarray(got.get("coarse_rs", got.get("rs", ())), float))
+    if lags.size != rs.size or lags.size < 3:
+        return [{"offset": got["offset"], "r": got["r"], "score": 1.0}]
+    period = float(got.get("beat_period", 0.0) or 0.0)
+    # far enough apart to be a different press, not the same one read a
+    # beat along
+    apart = max(2.5 * period, 6.0 * float(np.median(np.diff(lags)) or 0.0))
+    best = float(rs.max()) or 1e-9
+    out, taken = [], np.zeros(lags.size, bool)
+    for _ in range(int(most)):
+        room = ~taken
+        if not room.any():
+            break
+        i = int(np.flatnonzero(room)[np.argmax(rs[room])])
+        if rs[i] <= 0 or rs[i] < 0.25 * best:
+            break
+        here = float(lags[i])
+        # each one placed finely, the same way the best one is
+        close = best_offset(tf, f, tm, m, centre=here,
+                            window=max(0.6 * period, 3 * (lags[1] - lags[0])),
+                            min_overlap=0.05,
+                            **{k: v for k, v in kw.items()
+                               if k not in ("centre", "window",
+                                            "min_overlap")})
+        out.append({"offset": float(close["offset"]) if close else here,
+                    "r": float(close["r"]) if close else float(rs[i]),
+                    "score": float(rs[i] / best)})
+        taken |= np.abs(lags - here) <= apart
+    if out:
+        out[0]["offset"] = float(got["offset"])
+        out[0]["r"] = float(got["r"])
+    return out
+
+
+def best_offset(tf, f, tm, m, dt=None, centre=None, window=None,
+                min_overlap=0.3, on=None, mode="auto", refine=True):
+    """
+    The shift of the motion's clock onto the force's: a frame at motion
+    time t happened at force time t + offset.
+
+    The two recordings are of the same cell at the same moment, so they
+    share two things: the presses, which happen once each, and the
+    beats, which repeat. Matched in that order — the presses to say
+    which press is which, then the beats, within one beat of that
+    answer, to place the two finely. Matching the recordings as they
+    come instead lets whichever is largest decide, which is usually the
+    instrument's own slow wander, and the beats then settle on the
+    wrong one as readily as the right one.
+
+    ``on`` is (from, to) in force time: only that stretch of the force
+    recording is used, for picking out one press to align on.
+    ``mode`` "level" matches the recordings as they come, as before.
+
+    Returns offset (s), r (the agreement there; negative when the length
+    falls as the force rises), sign (+1/−1), overlap (s), lags / rs (the
+    agreement at every shift), confidence (0–1: how far the answer beats
+    its nearest rival), only_to_a_beat (the video shows no press, so the
+    beats alone place it, and any whole number of beats would do as
+    well), and beat_period (s).
+    """
+    tf, f = clean(tf, f)
+    tm, m = clean(tm, m)
+    if on is not None and tf.size:
+        lo, hi = float(min(on)), float(max(on))
+        keep = (tf >= lo) & (tf <= hi)
+        tf, f = tf[keep], f[keep]
+    if tf.size < 4 or tm.size < 4:
+        return None
+    if dt is None:
+        dt = max(min(step_of(tm), step_of(tf) * 4) / 2.0, 1e-4)
+    gf, af = _on_grid(tf, f, dt)
+    gm, am = _on_grid(tm, m, dt)
+    if gf.size < 8 or gm.size < 8:
+        return None
+
+    rate, _ = beat_rate(tm, m)
+    if not np.isfinite(rate) or rate <= 0:
+        rate, _ = beat_rate(tf, f)
+    period = (1.0 / rate) if (np.isfinite(rate) and rate > 0) else \
+        max((gm[-1] - gm[0]) / 12.0, 10 * dt)
+
+    if mode == "level":
+        got = _shifts(gf, _unit(af), gm, _unit(am), dt, min_overlap,
+                      centre, window)
+        return _top(*got, dt, refine, apart=1.5 * period) if got else None
+
+    slow_f, slow_m = _band(af, dt, period, "slow"), _band(am, dt, period,
+                                                         "slow")
+
+    def share(band, whole):
+        wide = float(np.std(_detrend(whole)))
+        return float(np.std(band)) / (wide or 1e-9)
+
+    press_f, press_m = share(slow_f, af), share(slow_m, am)
+    shared = min(press_f, press_m)
+
+    coarse = _shifts(gf, _unit(slow_f), gm, _unit(slow_m), dt, min_overlap,
+                     centre, window, prefer_overlap=True)
+    if coarse is None:
+        return None
+    found = _top(*coarse, dt, refine, apart=1.5 * period)
+    # with no press in the video there is nothing that happens once to
+    # line up, so the beats alone fix the offset and only to within one
+    # beat, however sharp the peak looks
+    found["confidence"] *= float(np.clip(shared / 0.35, 0.0, 1.0))
+    found.update(press_force=press_f, press_video=press_m, shared=shared,
+                 beat_period=float(period),
+                 only_to_a_beat=bool(shared < PRESS_ENOUGH))
+
+    # the coarse surface spans every shift, so it is what says which
+    # other alignments are worth offering; the fine one covers less than
+    # a beat either side and would only ever offer this same answer
+    found["coarse_lags"], found["coarse_rs"] = found["lags"], found["rs"]
+    near = _shifts(gf, _unit(_band(af, dt, period, "fast")),
+                   gm, _unit(_band(am, dt, period, "fast")), dt, 0.05,
+                   centre=found["offset"], window=0.45 * period)
+    if near is None:
+        found["coarse"] = found["offset"]
+        return found
+    fine = _top(*near, dt, refine, apart=0.35 * period)
+    if fine["confidence"] < 0.02:
+        found["coarse"] = found["offset"]
+        return found
+    fine["fine_margin"] = fine["confidence"]
+    fine["coarse"] = found["offset"]
+    for key in ("confidence", "press_force", "press_video", "shared",
+                "only_to_a_beat", "beat_period", "coarse_lags", "coarse_rs"):
+        fine[key] = found[key]
+    return fine
 
 
 def crossing(t, y, level, after=None, before=None, rising=True):

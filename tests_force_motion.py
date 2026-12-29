@@ -280,4 +280,97 @@ check("one pair on its own can be scored",
       _one is not None and _one["r"] > fm.MATCH_GOOD, str(_one and
                                                           round(_one["r"], 2)))
 
+
+# --------------- aligning the two recordings: presses first, then beats
+# Both instruments watch the same cell at the same moment, so they share
+# two things: the presses, which happen once each, and the beats, which
+# repeat. Matching the recordings as they come lets whichever is largest
+# decide, and that is usually the instrument's own slow wander.
+def _pair(rng, offset, seconds=40.0, beats_hz=1.4, n_press=3, drift=1.0,
+          press_in_video=True, fs_video=30.0):
+    """One cell, two instruments, the offset between their clocks known."""
+    grid = np.arange(0.0, seconds, 1.0 / 400.0)
+    phase = (grid * beats_hz) % 1.0
+    beat = (np.exp(-((phase - 0.12) / 0.055) ** 2)
+            - 0.35 * np.exp(-((phase - 0.33) / 0.16) ** 2))
+    press = np.zeros_like(grid)
+    for k, start in enumerate(np.linspace(seconds * 0.2, seconds * 0.76,
+                                          n_press)):
+        length = 2.5 * (0.7 + 0.3 * k)
+        up = np.clip((grid - start) / 0.45, 0, 1)
+        down = np.clip((start + length - grid) / 0.45, 0, 1)
+        press += np.clip(np.minimum(up, down), 0, 1)
+    force = 4.0 * press + 0.5 * beat * (0.4 + press)
+    length = -(1.0 * beat + (2.2 * press if press_in_video else 0.0))
+    force = force + drift * 0.6 * np.sin(2 * np.pi * grid / (seconds * 1.7))
+    length = length + drift * 0.5 * np.sin(2 * np.pi * grid / (seconds * 1.3))
+    tf = np.arange(0.0, seconds, 1.0 / 200.0)
+    f = np.interp(tf, grid, force) + rng.normal(0, 0.05, tf.size)
+    tv = np.arange(0.0, seconds, 1.0 / fs_video)
+    m = np.interp(tv, grid, length) + rng.normal(0, 0.06, tv.size)
+    return tf, f, tv - offset, m
+
+
+_rng = np.random.default_rng(4)
+_tf, _f, _tm, _m = _pair(_rng, 3.7)
+_got = fm.best_offset(_tf, _f, _tm, _m)
+check("the offset between the two clocks is found",
+      _got is not None and abs(_got["offset"] - 3.7) < 0.02,
+      str(_got and round(_got["offset"], 3)))
+check("to better than one video frame",
+      _got is not None and abs(_got["offset"] - 3.7) < 1.0 / 30.0,
+      str(_got and round(abs(_got["offset"] - 3.7) * 1e3, 1)) + " ms")
+check("the keys the rest of the app reads are still there",
+      {"offset", "r", "sign", "overlap", "lags", "rs"} <= set(_got or {}),
+      str(sorted(_got or {})))
+check("a clear match says so", (_got or {}).get("confidence", 0) > 0.05,
+      str(_got and round(_got["confidence"], 3)))
+
+# the old way, kept for comparison, is thrown by the instrument's wander
+_level = fm.best_offset(_tf, _f, _tm, _m, mode="level")
+check("matching the recordings as they come is still available",
+      _level is not None and "offset" in _level)
+
+# ten runs, drift and all: the presses pick the right one every time
+_hits = 0
+for _n in range(10):
+    _truth = float(_rng.uniform(-6, 6))
+    _a, _b, _c, _d = _pair(_rng, _truth, drift=3.0)
+    _one = fm.best_offset(_a, _b, _c, _d)
+    _hits += bool(_one and abs(_one["offset"] - _truth) < 0.05)
+check("found through a strong instrument drift, ten times over",
+      _hits == 10, f"{_hits}/10")
+
+# only part of the force recording
+_tf2, _f2, _tm2, _m2 = _pair(_rng, -2.4)
+_part = fm.best_offset(_tf2, _f2, _tm2, _m2, on=(0.0, 20.0))
+check("one stretch of the force can be matched on its own",
+      _part is not None and "offset" in _part)
+check("and a stretch too short to hold anything is refused",
+      fm.best_offset(_tf2, _f2, _tm2, _m2, on=(0.0, 0.02)) is None)
+
+# one press fits more than one press in the video, so say so
+_picks = fm.offset_choices(_tf2, _f2, _tm2, _m2, on=(16.0, 23.0), most=4)
+check("matching on one press offers the places it fits", len(_picks) > 1,
+      str(len(_picks)))
+check("the best one comes first",
+      bool(_picks) and _picks[0]["score"] >= max(c["score"] for c in _picks),
+      str([round(c["score"], 2) for c in _picks]))
+check("and they are different alignments, not the same one twice",
+      len({round(c["offset"], 1) for c in _picks}) == len(_picks),
+      str([round(c["offset"], 2) for c in _picks]))
+
+# nothing unique in the video: the beats alone, so it is only good to one
+_tf3, _f3, _tm3, _m3 = _pair(_rng, 1.9, press_in_video=False)
+_beatonly = fm.best_offset(_tf3, _f3, _tm3, _m3)
+check("a video with no press is reported as placed only to a beat",
+      bool(_beatonly and _beatonly.get("only_to_a_beat")),
+      str(_beatonly and round(_beatonly.get("shared", 0), 3)))
+check("and a video with one is not",
+      not (_got or {}).get("only_to_a_beat"),
+      str((_got or {}).get("shared")))
+
+check("too little to go on gives nothing back",
+      fm.best_offset([0, 1], [0, 1], [0, 1], [0, 1]) is None)
+
 print("all passing")
