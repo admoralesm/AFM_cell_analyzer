@@ -52483,10 +52483,206 @@ def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig):
         return dict(source=chosen,anchor=anchor,estimated=True),True
 
 
+def fm29_detect(t,y,spacing,pct):
+    """Indices on the original time base. Never detect across invalid samples."""
+    from scipy.signal import find_peaks
+    t,y=np.asarray(t,float),np.asarray(y,float)
+    valid=np.isfinite(t)&np.isfinite(y)
+    if valid.sum()<3:
+        return np.array([],int)
+    vals=y[valid]
+    high,low=np.percentile(vals,[99.95,50])
+    jumps=np.diff(y)[valid[1:]&valid[:-1]]
+    noise=np.median(abs(jumps-np.median(jumps))) if jumps.size else 0.
+    p=max((high-low)*pct/100.,5.*noise,np.ptp(vals)*1e-6)
+    if p<=0:
+        return np.array([],int)
+    edges=np.flatnonzero(np.diff(np.r_[False,valid,False]))
+    found=[]
+    for a,b in edges.reshape(-1,2):
+        if b-a<3:
+            continue
+        ix,props=find_peaks(y[a:b],prominence=p)
+        found.extend(zip(props["prominences"],a+ix))
+    # Keep the most prominent within the refractory window, even for irregular sampling.
+    picked=[]
+    occupied={}
+    for _,i in sorted(found,reverse=True):
+        bucket=int(np.floor(t[i]/spacing))
+        if all(abs(t[i]-occupied.get(j,np.inf))>=spacing for j in (bucket-1,bucket,bucket+1)):
+            occupied[bucket]=t[i]
+            picked.append(i)
+    return np.array(sorted(picked),int)
+
+
+def fm29_correspond(force,video,offset,tol):
+    """One-to-one matching on an unwarped clock, allowing missed beats."""
+    if not len(force) or not len(video):
+        return []
+    t=force+offset
+    ix=np.searchsorted(video,t)
+    candidates=[]
+    for j in (ix-1,ix):
+        ok=np.flatnonzero((j>=0)&(j<len(video)))
+        for i in ok:
+            error=float(t[i]-video[j[i]])
+            if abs(error)<=tol:
+                candidates.append((abs(error),int(i),int(j[i]),error))
+    taken=set()
+    output=[]
+    for _,i,j,err in sorted(candidates):
+        if ("f",i) in taken or ("v",j) in taken:
+            continue
+        taken.update([("f",i),("v",j)])
+        output.append((i,j,err))
+    return sorted(output)
+
+
+def fm29_options(force,video,index,allowed,tol,current):
+    # Rank video anchors by matching intervals across the whole acquisition.
+    # A missed beat can still match the elapsed time between flanking anchors.
+    rows=[]
+    for j in allowed:
+        shift=float(video[j]-force[index])
+        matches=fm29_correspond(force,video,shift,tol)
+        consecutive=bridged=0
+        for (i1,j1,_),(i2,j2,_) in zip(matches,matches[1:]):
+            if abs((force[i2]-force[i1])-(video[j2]-video[j1]))<=tol:
+                if i2-i1==j2-j1==1:
+                    consecutive+=1
+                elif i2-i1<=3 and j2-j1<=3:
+                    bridged+=1
+        error=float(np.median([abs(v[2]) for v in matches])) if matches else np.inf
+        score=consecutive+.45*bridged+.2*len(matches)-.15*min(error/tol,1.)
+        rows.append((int(j),shift,consecutive,bridged,len(matches),score))
+    return sorted(rows,key=lambda v:(-v[5],abs(current-v[1])))
+
+
+def fm29_marks(fig,t,y,ids,label,color,row,style,window,selected):
+    tx,yy=t[ids],y[ids]
+    inside=np.flatnonzero((tx>=window[0])&(tx<=window[1])&np.isfinite(yy))
+    if not len(inside):
+        return
+    names=[label+str(k+1) for k in inside]
+    fig.add_trace(go.Scattergl(x=tx[inside],y=yy[inside],mode="markers",showlegend=False,
+        name=label,marker=dict(size=6,color=color,line=dict(width=.8,color="white")),
+        text=names,hovertemplate="<b>%{text}</b> · %{x:.4f} s<br>%{y:.4g}<extra></extra>"),row=row,col=1)
+    if style=="Markers only":
+        return
+    gap=(window[1]-window[0])/23
+    ends=[-np.inf,-np.inf]
+    labels=[]
+    for j,name in zip(inside,names):
+        if j==selected:
+            continue
+        lane=int(np.argmin(ends))
+        if style=="Spaced labels" and tx[j]-ends[lane]<gap:
+            continue
+        ends[lane]=tx[j]
+        labels.append(dict(x=float(tx[j]),y=float(yy[j]),text="<b>"+name+"</b>",showarrow=False,
+            font=dict(color=color,size=11),yshift=13+lane*14,bgcolor="rgba(255,255,255,.84)",xref="x" if row==1 else "x2",yref="y" if row==1 else "y2"))
+    fig.layout.annotations=tuple(fig.layout.annotations)+tuple(labels)
+
+
+def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance):
+    vt=video[0]-video[0][0]
+    end=float(vt[-1])
+    params=saved.get("peaks29") or {}
+    # Bold axis titles, including the secondary compression panel.
+    for axis in ("xaxis2","yaxis","yaxis2","yaxis3"):
+        if axis in fig.layout:
+            ax=fig.layout[axis]
+            if ax.title.text:
+                ax.title.text="<b>"+ax.title.text+"</b>"
+            ax.title.font.size=16
+            ax.tickfont.size=13
+    fig.data[2].line.width=2.1
+    fig.update_layout(height=615 if "yaxis3" in fig.layout else 555,margin=dict(t=39,b=26,r=26,l=12))
+    prefix=base+"p29"
+    with st.expander("Identify and match peaks"):
+        st.caption("A = first AFM · B = second AFM · V = video. IDs follow time within each trace. Identical numbers do not imply a match.")
+        c,d,e=st.columns(3)
+        styles=["Spaced labels","All labels","Markers only","Off"]
+        style=c.selectbox("Peak labels",styles,index=styles.index(params.get("style",styles[0])),key=prefix+"labels")
+        spacing=d.select_slider("Minimum spacing (s)",options=[.1,.2,.3,.5,1.,1.5,2.,3.],value=params.get("spacing",.3),key=prefix+"spacing")
+        pct=e.select_slider("Prominence (%)",options=[3,5,8,12,18,25,35,50],value=params.get("pct",12),key=prefix+"pct")
+        invert=st.multiselect("Use downward force peaks",["A","B"],default=params.get("invert",[]),key=prefix+"invert")
+        settings=dict(style=style,spacing=spacing,pct=pct,invert=invert)
+        if style=="Off":
+            return settings
+        ix=[fm29_detect(a[0],a[1]*(-1 if lab in invert else 1),spacing,pct) for a,lab in zip(forces,"AB")]
+        vi=fm29_detect(vt,video[1]*video[3],spacing,pct)
+        times=vt[vi]
+        st.caption(f"Detected A · {len(ix[0])}   /   B · {len(ix[1])}   /   V · {len(vi)}. Detection uses full-resolution traces. Changing sensitivity can renumber peaks.")
+        view=st.radio("Inspect",["Full timeline","AFM 1","AFM 2","Selected peaks"],horizontal=True,key=prefix+"view")
+        window={"AFM 1":(0.,float(split)),"AFM 2":(float(split),end)}.get(view,(0.,end))
+        selected=[None,None,None]
+        active=st.checkbox("Match an AFM peak to a video peak",key=prefix+"pick") or view=="Selected peaks"
+        if active:
+            side=st.radio("Recording",["A","B"],horizontal=True,key=prefix+"side")
+            j=int(side=="B")
+            ft=forces[j][0][ix[j]]-forces[j][0][0]
+            lo,hi=(float(split),end) if j else (0.,float(split))
+            allowed=np.flatnonzero((times>=lo)&((times<=hi) if j else (times<hi)))
+            if not len(ft) or not len(allowed):
+                st.caption("No peaks detected on one side. Check reference, polarity and prominence.")
+            else:
+                def describe(t,i,tag):
+                    return f"{tag}{i+1} · {t[i]:.3f} s"+(f" · Δ {t[i]-t[i-1]:.3f} s" if i else "")
+                c,d=st.columns(2)
+                anchor=c.selectbox("AFM peak · local time",list(range(len(ft))),format_func=lambda i:describe(ft,i,side),key=prefix+side+"anchor")
+                tol=max(float(tolerance)/1000.,float(np.median(np.diff(vt))),float(np.median(np.diff(forces[j][0]))))
+                # Bound the candidate table in extremely noisy traces.
+                if len(allowed)>500 or len(ft)>500:
+                    st.caption("Too many peaks for automatic ranking. Increase prominence or spacing. Manual selection remains available.")
+                    options=[]
+                else:
+                    options=fm29_options(ft,times,anchor,allowed,tol,starts[j])
+                order=[o[0] for o in options] or allowed.tolist()
+                chosen=d.selectbox("Video peak · best candidates first",order,
+                    format_func=lambda i:describe(times,i,"V"),key=prefix+side+str(anchor)+"target")
+                shift=float(times[chosen]-ft[anchor])
+                selected[j]=anchor
+                selected[2]=chosen
+                if len(options)>1 and options[0][-1]-options[1][-1]<.4:
+                    st.caption("Several video peaks fit similarly. Check adjacent intervals before applying.")
+                if options:
+                    candidate=next(o for o in options if o[0]==chosen)
+                    st.caption(f"At this shift · {candidate[4]} peak pairs · {candidate[2]} matching consecutive intervals · {candidate[3]} matching spans across skipped peaks.")
+                st.caption(f"Current time difference · {ft[anchor]+starts[j]-times[chosen]:+.4f} s. Proposed AFM start · {shift:.4f} s.")
+                if view=="Selected peaks":
+                    x1,x2=sorted([ft[anchor]+starts[j],times[chosen]])
+                    window=(max(0.,x1-8),min(end,x2+8))
+                for t,label,row in [(ft[anchor]+starts[j],side+str(anchor+1),1),(times[chosen],"V"+str(chosen+1),2)]:
+                    fig.add_shape(type="line",x0=t,x1=t,y0=0,y1=1,xref="x",yref="paper",line=dict(color="#6146b5",width=1.4,dash="dot"))
+                    fig.add_annotation(x=t,y=1 if row==1 else 0,xref="x",yref="paper",text="<b>"+label+"</b>",showarrow=False,
+                        font=dict(size=13,color="white"),bgcolor="#6146b5",yshift=16 if row==1 else -15)
+                st.button(f"Align {side}{anchor+1} with V{chosen+1}",key=prefix+"apply",type="primary",
+                    on_click=fm_take_offset,args=(base+str(j)+"start",shift))
+                st.caption("Only this AFM start time changes. Use Save timeline to cell to keep the new placement. Peak alignment removes the delay at the selected event.")
+                if st.checkbox("Review proposed peak pairs",key=prefix+"review"):
+                    pairs=fm29_correspond(ft,times[allowed],shift,tol)
+                    details=[(side+str(i+1),"V"+str(allowed[k]+1),round(ft[i]+shift,4),round(times[allowed[k]],4),round(err*1000,2)) for i,k,err in pairs]
+                    st.dataframe(pd.DataFrame(details,columns=["AFM","Video","Shifted AFM (s)","Video (s)","Difference (ms)"]),hide_index=True,**STRETCH)
+        for j,(a,ids,tag,color) in enumerate(zip(forces,ix,"AB",("#164e87","#b34712"))):
+            t=a[0]-a[0][0]+starts[j]
+            bounds=(max(window[0],split if j else 0),min(window[1],end if j else np.nextafter(split,-np.inf)))
+            fm29_marks(fig,t,np.where((t>=bounds[0])&(t<=bounds[1]),a[1],np.nan),ids,tag,color,1,style,window,selected[j])
+        fm29_marks(fig,vt,-video[1] if flip else video[1],vi,"V","#056657",2,style,window,selected[2])
+        fig.update_xaxes(range=list(window))
+        for row,ys in ((1,[seg[1] for seg in segments]),(2,[-video[1] if flip else video[1]])):
+            finite=[v[np.isfinite(v)] for v in ys if np.isfinite(v).any()]
+            if finite:
+                low=min(np.min(v) for v in finite)
+                high=max(np.max(v) for v in finite)
+                span=max(high-low,1e-9)
+                fig.update_yaxes(range=[low-.09*span,high+.32*span],row=row,col=1)
+        return settings
+
+
 def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     import hashlib,json,uuid
     state=st.session_state
-    st.markdown("### Force and motion" if scope=="cell" else "### Two AFM recordings on one video timeline")
     if state.pop(prefix+"done",False):
         st.success("Timeline saved to this cell.")
     saved=saved.get("timeline25",{})
@@ -52612,6 +52808,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         st.warning("Compression could not be placed. Check the compression settings before saving.")
     if compression28 and ready28:
         st.caption(f"Compression · estimated peak at {compression28['anchor']:.3f} s · {entries[compression28['source']][2]}")
+    peaks29=fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance)
     chart.plotly_chart(fig,key=base+"plot",config={"displaylogo":False},**STRETCH)
     spans=[f"AFM {i+1} · {t[0]:.3f}–{t[-1]:.3f} s" if len(t) else f"AFM {i+1} · outside window"
            for i,(t,y,n) in enumerate(segments)]
@@ -52627,7 +52824,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     usable=usable and ready28
     if st.button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
         config=dict(video=v,first=first,last=last,starts=starts,split=split,flip=flip,reference=ref,interval_ms=tolerance)
-        config.update(compression28=compression28,portrait28=portrait28)
+        config.update(compression28=compression28,portrait28=portrait28,peaks29=peaks29)
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
