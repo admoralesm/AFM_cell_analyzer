@@ -304,6 +304,10 @@ def flag_indices(result):
     flags = {"Length unavailable": frames[~np.isfinite(length)],
              "Cell match below threshold": frames[~np.isfinite(score) | (score < CELL_MATCH_THRESHOLD)]}
     if result.get("tracking_method")=="adaptive_reference_v1":
+        dx,dy=arr("cell_dx"),arr("cell_dy")
+        travel=np.hypot(np.diff(dx,prepend=np.nan),np.diff(dy,prepend=np.nan))
+        size=float((result.get("cell") or {}).get("length_px") or 0)
+        flags["Large cell shift"] = frames[travel>max(5.,.04*size)]
         flags["Cell recovered"] = frames[arr("cell_tracking_state")==2]
         flags["Partially visible endpoint"] = frames[arr("cell_tracking_state")==4]
         flags["Single visible cell piece"] = frames[arr("cell_tracking_state")==3]

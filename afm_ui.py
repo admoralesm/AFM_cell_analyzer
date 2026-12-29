@@ -18149,11 +18149,11 @@ def standard_trace_window(res):
     x=t[a:b];y=-np.asarray(res["length_pct"],float)[a:b]
     frames=np.asarray(res["frames"])[a:b]
     valid=np.isfinite(y)
-    options={"All internal gaps":float("inf"),"Up to 2 seconds":2.0,"Up to 0.5 seconds":.5,"Leave gaps open":-1.}
+    options={"Leave gaps open":-1.,"Up to 0.5 seconds":.5,"Up to 2 seconds":2.0,"All internal gaps":float("inf")}
     rows=[];xs=[];ys=[]
     if not valid.all():
         mode=st.selectbox("Connect across missing measurements",list(options),
-            key="standard_trace_gaps_v15",help="The time limit applies between the last and next valid observations. Orange lines are visual guides only.")
+            key="standard_trace_gaps_v36",help="The time limit applies between the last and next valid observations. Orange lines are visual guides only.")
         xs,ys,rows=shortening_gap_report(res,a,b,options[mode])
     show=st.checkbox("Show measured points",value=False,key="standard_trace_points")
     fig=go.Figure()
@@ -18224,6 +18224,11 @@ def standard_trace_window(res):
 def classic_auto_results_panel(res):
     """Primary chart first. Do not build any expensive details on ordinary reruns."""
     st.subheader("Cell shortening over time")
+    if res.get("clear_reference_frame") is not None:
+        st.caption(f"Opening frames were overexposed. Tracking starts at frame {int(res['clear_reference_frame'])}. Video timestamps are unchanged.")
+    lengths36=np.asarray(res.get("length_pct",[]),float)
+    if lengths36.size and not np.isfinite(lengths36).all():
+        st.caption(f"Length estimates in {np.isfinite(lengths36).sum():,} of {lengths36.size:,} frames. Gaps are unmeasured. Review large shifts and missing lengths in frame review.")
     partial35=np.asarray(res.get("cell_tracking_state",[]))==4
     if np.any(partial35):
         st.caption(f"Partial endpoint matches · {int(partial35.sum()):,} of {len(partial35):,} frames. One end was partly covered. Check these estimates in frame review before interpreting peak heights.")
@@ -18748,7 +18753,7 @@ def classic_auto_panel(path, details, run_slot=None):
     signature = auto_signature(path, start, end, probe_um, um_per_px, hint)
     signature += repr(probe_hint and tuple(np.round(probe_hint, 2)))
     signature += repr(outline and [tuple(np.round(p, 1)) for p in outline])
-    signature += "|partial35"
+    signature += "|stage36"
     if box_params is not None:signature+="|box"+repr(box_params)
 
     s=st.session_state

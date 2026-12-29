@@ -29,6 +29,40 @@ class EndPair:
 
         self.partial=False
         self.anchor=0
+        self.settle=0
+
+        self.edges=[]
+        if self.ready:
+            for t in self.templates:
+                gx=cv.Sobel(t,cv.CV_32F,1,0)
+                gy=cv.Sobel(t,cv.CV_32F,0,1)
+                weight=gx*gx+gy*gy
+                self.edges.append(weight/max(float(weight.sum()),1e-8))
+
+    def _supported(self,img,k,offset):
+        # Evaluate visibility before optimizing: a hidden end must not slide
+        # onto the rim of the sphere just because the rim has high contrast.
+        tile=_crop(img,*(self.origin[k]+offset),*self.templates[k].shape)
+        if tile is None:return False
+        clear=self.cv.erode(tile,np.ones((3,3),np.uint8))>.32
+        return float(self.edges[k][clear].sum())>=.16
+
+    def _consistent(self,a,b,confidence):
+        # Separate common translation from relative endpoint motion. Large
+        # disagreements need stronger image evidence while the stage moves.
+        delta=b-a
+        # Cell shortening can move the centroid without moving the stage.
+        # Gate only after substantial co-directional displacement, never
+        # on centroid motion alone, and only commit state for accepted pairs.
+        da,db=a-self.shift[0],b-self.shift[1]
+        common=bool(da@db>0 and min(np.linalg.norm(da),np.linalg.norm(db))>max(4.,.032*self.L))
+        transient=common or self.settle>0
+        change=np.linalg.norm(delta-self.shift[1]+self.shift[0])/self.L
+        distortion=abs(np.linalg.norm(self.axis*self.L+delta)/self.L-1)
+        if transient and distortion>.09 and confidence<.80:return False
+        if transient and confidence<.78 and (distortion>.032 or change>.032):return False
+        return True
+
     def _partial(self,img,k,anchor):
         """Correlate the observable part of an endpoint, excluding the dark probe.
 
@@ -76,6 +110,12 @@ class EndPair:
         shift=lt+[i+u,j+v1]-self.origin[k]
         return shift,float(score[j,i])
 
+    def _commit(self,a,b):
+        da,db=a-self.shift[0],b-self.shift[1]
+        if da@db>0 and min(np.linalg.norm(da),np.linalg.norm(db))>max(4.,.032*self.L):
+            self.settle=6
+        self.shift=np.array([a,b])
+
     def _recover(self,img,wide):
         cv=self.cv
         for k in (self.anchor,1-self.anchor):
@@ -86,21 +126,25 @@ class EndPair:
                 tile=_crop(img,x,y,*t.shape)
                 if tile is None or np.mean(tile<.47)>.1:continue
                 anchor=np.array([x,y])-self.origin[k]
+                if not self._supported(img,1-k,anchor):continue
                 found=self._partial(img,1-k,anchor)
                 if found is None:continue
                 other,score=found
+                if not self._supported(img,1-k,other):continue
                 a,b=(anchor,other) if k==0 else (other,anchor)
                 vector=self.axis*self.L+b-a
                 length=np.linalg.norm(vector)
                 if not .77*self.L<length<1.10*self.L:continue
+                if not self._consistent(a,b,min(score,confidence)):continue
                 self.anchor=k
-                self.shift=np.array([a,b])
+                self._commit(a,b)
                 self.lost=0
                 self.partial=True
                 return (a+b)/2,vector/length,length,min(score,confidence),4
         return None
 
     def step(self,img):
+        self.settle=max(0,self.settle-1)
         if self.partial:
             hit=self._recover(img,False)
             if hit is not None:return hit
@@ -124,6 +168,7 @@ class EndPair:
                     if tile is None:continue
                     sample=tile if self.masks is None else tile[self.masks[k]>0]
                     if np.mean(sample<.47)>.20 or (self.masks is not None and sample.std()<.016):continue
+                    if s<.76 and np.mean(sample<.47)>.04:continue
                     candidates.append((np.array([x,y])-self.origin[k],s))
                 choices.append(candidates)
             best=None
@@ -140,11 +185,12 @@ class EndPair:
                         if abs(d@[-self.axis[1],self.axis[0]])>max(5,.065*self.L):continue
                         if change>max(8,.09*self.L) and min(sa,sb)<.68:continue
                     elif not self.lost and change>max(8,.09*self.L):continue
+                    if not self._consistent(a,b,min(sa,sb)):continue
                     score=sa+sb-.012*change
                     if best is None or score>best[0]:best=(score,a,b,min(sa,sb),vector/length,length)
             if best is not None:
                 _,a,b,conf,axis,length=best
-                self.shift=np.array([a,b])
+                self._commit(a,b)
                 self.partial=False
                 state=2 if self.lost or pad>=40 else 1
                 self.lost=0

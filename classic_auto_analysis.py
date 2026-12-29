@@ -1404,6 +1404,17 @@ class AutoCellAnalysis:
                 cell_outline=rounded_box(box_params,ref.shape)
             if adaptive_tracking and (probe_hint is not None or cell_outline is not None):
                 ref=stack[0].copy()
+            # Use an observed early frame after a clipped exposure transient.
+            # Never shift frame IDs, extrapolate the first measurements or
+            # change the reference for normal recordings.
+            clear_start=0
+            if standard_tracking and adaptive_tracking and len(stack)>=3:
+                if bg_levels[0]>=252 and np.mean(stack[0]>=.995)>.45:
+                    for j in range(1,min(len(stack)-1,1+int(np.ceil(.8*fps/step)))):
+                        if max(bg_levels[j:j+2])<=248 and abs(bg_levels[j]-bg_levels[j+1])<5:
+                            ref=stack[j].copy()
+                            clear_start=j*step
+                            break
             del stack
             h, w = ref.shape[:2]
             bg0 = float(np.median(bg_levels))
@@ -1637,13 +1648,15 @@ class AutoCellAnalysis:
                         if pair is None:
                             ndx,ndy,sc,state,nf=cell_tracker.step(nrm)
                         else:
-                            hit=pair.step(nrm)
+                            hit=pair.step(nrm) if i>=clear_start else None
                             if hit is None:
                                 ndx,ndy,sc,state,nf=ldx,ldy,0.,0,0
                             else:
                                 offset,directions[i],distances[i],sc,state=hit
                                 ndx,ndy=offset
                                 nf=2
+                        if i<clear_start:
+                            ndx,ndy,sc,state,nf=ldx,ldy,0.,0,0
                         cell_states[i]=state
                         cell_matches[i]=nf
                     else:
@@ -1855,6 +1868,20 @@ class AutoCellAnalysis:
             # frame (sub-pixel). Length change = how much the two ends
             # moved towards / away from each other. (Checked against a
             # direct end-to-end measurement: same result within 0.2 %.)
+            # A weak whole-tip match at a probe rim can survive into a
+            # repeated camera frame. Recheck the neighborhood of rapid stage
+            # travel, including frames immediately before the shift.
+            if pair is not None and len(cdx)>1:
+                ids36=frames_idx-start_frame
+                travel36=np.hypot(np.diff(cdx,prepend=cdx[0]),np.diff(cdy,prepend=cdy[0]))
+                moving36=(travel36>max(3.,.02*pair.L)) | (cell_states==0)
+                near36=cv2.dilate(moving36.astype("uint8")[:,None],
+                                np.ones((13,1),np.uint8)).ravel()>0
+                suspect36=(near36 & np.isin(cell_states,[1,2]) & (cscore<.78)
+                           & (np.abs(distances[ids36]-pair.L)>.03*pair.L))
+                cell_states[suspect36]=0
+                cell_matches[suspect36]=0
+                cscore[suspect36]=0.
             H = geo["H"]
             L = float(cell["length_px"])
             hw, maxs = geo["hw"], geo["maxs"]
@@ -2087,6 +2114,8 @@ class AutoCellAnalysis:
             ivals = ivals[np.isfinite(ivals)]
             dur = float(t[-1] - t[0]) if n_done > 1 else 0.0
             tracking_meta={}
+            if clear_start:
+                tracking_meta["clear_reference_frame"]=int(start_frame+clear_start)
             if standard_tracking:tracking_meta["sphere_method"]="reference_tip" if sphere_tracker and sphere_tracker.fixed_tip else "geometry"
             if standard_tracking:
                 tracking_meta["suspected_repeat"]=suspected_repeats
