@@ -55204,6 +55204,55 @@ def cells_cantilever_registry(store):
 
 
 
+def cells_trash_confirm37(ids, profile=False):
+    """Run only from the explicit recycle-bin confirmation."""
+    s=st.session_state
+    try:
+        require_admin()
+        store=cell_store()
+        if store is None or not ids or not is_admin():
+            raise ValueError("Connect OneDrive and sign in as an admin.")
+        if profile and s.get("db_cell")!=ids[0]:
+            raise ValueError("The open cell changed. Review the selection again.")
+        if len(set(ids))!=len(ids) or any(not x.strip() for x in ids):
+            raise ValueError("Check the selected cell IDs.")
+        cells_bulk_action(store,list(ids),"trash")
+        count=len(ids)
+        note=f"✅ Moved {count} {'cell' if count==1 else 'cells'} to the OneDrive recycle bin."
+        if profile:
+            s["cells_mode"]=CELLS_MODES[0]
+            s.pop("_afm_edit_header_"+ids[0],None)
+    except Exception as exc:
+        note=f"⚠️ Check the recycle bin and library before retrying. {exc}"
+    s["_cells_note"]=note
+    s.pop("_afm_bulk_pending",None)
+    s.pop("_cells_del",None)
+    s.pop("_cells_url",None)
+    for k in ("_cells_editor_ver","_afm_grid_generation"):
+        s[k]=int(s.get(k,0) or 0)+1
+    try:
+        cells_read_again()
+    except Exception:
+        s["_cells_note"]+=" Refresh the library to reload the list."
+
+
+def cells_trash_panel37(ids, key, blocked=False, profile=False):
+    if not ids or not is_admin():
+        return
+    import hashlib
+    token=hashlib.sha256(repr((key,ids)).encode()).hexdigest()[:20]
+    with st.container(border=True):
+        st.warning("This moves each selected cell’s entire folder, including videos, raw files and saved analyses, to the OneDrive recycle bin.")
+        st.text("Selected cell IDs  ·  " + ", ".join(ids))
+        if blocked:
+            st.info("Uncheck Trash and save or undo your table edits first.")
+            return
+        label="Move 1 cell" if len(ids)==1 else f"Move {len(ids)} cells"
+        st.button("🗑️ "+label+" to Trash",type="primary",key="trash37_"+token,
+                  on_click=cells_trash_confirm37,args=(ids,profile),disabled=cell_store() is None)
+        st.caption("Uncheck Trash to cancel.")
+
+
 def cells_edit_table(table):
     """
     ✏️ The list, editable in place.
@@ -55217,20 +55266,21 @@ def cells_edit_table(table):
     """
     s = st.session_state
     store = cell_store()
+    if not is_admin():
+        return
+    st.markdown("**🗑️ Move cells to Trash**")
+    st.caption("Check Trash beside a cell ID, then confirm above the table. Save changes only updates cell details.")
+    trash_slot37=st.empty()
     before = table.drop(columns=["_normal_share"], errors="ignore")
     locked = [c for c in before.columns
               if c not in CELLS_EDITABLE and c != "Cell"]
     registry = cells_cantilevers(store)
     if s.get("_afm_cantilevers_error"):
         st.warning("The cantilever registry is temporarily unavailable; current IDs remain visible.")
-    st.caption("Edit Sample to change the experiment ID. For a primary mouse, enter its number in Mouse / donor ID. The code updates after saving.")
-    st.caption("Edit metadata directly in the table. Choose a registered cantilever to populate its spring constant on Save. Existing legacy values are preserved unless you explicitly edit the calibration.")
-    st.caption(
-        "**Cell** is the ID the whole record hangs on, so changing it "
-        "renames the cell: its folder in OneDrive, every analysis, plot "
-        "and figure in it, and its fitted moduli all follow. To merge "
-        "two cells, type the ID you want to keep on the row you want to "
-        "merge away, then explicitly confirm the merge.")
+    with st.expander("Editing names, experiments and calibrations"):
+        st.write("Edit Sample to change the experiment ID. For a primary mouse, enter its number in Mouse / donor ID. The code updates after saving.")
+        st.write("Choose a registered cantilever to fill in its spring constant on save. Existing calibration values stay unchanged unless edited.")
+        st.write("Changing Cell renames its OneDrive folder and linked records. Entering an existing cell ID starts a merge that requires separate confirmation.")
     fields = set(getattr(store, "CELL_FIELDS", ()) or ()) if store else set()
     old_store = sorted({f for c, f in CELLS_EDITABLE.items()
                         if fields and f not in fields})
@@ -55251,12 +55301,16 @@ def cells_edit_table(table):
     import hashlib
     identity = hashlib.sha256(json.dumps(before["Cell"].astype(str).tolist()).encode()).hexdigest()[:16]
     editor_key = f"cells_editor_{int(s.get('_cells_editor_ver', 0) or 0)}_{identity}"
+    grid37=before.copy()
+    grid37.insert(0,"Trash",False)
     after = st.data_editor(
-        before, hide_index=True, **STRETCH, key=editor_key,
-        column_order=cells_library_order(before),
+        grid37, hide_index=True, **STRETCH, key=editor_key,
+        column_order=["Trash",*cells_library_order(before)],
         disabled=locked, num_rows="fixed",
         column_config={
             **CELLS_MEASUREMENT_HEADERS,
+            "Trash": st.column_config.CheckboxColumn("🗑️ Trash",width="small",pinned=True,
+                help="Select this cell for the OneDrive recycle bin. Review and confirm above the table."),
             "Cell": st.column_config.TextColumn(
                 help="The cell's ID. Typing a new one renames the cell "
                      "and moves everything saved under it. An ID "
@@ -55274,7 +55328,12 @@ def cells_edit_table(table):
             "Sex": st.column_config.SelectboxColumn(options=list(dict.fromkeys([*CELL_SEX_OPTIONS, *before["Sex"].astype(str)]))),
             "k (N/m)": st.column_config.TextColumn(
                 help="For registered IDs, k comes from the calibration; legacy k can be edited manually.")})
-    changed = cells_changes(before, after)
+    selected37=tuple(before["Cell"].astype(str).iloc[i] for i,v in enumerate(after["Trash"]) if v==True)
+    changed = cells_changes(before, after.drop(columns=["Trash"]))
+    if selected37:
+        with trash_slot37.container():
+            cells_trash_panel37(selected37,editor_key,blocked=bool(changed))
+        return
     linked = [(one["cell"], cells_cantilever_record(registry, one["edits"].get("cantilever")))
               for one in changed if "cantilever" in one["edits"]]
     linked = [(c, r) for c, r in linked if r is not None]
@@ -56139,7 +56198,7 @@ def cells_gallery(catalog):
     if is_admin():
         c4.toggle("✏️ Edit", key="cells_edit",
                   disabled=not is_admin() or s["cells_view"] != CELLS_VIEW[1],
-                  help="Change names, dates, conditions, tags and notes "
+                  help="Select Trash to move cells to the recycle bin, or change names, dates, conditions, tags and notes "
                        "straight in the table, for as many cells as you "
                        "like at once, then save them together. Only in "
                        "📋 Table.")
@@ -59264,6 +59323,10 @@ def cells_one(store, items):
         if edit.button("✏️ Edit", key=f"afm_edit_{cell}"):
             s[edit_key] = not s.get(edit_key, False)
         if s.get(edit_key):
+            trash_key37=f"afm_trash37_{s.get('_cells_editor_ver',0)}_{cell}"
+            if st.checkbox("🗑️ Trash this cell",key=trash_key37):
+                cells_trash_panel37((str(cell),),trash_key37,profile=True)
+                return cell
             with st.form(f"afm_header_form_{cell}"):
                 new_name = st.text_input("Cell name", value=named)
                 save = st.form_submit_button("Save name", type="primary")
