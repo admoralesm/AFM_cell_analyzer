@@ -31013,6 +31013,17 @@ def afm_go_back():
     s["_afm_visit"] = (tab, mode, cell, sid)
 
 
+def return_plot51(cell):
+    s=st.session_state
+    s["db_cell"]=str(cell)
+    s["app_tab"]="🗂 Cells"
+    s["_app_group_follow"]=True
+    s["_app_rerun_all"]=True
+    s["cells_mode"]=s["_cells_mode_last"]="🧫 One cell"
+    s["section45_"+str(cell)]="Overview"
+    s.pop("_afm_pending_cell",None)
+
+
 head_left, head_right = st.columns([4, 1])
 with head_left:
     st.markdown('<p class="app-title">🔬 Single cell compression tools</p>',
@@ -31024,7 +31035,15 @@ with head_left:
                    + " to GitHub, next to app.py, and reboot the app. The "
                    "tabs that use them are paused until then.", icon="🔄")
     if st.session_state.get("app_tab","🗂 Cells")!="🗂 Cells":
-        st.button("← Back",key="afm_back19",on_click=afm_go_back)
+        raw51_return=st.session_state.get("_raw_return51")
+        if raw51_return and st.session_state.get("app_tab") in ("🎬 Video: clip and analyze","💓 Beat analysis","📈 Single force curve"):
+            back51,plot51=st.columns([1,4],vertical_alignment="center")
+            back51.button("← Back",key="afm_back19",on_click=afm_go_back)
+            plot51.button("Return to plot · "+raw51_return[0],key="returnplot51",
+                          on_click=return_plot51,args=(raw51_return[0],),
+                          help="Save your analysis first. Return to the original cell and reload its saved results.")
+        else:
+            st.button("← Back",key="afm_back19",on_click=afm_go_back)
 with head_right:
     st.button("🔄 Refresh",key="afm_refresh45",on_click=lambda: app_refresh_all(),**STRETCH,
               help="Reload saved data from OneDrive.")
@@ -53750,6 +53769,12 @@ def fm47_select(cell,entries,forces,videos,original):
                 reset=st.form_submit_button("Reset to saved files",**STRETCH)
         with st.expander("Search files · double-click an ID for details"):
             event50=file_picker50(cell,entries,groups,numbers,key)
+        queued51=s.pop("_use51_"+str(cell),None)
+        if queued51:
+            if assign50(groups,queued51) is not None:
+                event50=queued51
+            else:
+                st.warning("That saved source is no longer available. Refresh the file list.")
         if event50:
             chosen=assign50(groups,event50)
             cp,af,vi=chosen
@@ -60909,6 +60934,114 @@ def file_list45(cell,mine,files,pics,rows,details,roles):
             d.button("View",key=key+"view",on_click=st.session_state.update,args=({"picture45_"+cell:pics.index(pic)},))
 
 
+def raw_rows51(files,pics,entries):
+    """Use the exact OneDrive location. Gallery and Files may list the same recording."""
+    videos=(".mp4",".mov",".avi",".mkv",".wmv",".m4v",".webm",".mpg",".mpeg")
+    inventory={}
+    for raw,items in ((True,files),(False,pics)):
+        for f in items:
+            name=str(f.get("name") or "")
+            folder="Files" if raw else str(f.get("folder") or "")
+            if not name or folder not in ("","Files","Pictures"):continue
+            kind="Video" if f.get("kind")=="video" or name.lower().endswith(videos) else (
+                 "Signal" if raw and name.lower().endswith(CELLS_READABLE) else
+                 "Image" if f.get("kind")=="image" else "Other")
+            loc=(folder,name)
+            if loc not in inventory or kind in ("Video","Image"):
+                inventory[loc]=dict(folder=folder,name=name,kind=kind,saved=[],url=f.get("url") or "")
+    for number,(key,(kind,row,label)) in enumerate(entries.items(),1):
+        if kind=="raw41":continue
+        video=kind=="video"
+        name=fm24_text(row.get("video_source_name" if video else "file")).replace(chr(92),"/").split("/")[-1]
+        if not name:continue
+        matches=[r for r in inventory.values() if r["name"].casefold()==name.casefold() and
+                 (r["kind"]=="Video" if video else r["kind"]=="Signal")]
+        folder=row.get("video_source_folder")
+        if video and isinstance(folder,str):
+            exact=[r for r in matches if r["folder"]==folder]
+            if exact or folder: matches=exact
+        if len(matches)==1:
+            matches[0]["saved"].append((number,key,kind,row,label))
+    return list(inventory.values())
+
+
+def raw_open51(cell,folder,name,action):
+    s=st.session_state
+    s["_raw_return51"]=(str(cell),name)
+    s["_app_rerun_all"]=True
+    if action=="Video":
+        video_from_cell(cell,name,folder)
+    elif action=="Signal":
+        cells_files_to_beats(cell,[name])
+
+
+def raw_use51(cell,source,slot):
+    st.session_state["_use51_"+str(cell)]={"key":source,"slot":slot}
+
+
+def raw_panel51(cell,files,pics,entries,roles,selectable):
+    import hashlib
+    rows=raw_rows51(files,pics,entries)
+    base="raw51_"+str(cell)+"_"
+    top,tools=st.columns([3,1],vertical_alignment="center")
+    top.markdown(f"**Analyze raw files · {len(rows)}**")
+    tools.button("Files",key=base+"tools",on_click=section45,args=(cell,"Files"),**STRETCH)
+    if not rows:
+        st.caption("Add a recording in Files or Manage to start an analysis.")
+        return
+    st.caption("Save the analysis to this cell, then use Return to plot. Saved results appear in the selectors above when the timeline is available.")
+    a,b=st.columns([1.4,1])
+    query=a.text_input("Find a raw file",key=base+"query",placeholder="Search filenames",label_visibility="collapsed").strip().casefold()
+    choice=b.selectbox("Show raw files",["All files","Video","Signal","No analysis","With analysis"],key=base+"filter",label_visibility="collapsed")
+    rows=[r for r in rows if query in r["name"].casefold() and (choice=="All files" or choice==r["kind"] or
+        (choice=="No analysis" and not r["saved"] and r["kind"] in ("Video","Signal")) or
+        (choice=="With analysis" and r["saved"]))]
+    if not rows:
+        st.caption("No matching files.")
+        return
+    if len(rows)>24:
+        page=st.selectbox("Raw files page",range((len(rows)+23)//24),key=base+"page"+str(len(rows)),
+                          format_func=lambda p:f"{p*24+1}–{min(p*24+24,len(rows))} of {len(rows)}")
+        rows=rows[page*24:page*24+24]
+    with st.container(border=True,**({"height":380} if len(rows)>4 else {})):
+        widths=[2.3,1.15,1.55]
+        for col,title in zip(st.columns(widths),("Raw file","Saved","Analyze")): col.caption(title)
+        for r in rows:
+            name,folder,kind=r["name"],r["folder"],r["kind"]
+            key=base+hashlib.sha256(repr((folder,name)).encode()).hexdigest()[:20]
+            a,b,c=st.columns(widths,vertical_alignment="center")
+            a.text(name)
+            a.caption(" · ".join([folder or "Cell folder",*roles.get(name,[])]))
+            if r["saved"]:
+                with b.popover(f"{len(r['saved'])} saved"):
+                    st.caption("Numbers match the plot dropdowns.")
+                    versions={item[1]:item for item in r["saved"]}
+                    k=st.selectbox("Saved analysis",list(versions),key=key+"saved",
+                            format_func=lambda item,v=versions:f"#{v[item][0]} · {v[item][4]}")
+                    number,k,typ,record,label=versions[k]
+                    st.text(label)
+                    if selectable:
+                        opts=[]
+                        if typ!="video": opts.extend(f"AFM {i}" for i in range(1,5))
+                        if typ in ("video","force_motion"):opts.extend(f"Video {i}" for i in range(1,4))
+                        if typ in ("beats","force"):opts.extend(f"Compression {i}" for i in range(1,5))
+                        slot=st.selectbox("Plot as",opts,key=key+"slot"+typ)
+                        st.button("Preview in plot",key=key+"preview",on_click=raw_use51,args=(cell,k,slot),**STRETCH)
+                    if typ=="beats":
+                        st.button("Open saved beats",key=key+"resume",on_click=cells_open,
+                                  args=(cell,"beats",record["item_id"]))
+            elif kind in ("Video","Signal"): b.caption("None yet")
+            else: b.caption("—")
+            if kind in ("Video","Signal"):
+                c.button("▶ Video analysis" if kind=="Video" else "♡ Beat analysis",
+                         key=key+"analyze",on_click=raw_open51,args=(cell,folder,name,kind),**STRETCH)
+            elif str(r["url"]).startswith("https://"):
+                c.link_button("OneDrive",r["url"],**STRETCH)
+            else:
+                c.button("File details",key=key+"files",on_click=section45,args=(cell,"Files"),**STRETCH)
+
+
+
 def overview45(store,cell,mine,files,rows,overlays,details):
     cfg,roles,entries=timeline45(rows,overlays)
     if st.session_state.get("_axis49result_"+cell):
@@ -60928,11 +61061,13 @@ def overview45(store,cell,mine,files,rows,overlays,details):
     if videos:
         fm41_sources(cell,entries,"cell")
         forces.extend(k for k,e in entries.items() if e[0]=="raw41")
+    raw_slot51=None
     full=bool(videos and len(forces)>=2)
     if full:
         with analysis_col:
             plot_slot=st.empty()
             cfg=fm47_select(cell,entries,forces,videos,cfg)
+            raw_slot51=st.container()
         full=bool(cfg.get("first") and cfg.get("last") and cfg.get("video"))
         if full and (cfg["video"] not in videos or any(cfg[k] not in forces for k in ("first","last"))):
             analysis_col.warning("A saved source is missing. Use the dropdowns above to replace it.")
@@ -60954,6 +61089,10 @@ def overview45(store,cell,mine,files,rows,overlays,details):
             st.caption("Add a video analysis and force recordings to compare them here.")
         if not full:
             st.button("Open Force & Motion",key="open45"+cell,on_click=app_open_tab,args=("🤝 Force and motion",))
+    if raw_slot51 is None:
+        raw_slot51=analysis_col.container()
+    with raw_slot51:
+        raw_panel51(cell,files,pics,entries,roles,bool(videos and len(forces)>=2))
     with sources_slot:
         sources48(entries,rows,overlays,cfg,files)
     st.divider()
@@ -61433,7 +61572,13 @@ def cells_tab():
     if s["cells_mode"] == CELLS_MODES[2]:
         cells_experiment_notebook(store)
         return
-    items = db_items()
+    returning51=s.get("_raw_return51")
+    if returning51 and s["cells_mode"]==CELLS_MODES[1] and returning51[0]==str(s.get("db_cell")):
+        s.pop("_raw_return51",None)
+        items=db_items(refresh=True)
+        if s.get("_db_read_error"):st.warning("Could not reload saved analyses. Use Refresh to retry.")
+    else:
+        items=db_items()
     if s["cells_mode"] == CELLS_MODES[0]:
         with st.container(border=True):
             cells_gallery(cells_catalog())
