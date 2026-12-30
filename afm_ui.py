@@ -53656,27 +53656,47 @@ def fm47_select(cell,entries,forces,videos,original):
     oldforces=[draft.get("first",defaults[0]),draft.get("last",defaults[1]),draft.get("third39"),draft.get("fourth41")]
     oldpress=((draft.get("compressions42") or [draft.get("compression28")])+[None]*4)[:4]
     available=[k for k,e in entries.items() if e[0] in ("raw41","force","beats")]
+    numbers={k:i for i,k in enumerate(entries,1)}
     def label(k):
         if not k: return "None"
         if k not in entries: return "Unavailable · replace or remove"
         kind,r,desc=entries[k]
         file=fm24_text(r.get("video_source_name" if kind=="video" else "file"))
         if not file and kind in ("beats","force"): file=fm33_file(cell,entries[k])
-        extra=" · ".join(x for x in desc.split(" · ") if x and x!=file)
-        return " · ".join(x for x in (file,extra,"#"+str(list(entries).index(k)+1)) if x)
+        tag={"raw41":"Raw","force_motion":"Pair","beats":"Beats","force":"Force","afm":"AFM","video":"Video"}.get(kind,kind)
+        saved=fm24_text(r.get("saved_at"))[:16].replace("T"," ") if kind!="raw41" else ""
+        detail=" · ".join(dict.fromkeys(x for x in (fm24_text(r.get("name")),fm24_text(r.get("Condition"))) if x and x!=file)) if kind!="raw41" else ""
+        return " · ".join(x for x in (file or fm24_text(r.get("name")),tag+" #"+str(numbers[k]),saved,detail) if x)
     def pick(col,title,ids,current,optional):
         options=([""] if optional else [])+ids
         if current and current not in options: options.append(current)
         return col.selectbox(title,options,index=options.index(current) if current else 0,
                 format_func=label,key=generation+title) or None
-    with st.expander("Change files · Force, video and compression"):
-        st.caption("Choose recordings from this cell. Preview changes together, then check the timing before saving.")
-        with st.form(generation+"files"):
-            af=[pick(st,f"AFM {i+1}",forces,k,i>1) for i,k in enumerate(oldforces)]
-            vi=[pick(st,f"Video {i+1}",videos,k,i>0) for i,k in enumerate(oldvideos)]
-            cp=[pick(st,f"Compression {i+1}",available,(p or {}).get("source"),True) for i,p in enumerate(oldpress)]
-            apply=st.form_submit_button("Preview changes",type="primary")
-            reset=st.form_submit_button("Reset to saved files")
+    with st.container():
+        with st.form(generation+"files",clear_on_submit=False):
+            groups=[
+                ("Compression","Compression",available,[(p or {}).get("source") for p in oldpress],0),
+                ("AFM force","AFM",forces,oldforces,2),
+                ("Video motion","Video",videos,oldvideos,1)]
+            chosen=[[None]*len(g[3]) for g in groups]
+            counts=[max([1,g[4]]+[i+1 for i,k in enumerate(g[3]) if k]) for g in groups]
+            def render_slots(cols,extra):
+                for j,(heading,role,options,values,required) in enumerate(groups):
+                    col=cols[j]
+                    if not extra: col.markdown("**"+heading+"**")
+                    bounds=range(counts[j],len(values)) if extra else range(counts[j])
+                    for i in bounds:
+                        chosen[j][i]=pick(col,f"{role} {i+1}",options,values[i],i>=required)
+            render_slots(st.columns(3),False)
+            if any(n<len(g[3]) for n,g in zip(counts,groups)):
+                with st.expander("Add more recordings"):
+                    render_slots(st.columns(3),True)
+            cp,af,vi=chosen
+            left,right=st.columns(2)
+            with left:
+                apply=st.form_submit_button("Preview changes",type="primary",**STRETCH)
+            with right:
+                reset=st.form_submit_button("Reset to saved files",**STRETCH)
         if reset:
             s.pop(key+"draft",None)
             s[key+"epoch"]=s.get(key+"epoch",0)+1
@@ -53709,13 +53729,22 @@ def fm47_select(cell,entries,forces,videos,original):
                 profiles=[(old if old and old.get("source")==k else dict(source=k)) if k else None for old,k in zip(oldpress,cp)]
                 updated.update(compressions42=profiles,compression28=profiles[0])
                 s[key+"draft"]=draft=updated
-        st.caption("Video choices use saved motion analyses. Raw timed files are available for force and compression.")
+                if any(i>=counts[j] and value for j,group in enumerate(chosen) for i,value in enumerate(group)) or any(old and new is None for old,new in zip(oldforces+oldvideos+[(p or {}).get("source") for p in oldpress],af+vi+cp)):
+                    st.rerun()
+        def source_name(k):
+            if k not in entries: return ""
+            return fm24_text(entries[k][1].get("file")).replace(chr(92),"/").split("/")[-1].casefold()
+        plotted=[draft.get("first",defaults[0]),draft.get("last",defaults[1]),draft.get("third39"),draft.get("fourth41")]
+        for n,k in enumerate(plotted):
+            same=[i+1 for i,q in enumerate(plotted) if source_name(k) and source_name(q)==source_name(k)]
+            if len(same)>1 and n+1==same[0]:
+                st.caption("Same filename in "+" and ".join("AFM "+str(i) for i in same)+". Check the source type and save time in each dropdown.")
     if key+"draft" in s:
         st.caption("Preview · Check alignment before selecting Save timeline to cell.")
     return draft
 
 
-def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False):
+def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False,plot_slot=None):
     import hashlib,json,uuid
     state=st.session_state
     if state.pop(prefix+"done",False):
@@ -53748,7 +53777,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
         profile_slot28=left28.empty()
         chart=right28.empty()
     else:
-        chart=st.empty()
+        chart=plot_slot if plot_slot is not None else st.empty()
 
     drag_box31=chart if scope=="cell" else drag_box31
     if profile:
@@ -53780,7 +53809,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
             if any(f[2]!=forces[0][2] for f in forces):
                 raise ValueError("Units")
         except Exception:
-            st.info("Choose compatible recordings in Change files. AFM signals must share units." if overview else "Choose compatible recordings in Force & Motion.")
+            st.info("Choose compatible recordings in the dropdowns below. AFM signals must share units." if overview else "Choose compatible recordings in Force & Motion.")
             open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,{}))
             return
         root=prefix+hashlib.sha256(str((v,first,last,third,fourth)).encode()).hexdigest()[:16]
@@ -60357,14 +60386,6 @@ def sources48(entries,rows,overlays,cfg,files):
         if k not in entries: return "Unavailable · "+k
         kind,row,label=entries[k]
         return cells_text(row.get("video_source_name" if kind=="video" else "file")) or cells_text(row.get("name")) or label
-    st.markdown("**Graph files**")
-    active=sources(cfg)
-    if active:
-        for role,k in active:
-            a,b=st.columns([1,2.15])
-            a.caption(role)
-            b.text(filename(k))
-    else: st.caption("No timeline selected.")
     available=[{"Type":e[0],"File":filename(k),"Analysis":cells_text(e[1].get("name"))} for k,e in entries.items()]
     raw={k[6:] for k in entries if k.startswith("raw41/")}
     available.extend({"Type":"raw41","File":f["name"],"Analysis":""} for f in files if f["name"] not in raw and f["name"].lower().endswith(CELLS_READABLE))
@@ -60385,6 +60406,143 @@ def sources48(entries,rows,overlays,cfg,files):
                     st.caption("Timeline · "+cells_text(r.get("saved_at"))[:19])
                     st.text("\n".join(slot+" · "+filename(k) for slot,k in sources(config)))
         if not saved and not overlays: st.caption("Nothing saved yet.")
+
+
+
+AXES_HTML49='<!doctype html><meta charset="utf-8">\n<style>\n*{box-sizing:border-box} body{margin:0;font:14px system-ui;color:#223849} canvas{display:block;width:100%;aspect-ratio:1.15;border-radius:12px;touch-action:none;cursor:crosshair}\n.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0}button{border:1px solid #b6c8d7;background:white;color:#184364;padding:6px 10px;border-radius:8px;cursor:pointer;font:inherit}button:disabled{opacity:.55;cursor:default}\n#run{width:100%;background:#155c9f;color:white;font-weight:600;padding:10px}#msg{font-size:12px;line-height:1.45;margin:6px 0}\n#dims{display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap;padding:8px 0;font-weight:600}label{display:flex;gap:3px;align-items:center}\n@media(prefers-color-scheme:dark){body{color:#e4edf8}}\n</style>\n<canvas id="cv" width="920" height="800" aria-label="Adjust cell length, width and center"></canvas>\n<div id="dims"></div>\n<div class="row"><label><input type="checkbox" id="tri">Triangle</label><label><input type="checkbox" id="box" checked>Outline</label><button id="reset">Reset</button></div>\n<button id="run" disabled>Update measurements &amp; tracking</button>\n<div id="msg"></div>\n<script>\nconst $=id=>document.getElementById(id),cv=$(\'cv\'),c=cv.getContext(\'2d\'),img=new Image()\nconst send=(type,obj)=>parent.postMessage({isStreamlitMessage:true,type,...obj},\'*\')\nlet model,g,initial,p,drag=null,points=[],factor=1,off=[0,0],pending=false\nconst add=(a,b)=>[a[0]+b[0],a[1]+b[1]],mul=(a,t)=>[a[0]*t,a[1]*t],sub=(a,b)=>add(a,mul(b,-1)),len=a=>Math.hypot(...a)\nfunction handles([x,y,L,W,a]){\n let u=[Math.cos(a),Math.sin(a)],v=[-u[1],u[0]],center=[x,y]\n return [add(center,mul(u,-L/2)),add(center,mul(u,L/2)),add(center,mul(v,-W/2)),add(center,mul(v,W/2)),center]\n}\nfunction adjust(start,i,q){\n let h=handles(start),[x,y,L,W,a]=start\n if(i===4)return [q[0],q[1],L,W,a]\n if(i<2){\n  const pivot=h[1-i],delta=mul(sub(q,pivot),i?1:-1)\n  if(len(delta)<Math.max(16,W))return start\n  return [...mul(add(pivot,q),.5),len(delta),W,Math.atan2(delta[1],delta[0])]\n }\n let d=sub(q,[x,y]),w=2*Math.abs(-Math.sin(a)*d[0]+Math.cos(a)*d[1])\n return [x,y,L,Math.max(6,Math.min(L,w)),a]\n}\nfunction draw(){\n if(!p||!img.naturalWidth)return\n let [x,y,L,W,a]=p\n factor=920*model.zoom/g.w\n off=[460-factor*g.w*model.x/100,400-factor*g.h*model.y/100]\n let screen=q=>add(mul(q,factor),off)\n c.fillStyle=\'#192634\';c.fillRect(0,0,920,800);c.drawImage(img,...off,g.w*factor,g.h*factor)\n points=handles(p).map(screen)\n if($(\'box\').checked){\n  c.save();c.translate(...points[4]);c.rotate(a);c.strokeStyle=\'#72ffcd\';c.lineWidth=3;c.beginPath()\n  c.roundRect(-L*factor/2,-W*factor/2,L*factor,W*factor,W*factor*.25);c.stroke();c.restore()\n }\n if($(\'tri\').checked){\n  c.beginPath();c.moveTo(...points[0]);c.lineTo(...points[1]);c.lineTo(...points[2]);c.closePath()\n  c.fillStyle=\'#ffa73830\';c.fill();c.strokeStyle=\'#ff8624\';c.lineWidth=4;c.setLineDash([10,8]);c.stroke();c.setLineDash([])\n }\n for(const i of [0,2]){\n  c.beginPath();c.moveTo(...points[i]);c.lineTo(...points[i+1]);c.setLineDash([15,10])\n  c.strokeStyle=\'#17293d\';c.lineWidth=7;c.stroke();c.lineWidth=4;c.strokeStyle=i?\'#52eaff\':\'#ffe450\';c.stroke();c.setLineDash([])\n }\n points.forEach((q,i)=>{c.fillStyle=i===4?\'white\':i<2?\'#ffe450\':\'#52eaff\';c.beginPath();c.arc(...q,13,0,2*Math.PI);c.fill();c.strokeStyle=\'#132943\';c.lineWidth=4;c.stroke()})\n const unit=model.scale?\' µm\':\' px\',fmt=v=>(v*(model.scale||1)).toFixed(2)+unit\n $(\'dims\').textContent=\'Length \'+fmt(L)+\'   ·   Width \'+fmt(W)\n if(model.scale){\n  let max=230*model.scale/factor,b=10**Math.floor(Math.log10(max)),n=[5,2,1].find(z=>z*b<=max)*b\n  let w=n*factor/model.scale\n  c.fillStyle=\'#0b1927bc\';c.fillRect(16,687,Math.max(w+24,176),96);c.fillStyle=\'white\';c.font=\'bold 32px system-ui\';c.fillText(Number(n.toPrecision(3))+\' µm\',28,735);c.fillRect(28,754,w,8)\n }\n const changed=p.some((v,i)=>Math.abs(v-initial[i])>1e-6)\n $(\'run\').disabled=pending||model.busy||!changed\n $(\'msg\').textContent=pending||model.busy?\'Tracking request in progress.\':changed?\'Preview only. The Mac worker saves a new run. Triangle is a visual guide.\':\'Drag yellow ends to resize or rotate, blue ends for width, white to move.\'\n}\nfunction pos(e){let r=cv.getBoundingClientRect();return [(e.clientX-r.left)*920/r.width,(e.clientY-r.top)*800/r.height]}\ncv.onpointerdown=e=>{\n if(!points.length||pending||model.busy)return\n const q=pos(e),ds=points.map(h=>len(sub(h,q))),i=ds.indexOf(Math.min(...ds))\n if(ds[i]>Math.max(25,16*920/cv.clientWidth))return\n drag={i,from:p.slice(),offset:sub(points[i],q)};cv.setPointerCapture(e.pointerId)\n}\ncv.onpointermove=e=>{if(drag){p=adjust(drag.from,drag.i,mul(sub(add(pos(e),drag.offset),off),1/factor));draw()}}\ncv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>drag=null\n$(\'reset\').onclick=()=>{p=initial.slice();draw()}\n$(\'tri\').onchange=$(\'box\').onchange=draw\n$(\'run\').onclick=()=>{\n if($(\'run\').disabled)return\n pending=true;draw()\n const [x,y,L,W,a]=p\n send(\'streamlit:setComponentValue\',{value:{nonce:Date.now()+\'-\'+Math.random(),box:[x,y,L,W,(a*180/Math.PI+360)%180,W*.25]},dataType:\'json\'})\n}\nimg.onload=draw\nwindow.addEventListener(\'message\',e=>{\n if(e.source!==parent||e.data.type!==\'streamlit:render\')return\n const m=e.data.args.model\n if(!model||model.run!==m.run){\n  g=m.geometry;initial=[...g.center,g.length,g.width,Math.atan2(...g.axis.slice().reverse())];p=initial.slice();points=[];img.src=m.src\n }\n model=m;pending=false;draw()\n})\nnew ResizeObserver(()=>send(\'streamlit:setFrameHeight\',{height:document.body.offsetHeight+10})).observe(document.body)\nsend(\'streamlit:componentReady\',{apiVersion:1})\n</script>\n'
+
+def axis49_submit(cell,row,geo,coords):
+    import json
+    from paired_tracking import rounded_box
+    if not afm_cell_tracking_relay_ready():
+        raise RuntimeError("Check the Mac worker and the Cell Tracking version in Analysis Manager.")
+    box=np.asarray(coords,dtype=float)
+    if box.shape!=(6,) or not np.all(np.isfinite(box)):
+        raise ValueError("Invalid handle positions.")
+    outline=rounded_box(box,(int(geo["h"]),int(geo["w"])))
+    store=cell_store()
+    metadata=json.loads(cells_item_file(store,cell,"data",str(row["item_id"]),"settings.json"))
+    source=metadata["source"]
+    rp._source_valid(source)
+    if (source["cell"]!=cell or source["name"]!=row.get("video_source_name") or
+        source["sha256"]!=row.get("video_source_hash") or
+        source["folder"]!=cells_text(row.get("video_source_folder"))):
+        raise ValueError("Saved video identity differs from this analysis. Reopen the original recording.")
+    jobs=st.session_state.setdefault("_afm_classic_jobs",{})
+    if any(j.source==source and afm_cached_state(j) not in ("Completed","Failed","Cancelled") for j in jobs.values()):
+        raise ValueError("This recording is already in the queue. Check Analysis Manager.")
+    old=metadata["settings"]
+    settings={k:old.get(k) for k in ("start_frame","end_frame","um_per_px","probe_diameter_um","probe_hint")}
+    if settings["start_frame"] is None or settings["end_frame"] is None:
+        raise ValueError("The saved frame range is missing. Open the recording in Video.")
+    settings.update(cell_outline=outline,box_params=box.tolist(),hint_xy=box[:2].tolist(),
+                    adaptive_tracking=True,standard_tracking=True)
+    job=rp.Relay(store).submit("classic_automatic",source,settings,source["name"],None,
+                    auto_save=True,analyst=str(st.session_state.get("db_analyst") or ""))
+    jobs[job.id]=job
+    st.session_state["_durable_queue_refresh"]=True
+    return job
+
+
+def axis49_accept(widget,cell,row,geo):
+    s=st.session_state
+    event=s.get(widget) or {}
+    nonce=event.get("nonce") if isinstance(event,dict) else None
+    if not nonce or s.get(widget+"_handled")==nonce: return
+    s[widget+"_handled"]=nonce
+    try:
+        if s.get("db_cell")!=cell: raise ValueError("Reopen the cell before editing.")
+        if s.get("_axis49job_"+cell): raise ValueError("Wait for this cell's previous tracking run.")
+        job=axis49_submit(cell,row,geo,event["box"])
+        s["_axis49job_"+cell]=(job,str(row["item_id"]))
+        s.pop(widget+"_err",None)
+    except (ValueError,RuntimeError) as exc:
+        s[widget+"_err"]=str(exc)
+    except Exception:
+        s[widget+"_err"]="Could not queue tracking. Check the original recording and Mac worker in Analysis Manager."
+
+
+def axis49_watch(cell):
+    from afm_auto_archive import item_id
+    s=st.session_state
+    key="_axis49job_"+cell
+    if not s.get(key):return
+    job,previous=s[key]
+    state,done,total,elapsed,eta,error=job.snapshot()
+    if state=="Completed":
+        receipt=job._state.get("saved_item") or {}
+        expected=item_id(job.id)
+        if receipt.get("item_id")==expected and receipt.get("cell")==cell and receipt.get("kind")=="data":
+            s["_axis49result_"+cell]=(previous,expected,job.source["sha256"])
+        else:
+            s["_axis49note_"+cell]="Tracking finished without a verified saved result. Check Analysis Manager."
+        s.pop(key,None)
+        db_items_stale()
+        db_touch()
+        st.rerun()
+    elif state in ("Failed","Cancelled"):
+        s.pop(key,None)
+        s["_axis49note_"+cell]="Tracking "+state.lower()+". Original analysis retained. Check Analysis Manager."
+        st.rerun()
+    else:
+        st.progress(min(1.,max(0.,done/max(1,total))),text=f"{job.source['name']} · {state} · {done:,} / {total:,}")
+        st.caption("Showing previous measurements until the new run is saved.")
+        if error: st.caption("Check Analysis Manager for worker status.")
+
+
+def axis49_result(cell,entries,cfg):
+    s=st.session_state
+    result="_axis49result_"+cell
+    if result not in s:return cfg
+    previous,new,digest=s[result]
+    video="video/"+new
+    if video not in entries:
+        st.caption("New tracking run saved. Refresh to reload the cell index.")
+        return cfg
+    row=entries[video][1]
+    s.pop(result,None)
+    if row.get("video_source_hash")!=digest or not pd.to_numeric(row.get("video_valid_frames"),errors="coerce")>0:
+        st.warning("New tracking run needs review. The current timeline has been retained.")
+        return cfg
+    key="replace47_"+str(cell)+"_"
+    draft=dict(s.get(key+"draft",cfg))
+    old="video/"+previous
+    if draft.get("video") in (old,new) or not draft.get("video"):
+        draft["video"]=video
+        draft.pop("portrait28",None)
+        s.pop("picture45_"+cell,None)
+    else:
+        join=dict(draft.get("continuation38") or {})
+        third=dict(join.get("third") or {})
+        if join.get("id")==old:join["id"]=video
+        elif third.get("id")==old:
+            third["id"]=video
+            join["third"]=third
+        else:
+            st.success("New analysis saved. Select it in the Video dropdown to plot it.")
+            return cfg
+        draft["continuation38"]=join
+    import hashlib,json
+    s[key+"version"]=hashlib.sha256(json.dumps(cfg,sort_keys=True,default=str).encode()).hexdigest()[:16]
+    s[key+"draft"]=draft
+    s[key+"epoch"]=s.get(key+"epoch",0)+1
+    st.success("Updated tracking saved as a new analysis. Review the measurements and timing before saving the timeline.")
+    return cfg if cfg.get("video") else draft
+
+
+def axis49_editor(cell,row,profile,key,zoom,x,y):
+    import base64
+    from afm_drag_component import register
+    s=st.session_state
+    geo,body=profile
+    widget="edit49"+key
+    scale=pd.to_numeric(row.get("video_scale_um_per_px"),errors="coerce")
+    model=dict(run=widget,geometry=geo,src="data:image/png;base64,"+base64.b64encode(body).decode("ascii"),
+               zoom=zoom,x=x,y=y,scale=float(scale) if np.isfinite(scale) and scale>0 else 0.,
+               busy=bool(s.get("_axis49job_"+cell)))
+    register(AXES_HTML49)(key=widget,model=model,default=None,
+               on_change=lambda:axis49_accept(widget,cell,row,geo))
+    if s.get(widget+"_err"):st.warning(s[widget+"_err"])
 
 
 
@@ -60430,7 +60588,7 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
                 if prior.get("run48")!=target.get("item_id"): prior=auto
                 if st.button("Fit cell",key=key+"fit"):
                     for k,f in (("x","x"),("y","y"),("z","zoom")): s[key+k]=auto[f]
-                guides=st.checkbox("Dashed length and width guides",value=True,key=key+"guides")
+                guides=st.checkbox("Edit dashed length and width guides",value=True,key=key+"guides")
                 st.caption("Yellow · long axis    Blue · short axis")
             zoom=st.slider("Zoom",1.,16.,float(prior.get("zoom",1.6)),.1,key=key+"z")
             x=st.slider("Horizontal center (%)",0,100,int(prior.get("x",50)),key=key+"x")
@@ -60450,10 +60608,13 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
                 w=st.number_input("Original frame width (px)",0,value=max(0,w),key=key+"w")
             else:
                 st.caption(f"Tracking reference · {w} × {g['h']} px")
-            scale=st.number_input("Calibration (µm/px)",0.,value=scale,format="%.7f",step=.001,key=key+"s")
-            st.caption("Use the original uncropped frame. Manual calibration applies to this preview only.")
+            if not guides:
+                scale=st.number_input("Calibration (µm/px)",0.,value=scale,format="%.7f",step=.001,key=key+"s")
+                st.caption("Use the original uncropped frame. Manual calibration applies to this preview only.")
         try:
-            if profile:
+            if profile and guides:
+                src=""
+            elif profile:
                 signature=(key,zoom,x,y,guides)
                 if s.get("_render48",(None,))[0]!=signature:
                     s["_render48"]=(signature,profile48_render(profile,zoom,x,y,guides))
@@ -60461,7 +60622,14 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
             else: src="" if pic.get("only48") else str(cells_picture_src(cell,pic,height=760))
         except Exception: src=""
         with box.container():
-            if src.startswith(("https://","data:image/")):
+            if profile and guides:
+                try:
+                    axis49_editor(cell,target,profile,key,zoom,x,y)
+                    st.caption(name+" · Reference geometry · Uses saved calibration")
+                except (RuntimeError,ImportError,AttributeError,OSError):
+                    st.image(profile48_render(profile,zoom,x,y,guides),**STRETCH)
+                    st.caption("Axis editing unavailable. Check afm_drag_component.py.")
+            elif src.startswith(("https://","data:image/")):
                 bar=""
                 if w>0 and scale>0:
                     span=w*scale/zoom
@@ -60478,6 +60646,9 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
             else: st.caption("Preview unavailable. Try another image.")
     else:
         st.caption("Add a photo or video in Manage to see the cell here.")
+    if st.session_state.get("_axis49job_"+cell):
+        st.fragment(run_every=20)(axis49_watch)(cell)
+    if note49:=st.session_state.pop("_axis49note_"+cell,None):st.warning(note49)
     summary48(mine,target,profile)
     st.button("View measurements",key="measure45"+cell,on_click=section45,args=(cell,"Measurements"),**STRETCH)
     return name
@@ -60607,6 +60778,8 @@ def file_list45(cell,mine,files,pics,rows,details,roles):
 
 def overview45(store,cell,mine,files,rows,overlays,details):
     cfg,roles,entries=timeline45(rows,overlays)
+    if st.session_state.get("_axis49result_"+cell):
+        cfg=axis49_result(cell,entries,cfg)
     try:
         pics=[p for p in (db_pictures([cell]).get(cell) or []) if p.get("kind") in ("image","video")]
     except Exception:
@@ -60624,11 +60797,12 @@ def overview45(store,cell,mine,files,rows,overlays,details):
         forces.extend(k for k,e in entries.items() if e[0]=="raw41")
     full=bool(videos and len(forces)>=2)
     if full:
-        with image_col:
+        with analysis_col:
+            plot_slot=st.empty()
             cfg=fm47_select(cell,entries,forces,videos,cfg)
         full=bool(cfg.get("first") and cfg.get("last") and cfg.get("video"))
         if full and (cfg["video"] not in videos or any(cfg[k] not in forces for k in ("first","last"))):
-            analysis_col.warning("A saved source is missing. Open Change files to replace it.")
+            analysis_col.warning("A saved source is missing. Use the dropdowns above to replace it.")
             full=False
         roles=roles47(cfg,entries)
     with portrait_slot:
@@ -60636,7 +60810,7 @@ def overview45(store,cell,mine,files,rows,overlays,details):
         if name: roles.setdefault(name,[]).append("Cell image")
     with analysis_col:
         if full:
-            current=fm25_panel(cell,entries,forces,videos,{"timeline25":cfg},"timeline25_overlay24_cell_"+str(cell)+"_","cell",True)
+            current=fm25_panel(cell,entries,forces,videos,{"timeline25":cfg},"timeline25_overlay24_cell_"+str(cell)+"_","cell",True,plot_slot=plot_slot)
             if current:
                 cfg=current
                 roles=roles47(current,entries)
