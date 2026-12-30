@@ -373,4 +373,36 @@ check("and a video with one is not",
 check("too little to go on gives nothing back",
       fm.best_offset([0, 1], [0, 1], [0, 1], [0, 1]) is None)
 
+# --------------- r still means what MATCH_GOOD is a threshold on
+# The matching works on the presses and the beats separately, and those
+# scores are on their own scales. r is the question "are these two
+# recordings of the same cell at all", which is what decides whether a
+# force file and a video pair up and a preview is drawn, so it stays
+# the plain correlation of the two recordings at the chosen shift.
+# Returning the matching's own score as r made real pairs read as "no
+# compatible recordings".
+_kept = 0
+_rs = []
+for _n in range(12):
+    _off = float(_rng.uniform(-6, 6))
+    _a, _b, _c, _d = _pair(_rng, _off, drift=3.0)
+    _p = fm.best_offset(_a, _b, _c, _d)
+    _rs.append(abs(_p["r"]))
+    _kept += abs(_p["r"]) >= fm.MATCH_GOOD
+check("a real pair still reads as a pair, drift and all",
+      _kept == 12, f"{_kept}/12, median r {np.median(_rs):.2f}")
+check("r is a correlation, between -1 and 1",
+      all(abs(x) <= 1.0 + 1e-9 for x in _rs), str(max(_rs)))
+check("the matching's own score is kept separately",
+      "match" in (fm.best_offset(_a, _b, _c, _d) or {}))
+
+_tf4, _f4, _tm4, _m4 = _pair(_rng, 2.2)
+_r_here, _span = fm.agreement_at(_tf4, _f4, _tm4, _m4, 2.2)
+_r_off, _ = fm.agreement_at(_tf4, _f4, _tm4, _m4, 2.2 + 7.3)
+check("agreement is higher at the right shift than at a wrong one",
+      abs(_r_here) > abs(_r_off), f"{_r_here:.2f} vs {_r_off:.2f}")
+check("and it reports how much overlap it used", _span > 1.0, str(_span))
+check("no overlap at all gives nothing, not a crash",
+      fm.agreement_at(_tf4, _f4, _tm4, _m4, 10_000.0)[0] == 0.0)
+
 print("all passing")

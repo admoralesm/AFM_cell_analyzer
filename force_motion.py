@@ -148,6 +148,48 @@ def _top(lags, rs, counts, dt, refine=True, apart=0.0):
 PRESS_ENOUGH = 0.25      # below this share, the video shows no press
 
 
+def agreement_at(tf, f, tm, m, offset, dt=None):
+    """
+    How well the two recordings agree once the video is shifted by
+    ``offset`` -> (r, seconds of overlap).
+
+    This is r as the rest of the app has always meant it: the plain
+    correlation of the two recordings as they come, between −1 and 1,
+    which is what MATCH_GOOD is a threshold on and what decides whether
+    a force file and a video are a pair at all. The matching itself
+    works on the presses and the beats separately, and those scores are
+    on their own scales and are no use for that question.
+    """
+    tf, f = clean(tf, f)
+    tm, m = clean(tm, m)
+    if tf.size < 2 or tm.size < 2:
+        return 0.0, 0.0
+    shifted = tm + float(offset)
+    lo, hi = max(tf[0], shifted[0]), min(tf[-1], shifted[-1])
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+        return 0.0, 0.0
+    if dt is None:
+        dt = max(min(step_of(tm), step_of(tf) * 4) / 2.0, 1e-4)
+    g = np.arange(lo, hi, dt)
+    if g.size < 8:
+        return 0.0, float(hi - lo)
+    a, b = np.interp(g, tf, f), np.interp(g, shifted, m)
+    # Each instrument's own slow wander taken off first. It is the
+    # largest thing in either recording and has nothing to do with the
+    # other instrument, so left in it decides the number: a real pair of
+    # a drifting recording scored 0.43, under the 0.55 that makes them a
+    # pair, while two recordings of different cells whose drifts happen
+    # to agree scored higher. Taking it off, a real pair scores 0.88 to
+    # 0.95 whatever the drift, and different cells stay near 0.5.
+    wander = max(int(g.size / 5), 3)
+    a, b = a - _smooth(a, wander), b - _smooth(b, wander)
+    a, b = a - a.mean(), b - b.mean()
+    size = float(np.sqrt((a * a).sum()) * np.sqrt((b * b).sum()))
+    if size <= 0:
+        return 0.0, float(hi - lo)
+    return float((a * b).sum() / size), float(hi - lo)
+
+
 def offset_choices(tf, f, tm, m, most=4, **kw):
     """
     The shifts worth considering, best first, each well clear of the
@@ -245,10 +287,20 @@ def best_offset(tf, f, tm, m, dt=None, centre=None, window=None,
     period = (1.0 / rate) if (np.isfinite(rate) and rate > 0) else \
         max((gm[-1] - gm[0]) / 12.0, 10 * dt)
 
+    def answer(got):
+        """r and overlap as the rest of the app means them, whatever the
+        matching used to find the shift."""
+        got["match"] = got["r"]            # what the matching scored
+        r, span = agreement_at(tf, f, tm, m, got["offset"], dt)
+        got["r"], got["overlap"] = r, span
+        got["sign"] = 1 if r >= 0 else -1
+        return got
+
     if mode == "level":
         got = _shifts(gf, _unit(af), gm, _unit(am), dt, min_overlap,
                       centre, window)
-        return _top(*got, dt, refine, apart=1.5 * period) if got else None
+        return answer(_top(*got, dt, refine, apart=1.5 * period)) \
+            if got else None
 
     slow_f, slow_m = _band(af, dt, period, "slow"), _band(am, dt, period,
                                                          "slow")
@@ -282,17 +334,17 @@ def best_offset(tf, f, tm, m, dt=None, centre=None, window=None,
                    centre=found["offset"], window=0.45 * period)
     if near is None:
         found["coarse"] = found["offset"]
-        return found
+        return answer(found)
     fine = _top(*near, dt, refine, apart=0.35 * period)
     if fine["confidence"] < 0.02:
         found["coarse"] = found["offset"]
-        return found
+        return answer(found)
     fine["fine_margin"] = fine["confidence"]
     fine["coarse"] = found["offset"]
     for key in ("confidence", "press_force", "press_video", "shared",
                 "only_to_a_beat", "beat_period", "coarse_lags", "coarse_rs"):
         fine[key] = found[key]
-    return fine
+    return answer(fine)
 
 
 def crossing(t, y, level, after=None, before=None, rising=True):
