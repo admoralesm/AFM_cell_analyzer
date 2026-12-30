@@ -52440,7 +52440,7 @@ def fm39_append(cell,entries,video_ids,v,video,saved,key,profile,part,old,keys,s
     t=video[0]-video[0][0]
     u=other[0]-other[0][0]
     step=float(np.median(np.diff(t)))
-    default=float(old["start"]) if old.get("id")==second else float(t[-1])+step
+    default=float(old["start"]) if old.get("id")==second and "start" in old else float(t[-1])+step
     position=key+"join38"+second
     keys.append(position)
     at=st.session_state.get(position,default) if profile else slots[part-1].number_input(f"Video {part} start on timeline (s)",value=default,
@@ -52470,7 +52470,7 @@ def fm38_video(cell,entries,video_ids,v,video,saved,key,profile,keys,slots=None)
         ids=[i for i in video_ids if i!=join["id"]]
         previous=(old.get("third") or {}) if old.get("id")==join["id"] else {}
         suffix=hashlib.sha256(str(join["id"]).encode()).hexdigest()[:16]
-        if previous and old.get("start")!=join["start"]:
+        if "start" in previous and "start" in old and old.get("start")!=join["start"]:
             previous=dict(previous,start=previous["start"]+join["start"]-old["start"])
         video,third=fm39_append(cell,entries,ids,v,video,saved,key+suffix,profile,3,previous,keys,slots)
         if third:
@@ -52697,7 +52697,7 @@ def fm33_open(cell,config):
     app_open_tab("🤝 Force and motion")
 
 
-def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig):
+def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig,overview=False):
     options=[k for k,e in entries.items() if e[0] in ("force","beats","raw41") and k not in (first,last)]
     try:
         tags=cells_tags(cell) if options else {}
@@ -52717,26 +52717,28 @@ def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig):
     singles=[k for k in options if entries[k][0]=="force"]
     initial=suggested[0] if len(suggested)==1 else singles[0] if len(singles)==1 and not suggested else ""
     previous=saved.get("compressions42")
+    if overview and previous is None and "compression28" not in saved: previous=[]
     if previous is None:
         previous=[saved.get("compression28") if "compression28" in saved else (dict(source=initial) if initial else None)]
     previous=(previous+[None]*4)[:4]
+    if overview and not any(previous): return [None]*4,True
     if not options and not any(previous):
         st.caption("Add a timed .ibw or table to the cell’s raw files, then refresh raw files in Force & Motion.")
         return [None]*4,True
     profiles=[None]*4
     ready=True
     lanes={}
-    with st.expander("Compression profiles · up to 4",expanded="tab_" in base):
+    with st.expander("Compression timing" if overview else "Compression profiles · up to 4",expanded="tab_" in base):
         selections=[]
         for i in range(4):
-            if i%2==0:
+            if i%2==0 and not overview:
                 columns=st.columns(2)
             old=previous[i] or {}
             opts=[""]+options
             missing=old.get("source") and old["source"] not in options
             if missing:
                 opts.append(old["source"])
-            selected=columns[i%2].selectbox(f"Compression {i+1}",opts,
+            selected=old.get("source") if overview else columns[i%2].selectbox(f"Compression {i+1}",opts,
                 index=opts.index(old.get("source") or ""),
                 format_func=lambda k:option_label(k) if not k or k in options else "Unavailable · replace or remove",
                 key=base+"press42select"+str(i))
@@ -52790,7 +52792,7 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
         shifted,peak=fm28_place(curve,0.)
     except Exception as exc:
         st.warning(str(exc) if isinstance(exc,ValueError) else "Cannot read this curve. Choose a file with signal and time data.")
-        return old,False
+        return None,False
     u=curve[2]
     if entries[chosen][0]=="raw41":
         st.caption(f"Direct from {entries[chosen][1]['file']} · {curve[4]} · {u}. No force calibration assumed.")
@@ -52822,7 +52824,7 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
     t=shifted+anchor
     if not 0<=anchor<=end:
         st.warning("Choose a peak time inside the video.")
-        return old,False
+        return None,False
     if t[0]<0 or t[-1]>end:
         st.caption("Parts of this curve extend outside the video window.")
     lanes.setdefault(u,len(lanes))
@@ -53604,6 +53606,84 @@ def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance,
         return settings
 
 
+def fm47_select(cell,entries,forces,videos,original):
+    import hashlib,json
+    s=st.session_state
+    key="replace47_"+str(cell)+"_"
+    version=hashlib.sha256(json.dumps(original,sort_keys=True,default=str).encode()).hexdigest()[:16]
+    if s.get(key+"version")!=version:
+        s[key+"version"]=version
+        s.pop(key+"draft",None)
+    draft=s.get(key+"draft",original)
+    generation=key+version+str(s.get(key+"epoch",0))+"_"
+    join=draft.get("continuation38") or {}
+    oldvideos=[draft.get("video",videos[0]),join.get("id"),(join.get("third") or {}).get("id")]
+    defaults=sorted(forces[:2],key=lambda k:(fm24_text(entries[k][1].get("file")),fm24_text(entries[k][1].get("saved_at"))))
+    oldforces=[draft.get("first",defaults[0]),draft.get("last",defaults[1]),draft.get("third39"),draft.get("fourth41")]
+    oldpress=((draft.get("compressions42") or [draft.get("compression28")])+[None]*4)[:4]
+    available=[k for k,e in entries.items() if e[0] in ("raw41","force","beats")]
+    def label(k):
+        if not k: return "None"
+        if k not in entries: return "Unavailable · replace or remove"
+        kind,r,desc=entries[k]
+        file=fm24_text(r.get("video_source_name" if kind=="video" else "file"))
+        if not file and kind in ("beats","force"): file=fm33_file(cell,entries[k])
+        extra=" · ".join(x for x in desc.split(" · ") if x and x!=file)
+        return " · ".join(x for x in (file,extra,"#"+str(list(entries).index(k)+1)) if x)
+    def pick(col,title,ids,current,optional):
+        options=([""] if optional else [])+ids
+        if current and current not in options: options.append(current)
+        return col.selectbox(title,options,index=options.index(current) if current else 0,
+                format_func=label,key=generation+title) or None
+    with st.expander("Change files · Force, video and compression"):
+        st.caption("Choose recordings from this cell. Preview changes together, then check the timing before saving.")
+        with st.form(generation+"files"):
+            columns=st.columns(2)
+            af=[pick(columns[i%2],f"AFM {i+1}",forces,k,i>1) for i,k in enumerate(oldforces)]
+            columns=st.columns(3)
+            vi=[pick(columns[i],f"Video {i+1}",videos,k,i>0) for i,k in enumerate(oldvideos)]
+            columns=st.columns(2)
+            cp=[pick(columns[i%2],f"Compression {i+1}",available,(p or {}).get("source"),True) for i,p in enumerate(oldpress)]
+            apply=st.form_submit_button("Preview changes",type="primary")
+            reset=st.form_submit_button("Reset to saved files")
+        if reset:
+            s.pop(key+"draft",None)
+            s[key+"epoch"]=s.get(key+"epoch",0)+1
+            st.rerun()
+        if apply:
+            actual=[k for k in af if k]
+            clips=[k for k in vi if k]
+            if any(k not in forces for k in actual) or any(k not in videos for k in clips) or any(k and k not in available for k in cp):
+                st.warning("Replace or remove unavailable files.")
+            elif (af[3] and not af[2]) or (vi[2] and not vi[1]):
+                st.warning("Fill AFM and video slots in order without gaps.")
+            elif len(set(actual))!=len(actual) or len(set(clips))!=len(clips) or set(actual).intersection(cp):
+                st.warning("Choose distinct AFM and video entries. An AFM entry cannot also be a compression.")
+            else:
+                updated=dict(draft,first=af[0],last=af[1],third39=af[2],fourth41=af[3],video=vi[0])
+                if vi!=oldvideos:
+                    extra=dict(id=vi[1]) if vi[1] else None
+                    if extra and vi[:2]==oldvideos[:2] and "start" in join:
+                        extra["start"]=join["start"]
+                    if vi[2]: extra["third"]=dict(id=vi[2])
+                    updated["continuation38"]=extra
+                    for field in ("reference","flip","portrait28"):
+                        updated.pop(field,None)
+                    s.pop("picture45_"+str(cell),None)
+                if af!=oldforces or vi!=oldvideos:
+                    for field in ("peaks29","visual30","axes43","split","cut39","cut41"):
+                        updated.pop(field,None)
+                    if vi!=oldvideos or len(actual)!=len([k for k in oldforces if k]):
+                        updated.pop("starts",None)
+                profiles=[(old if old and old.get("source")==k else dict(source=k)) if k else None for old,k in zip(oldpress,cp)]
+                updated.update(compressions42=profiles,compression28=profiles[0])
+                s[key+"draft"]=draft=updated
+        st.caption("Video choices use saved motion analyses. Raw timed files are available for force and compression.")
+    if key+"draft" in s:
+        st.caption("Preview · Check alignment before selecting Save timeline to cell.")
+    return draft
+
+
 def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False):
     import hashlib,json,uuid
     state=st.session_state
@@ -53669,10 +53749,12 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
             if any(f[2]!=forces[0][2] for f in forces):
                 raise ValueError("Units")
         except Exception:
-            st.info("Choose compatible recordings in Force & Motion.")
+            st.info("Choose compatible recordings in Change files. AFM signals must share units." if overview else "Choose compatible recordings in Force & Motion.")
             open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,{}))
             return
         root=prefix+hashlib.sha256(str((v,first,last,third,fourth)).encode()).hexdigest()[:16]
+        if overview:
+            root+=hashlib.sha256(str(saved.get("continuation38")).encode()).hexdigest()[:12]
         try:
             video,join38=fm38_video(cell,entries,video_ids,v,video,saved,root,profile,keys40)
         except Exception as exc:
@@ -53707,6 +53789,9 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
         forces,settle41=fm41_settle(raw41,[k for k in (first,last,third,fourth) if k],saved,base,profile,settlebox)
         tolerance=int(saved.get("interval_ms",100))
         default=saved.get("starts",[0.,max(split,end-durations[1])])
+        if not isinstance(default,list) or len(default)!=len(forces):
+            gap=max(0.,end-sum(durations))/(len(forces)-1)
+            default=[sum(durations[:i])+i*gap for i in range(len(forces))]
         version33=(tuple(default),(saved.get("drag31") or {}).get("shared"),tuple((saved.get("drag31") or {}).get("levels",[])))
         if state.get(base+"version33")!=version33:
             state[base+"version33"]=version33
@@ -53879,7 +53964,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     if profile_slot28 is not None:
         portrait28=fm28_portrait(cell,entries,v,saved,base,profile_slot28)
     with middle30.container():
-        compression28,ready28=fm28_compression(cell,{k:e for k,e in entries.items() if k not in (third,fourth)},v,first,last,saved,base,segments,fig)
+        compression28,ready28=fm28_compression(cell,{k:e for k,e in entries.items() if k not in (third,fourth)},v,first,last,saved,base,segments,fig,overview)
     if not ready28:
         st.warning("Compression could not be placed. Check the compression settings before saving.")
     for i,p in enumerate(compression28):
@@ -53942,8 +54027,10 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
             st.warning(f"Unable to save timeline ({type(exc).__name__}). Your settings are still open.")
         else:
             state.pop("timeline25_overlay24_tab_"+str(cell)+"_draft33",None)
+            state.pop("replace47_"+str(cell)+"_draft",None)
             state[prefix+"done"]=True
             st.rerun()
+    return config
 
 
 def fm24_panel(cell,rows,scope,overview=False):
@@ -60073,6 +60160,10 @@ def timeline45(rows,overlays):
     if not cfg and videos and len(forces)>=2:
         a,b=sorted(forces[:2],key=lambda k:tuple(cells_text(entries[k][1].get(f)) for f in ("file","saved_at")))
         cfg=dict(video=videos[0],first=a,last=b)
+    return cfg,roles47(cfg,entries),entries
+
+
+def roles47(cfg,entries):
     roles={}
     def mark(key,role):
         if key:
@@ -60085,7 +60176,7 @@ def timeline45(rows,overlays):
         mark(cfg.get(k),f"AFM {i}")
     for i,p in enumerate(cfg.get("compressions42") or [cfg.get("compression28")],1):
         if p: mark(p.get("source"),f"Compression {i}")
-    return cfg,roles,entries
+    return roles
 
 
 def width45(store,cell,pic):
@@ -60155,7 +60246,7 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
                     base=10**math.floor(math.log10(span/4))
                     size=max(n*base for n in (1,2,5) if n*base<=span/4+1e-12)
                     bar=f'<div style="position:absolute;bottom:8px;left:10px;color:white;background:#101924cc;padding:4px 0;text-align:center;font:600 12px sans-serif;white-space:nowrap;width:{100*size/span}%;border-bottom:4px solid white">{size:g} µm</div>'
-                boxhtml=f'<div style="background:#112232;position:relative;overflow:hidden;aspect-ratio:1.15;border-radius:10px"><img alt="Cell preview" src="{html.escape(src,quote=True)}" style="position:absolute;max-width:none;width:{zoom*100}%;height:auto;left:50%;top:50%;transform:translate(-{x}%,-{y}%)">{bar}</div>'
+                boxhtml=f'<div style="background:#112232;position:relative;overflow:hidden;aspect-ratio:1.15;border-radius:10px;margin-bottom:1rem"><img alt="Cell preview" src="{html.escape(src,quote=True)}" style="position:absolute;max-width:none;width:{zoom*100}%;height:auto;left:50%;top:50%;transform:translate(-{x}%,-{y}%)">{bar}</div>'
                 st.markdown(boxhtml,unsafe_allow_html=True)
                 st.caption(name if bar else name+" · Set width and calibration in Image and scale for a scale bar.")
             else: st.caption("Preview unavailable. Try another image.")
@@ -60306,16 +60397,37 @@ def overview45(store,cell,mine,files,rows,overlays,details):
     except Exception:
         pics=[]
         st.caption("Gallery unavailable. Refresh to retry.")
-    left,right=st.columns([2.15,1],gap="medium")
-    with right:
+    image_col,analysis_col=st.columns([1,2.15],gap="medium")
+    pairs=[k for k,e in entries.items() if e[0]=="force_motion"]
+    videos=[k for k,e in entries.items() if e[0]=="video"]+pairs
+    forces=[k for k,e in entries.items() if e[0] in ("beats","afm")]+pairs+[k for k,e in entries.items() if e[0]=="force"]
+    saved_count=len(forces)
+    if videos:
+        fm41_sources(cell,entries,"cell")
+        forces.extend(k for k,e in entries.items() if e[0]=="raw41")
+    full=bool(videos and len(forces)>=2)
+    if full:
+        with analysis_col:
+            cfg=fm47_select(cell,entries,forces,videos,cfg)
+        full=bool(cfg.get("first") and cfg.get("last") and cfg.get("video"))
+        if full and (cfg["video"] not in videos or any(cfg[k] not in forces for k in ("first","last"))):
+            analysis_col.warning("A saved source is missing. Open Change files to replace it.")
+            full=False
+        roles=roles47(cfg,entries)
+    with image_col:
         name=portrait45(store,cell,pics,rows,mine,cfg,entries)
         if name: roles.setdefault(name,[]).append("Cell image")
-    with left:
-        if len(entries)>=2 or any(k.startswith("force_motion/") for k in entries) or cfg:
+    with analysis_col:
+        if full:
+            current=fm25_panel(cell,entries,forces,videos,{"timeline25":cfg},"timeline25_overlay24_cell_"+str(cell)+"_","cell",True)
+            if current:
+                roles=roles47(current,entries)
+                if name: roles.setdefault(name,[]).append("Cell image")
+        elif (saved_count+len(videos)-len(pairs)>=2 or pairs) and not cfg:
             fm24_panel(cell,rows+overlays,"cell",overview=True)
         else:
             st.caption("Add a video analysis and force recordings to compare them here.")
-        if not cfg or len(entries)<2:
+        if not full:
             st.button("Open Force & Motion",key="open45"+cell,on_click=app_open_tab,args=("🤝 Force and motion",))
     st.divider()
     file_list45(cell,mine,files,pics,rows,details,roles)
@@ -60803,7 +60915,6 @@ def cells_tab():
     cells_backup(store, cell)
 
 with tab_celldb:
-    section("Cells: every cell, its card, its pictures and what is saved")
     app_fragment(cells_tab, key="cells_tab")()
 
 
