@@ -30968,6 +30968,7 @@ def afm_go_back():
         break
     else:
         tab, mode, cell, sid = "🗂 Cells", "🗂 All cells", s.get("db_cell",""), None
+    s["_app_rerun_all"] = True
     s["_afm_back_stack"] = stack
     s.pop("_afm_pending_cell", None)
     s.pop("_bt_unplotted",None)
@@ -30992,9 +30993,11 @@ with head_left:
                    + ("copies" if len(OUTDATED) > 1 else "copy")
                    + " to GitHub, next to app.py, and reboot the app. The "
                    "tabs that use them are paused until then.", icon="🔄")
+    if st.session_state.get("app_tab","🗂 Cells")!="🗂 Cells":
+        st.button("← Back",key="afm_back19",on_click=afm_go_back)
 with head_right:
-    st.button("← Back",key="afm_back19",on_click=afm_go_back,**STRETCH,
-              help="Return to the previous view, cell or open recording. With no history, go to All cells.")
+    st.button("🔄 Refresh",key="afm_refresh45",on_click=lambda: app_refresh_all(),**STRETCH,
+              help="Reload saved data from OneDrive.")
     st.toggle("Compact layout", key="ui_compact", value=True
               if "ui_compact" not in st.session_state else None,
               help="Smaller text, tighter spacing and the full width of "
@@ -48878,13 +48881,14 @@ def bt_keep_normal_box(sid,got,frame,line,chosen,said,label):
     if source_cell and cell!=s.get("db_cell"):
         st.warning(f"This recording belongs to {cell}. Select that cell before saving.")
         return
+    note45=st.text_input("Normality comment (optional)",key=f"normal45_{cell}_{sid}_{chosen}")
     if st.button(f"Save to cell · {cell}",key=f"btb_nmkeep_{sid}",type="primary"):
         try:
             import uuid
             n=int(said["n"])
             passed=int(frame["Alike"].sum())
             results={"normal_pass":passed,"normal_of":len(frame),"normal_p_line":float(line),
-                     "normal_measure":chosen,"normal_label":label,"normal_p":float(said["p"]),
+                     "normal_comment":note45.strip(),"normal_measure":chosen,"normal_label":label,"normal_p":float(said["p"]),
                      "normal_W":float(said["W"]),"normal_n":min(bta.SHAPIRO_MOST,n),
                      "normal_analysis_id":origin.get("item_id","") if origin.get("kind")=="beats" else "",
                      "Measures alike":passed,"Measures tested":len(frame)}
@@ -53600,7 +53604,7 @@ def fm29_panel(fig,video,forces,segments,starts,split,flip,base,saved,tolerance,
         return settings
 
 
-def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
+def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False):
     import hashlib,json,uuid
     state=st.session_state
     if state.pop(prefix+"done",False):
@@ -53628,7 +53632,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
     drag_box31=st.empty() if scope!="cell" else None
     visual_box=st.empty()
     profile_slot28=None
-    if profile and saved:
+    if profile and saved and not overview:
         left28,right28=st.columns([1,2.5],gap="medium")
         profile_slot28=left28.empty()
         chart=right28.empty()
@@ -53871,7 +53875,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
         st.caption("Reference · Whole-cell motion. Individual sarcomere spacing is not used.")
     fig,segments=fm25_plot(video,forces,split,starts,flip,[f"AFM {i+1}" for i in range(len(forces))])
     fm41_decorate(fig,raw41,settle41,starts)
-    portrait28=saved.get("portrait28",{})
+    portrait28=state.get("_portrait45",saved.get("portrait28",{})) if overview else saved.get("portrait28",{})
     if profile_slot28 is not None:
         portrait28=fm28_portrait(cell,entries,v,saved,base,profile_slot28)
     with middle30.container():
@@ -53942,7 +53946,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope):
             st.rerun()
 
 
-def fm24_panel(cell,rows,scope):
+def fm24_panel(cell,rows,scope,overview=False):
     import hashlib,json,uuid
     entries=fm24_list(rows)
     if scope=="tab" or any("raw41/" in str(row.get("fm_overlay24","")) for row in rows):
@@ -53979,7 +53983,7 @@ def fm24_panel(cell,rows,scope):
                         horizontal=True,key=prefix+"layout25")
         if layout=="Force & Motion timeline":
             ordered=[k for k in forces if entries[k][0]!="force"]+pairs+[k for k in forces if entries[k][0]=="force"]+raw_ids
-            return fm25_panel(cell,entries,ordered,videos+pairs,timeline,"timeline25_"+prefix,scope)
+            return fm25_panel(cell,entries,ordered,videos+pairs,timeline,"timeline25_"+prefix,scope,overview)
     def uid(x):
         return hashlib.sha256(str(x).encode()).hexdigest()[:14]
     def label(k):
@@ -56647,6 +56651,7 @@ def cells_open_card(cell):
     tab saves in from now on."""
     s = st.session_state
     s["db_cell"] = str(cell)
+    s["section45_"+str(cell)]="Overview"
     s["cells_mode"] = CELLS_MODES[1]
     db_cell_everywhere()
 
@@ -56827,6 +56832,8 @@ def cells_gallery(catalog):
     what is saved), or a table, searched and sorted; Open shows the cell
     on its own and makes it the cell every tab saves in."""
     s = st.session_state
+    for k,v in s.get("_browse45",{}).items():
+        if k not in s: s[k]=v
     st.markdown(f"#### 🗂 All cells ({len(catalog)})")
     if is_admin():
         with st.container(border=True):
@@ -56879,7 +56886,6 @@ def cells_gallery(catalog):
                           cellsm_keep=doubled[0][0], _cells_merge_open=True))
     if is_admin():
         cells_merge_two(catalog)
-        cells_history_box()
     c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.3, 1.0],
                                 vertical_alignment="bottom")
     c1.text_input("🔎 Search", key="cells_find",
@@ -56956,9 +56962,11 @@ def cells_gallery(catalog):
     else:
         shown = shown.sort_values(["Date", "Cell"],
                                   ascending=s["cells_sort"] == CELLS_SORT[1])
+    remember45(shown)
     if shown.empty:
         st.caption("No cell matches.")
         return
+    navigator.button("Review cells →",key="review45",on_click=cells_open_card,args=(s["_order45"][0],),**STRETCH)
     if s["cells_view"] == CELLS_VIEW[1]:
         table = shown.drop(columns=["_card"]).copy()
         table["Experiment"] = table["Sample"].fillna("").astype(str).map(lambda x: experiments.get(x, {}).get("title") or x)
@@ -56990,7 +56998,7 @@ def cells_gallery(catalog):
             display.insert(0, "Preview", display["Cell"].map(thumbs))
         if "Preview" not in display:
             display.insert(0, "Preview", None)
-        from cell_workspace import browse_grid
+        browse_grid=grid45
         order = cells_library_order(display)
         with grid_area:
             event = browse_grid(display[order].rename(columns=CELLS_MEASUREMENT_HEADERS),
@@ -57006,6 +57014,9 @@ def cells_gallery(catalog):
             token = event.get("token")
             if cell in set(table["Cell"].astype(str)) and token != s.get("_afm_grid_event"):
                 s["_afm_grid_event"] = token
+                seq=event.get("sequence")
+                if isinstance(seq,list) and len(seq)==len(table) and set(map(str,seq))==set(s["_order45"]):
+                    s["_order45"]=list(map(str,seq))
                 s["_afm_pending_cell"] = cell
                 cells_navigation_rerun()
         st.download_button(
@@ -59972,13 +59983,349 @@ def cells_workspace_panel(store, cell, rows):
         st.caption("Choose saved figures or video / beat traces to arrange them in the workspace.")
 
 
+def grid45(frame,key,admin):
+    # Preserve the exact order after the user sorts a column in the browser.
+    import json,cell_workspace
+    from pathlib import Path
+    from afm_drag_component import register
+    html=(Path(cell_workspace.__file__).parent/"cell_grid"/"index.html").read_text(encoding="utf8")
+    token="action:'open',cell:r.Cell,"
+    if token not in html or "for(let r of view)" not in html:
+        return cell_workspace.browse_grid(frame,key,admin)
+    html=html.replace(token,token+"sequence:view.map(x=>String(x.Cell)),")
+    return register(html)(rows=json.loads(frame.to_json(orient="records")),columns=list(frame.columns),
+                          admin=admin,key=key,default=None)
+
+
+def remember45(shown):
+    s=st.session_state
+    s["_order45"]=shown["Cell"].astype(str).tolist()
+    keys=("cells_find","cells_sort","cells_view","cells_loading_filter","afm_experiment_filter")
+    now={k:s[k] for k in s if str(k).startswith("afm_bio_filter_") or k in keys}
+    old=s.get("_browse45")
+    if old and old!=now:
+        s["_undo45"]=(s.get("_undo45",[])+[old])[-25:]
+    s["_browse45"]=now
+
+
+def undo45():
+    s=st.session_state
+    if s.get("_undo45"):
+        previous=s["_undo45"].pop()
+        s["_browse45"]=previous
+        s.update(previous)
+        s["cells_mode"]=CELLS_MODES[0]
+        s["_showundo45"]=False
+        db_cell_everywhere()
+
+
+def review_bar45():
+    s=st.session_state
+    back,undo,space,prev,where,nxt=st.columns([1,1,3,0.7,1,0.7],vertical_alignment="center")
+    back.button("← Back",key="back45",on_click=afm_go_back,**STRETCH)
+    if undo.button("↶ Undo",key="undo45",help="Restore list filters or review saved card changes.",**STRETCH):
+        s["_showundo45"]=not s.get("_showundo45")
+    if s.get("_showundo45"):
+        with st.container(border=True):
+            st.button("Restore previous filters and sort",disabled=not s.get("_undo45"),on_click=undo45)
+            if is_admin():
+                cells_history_box()
+            st.caption("Undo covers list settings and recorded card changes only. Files and analysis results stay in place.")
+    if s.get("cells_mode")!=CELLS_MODES[1]:
+        return
+    known=list(map(str,db_cells()))
+    valid=set(known)
+    order=[c for c in s.get("_order45",known) if c in valid]
+    cell=str(s.get("db_cell") or "")
+    space.button("All cells",key="return45",on_click=lambda:s.update(cells_mode=CELLS_MODES[0]))
+    if cell not in order:
+        where.caption("Outside list" if cell else "Select a cell")
+        return
+    i=order.index(cell)
+    where.markdown(f"**{i+1} / {len(order)}**")
+    for col,step,label,title in ((prev,-1,"←","Previous cell"),(nxt,1,"→","Next cell")):
+        j=i+step
+        ok=0<=j<len(order)
+        col.button(label,key="step45"+str(step),help=title,disabled=not ok,on_click=cells_open_card,
+                   args=(order[j] if ok else cell,),**STRETCH)
+
+
+def origin45(row):
+    return next((cells_text(row.get(k)).replace(chr(92),"/").split("/")[-1]
+                 for k in ("video_source_name","file","source") if cells_text(row.get(k))),"")
+
+
+def timeline45(rows,overlays):
+    import json
+    entries=fm24_list(rows)
+    cfg={}
+    for r in sorted(overlays,key=lambda r:cells_text(r.get("saved_at")),reverse=True):
+        try:
+            data=json.loads(r["fm_overlay24"]).get("timeline25")
+            if isinstance(data,dict) and data:
+                cfg=data
+                break
+        except (ValueError,TypeError,AttributeError):
+            continue
+    pairs=[i for i,e in entries.items() if e[0]=="force_motion"]
+    videos=[i for i,e in entries.items() if e[0]=="video"]+pairs
+    forces=[i for i,e in entries.items() if e[0] in ("beats","afm")]+pairs+[i for i,e in entries.items() if e[0]=="force"]
+    if not cfg and videos and len(forces)>=2:
+        a,b=sorted(forces[:2],key=lambda k:tuple(cells_text(entries[k][1].get(f)) for f in ("file","saved_at")))
+        cfg=dict(video=videos[0],first=a,last=b)
+    roles={}
+    def mark(key,role):
+        if key:
+            name=str(key)[6:] if str(key).startswith("raw41/") else origin45(entries.get(key,(None,{}))[1])
+            if name: roles.setdefault(name,[]).append(role)
+    join=cfg.get("continuation38") or {}
+    for i,k in enumerate([cfg.get("video"),join.get("id"),(join.get("third") or {}).get("id")],1):
+        mark(k,f"Video {i}")
+    for i,k in enumerate(("first","last","third39","fourth41"),1):
+        mark(cfg.get(k),f"AFM {i}")
+    for i,p in enumerate(cfg.get("compressions42") or [cfg.get("compression28")],1):
+        if p: mark(p.get("source"),f"Compression {i}")
+    return cfg,roles,entries
+
+
+def width45(store,cell,pic):
+    import os
+    cache=st.session_state.setdefault("_dimensions45",{})
+    key=(cell,pic.get("folder",""),pic["name"],pic.get("size"))
+    if key not in cache:
+        try:
+            import onedrive_store as od
+            parts=[store.root_folder.strip("/"),"cells",od.safe_name(cell),key[1],key[2]]
+            if key[1] not in ("","Files","Pictures") or os.path.basename(key[2])!=key[2]:
+                return 0
+            url=store._by_path("/".join(p for p in parts if p))+"?$select=video,image"
+            item=od._request("GET",url,token=store.token())
+            media=item.get(pic["kind"]) or {}
+            cache[key]=int(media.get("width") or 0) if not media.get("rotation") else 0
+        except Exception:
+            cache[key]=0
+    return cache[key]
+
+
+def portrait45(store,cell,pics,rows,mine,cfg,entries):
+    import html,math,hashlib
+    s=st.session_state
+    s["_portrait45"]=cfg.get("portrait28") or {}
+    old=s["_portrait45"]
+    name=""
+    target=entries.get(cfg.get("video"),(None,{}))[1]
+    if not target:
+        target=next((e[1] for e in entries.values() if e[0]=="video"),{})
+    if pics:
+        names=[p["name"] for p in pics]
+        initial=next((names.index(n) for n in (old.get("source"),cells_text(target.get("video_source_name")),
+                    next((p["name"] for p in pics if p["kind"]=="image"),"")) if n in names),0)
+        box=st.empty()
+        with st.expander("Image and scale"):
+            pick=st.selectbox("Source",range(len(pics)),index=initial,key="picture45_"+cell,
+                format_func=lambda i:(pics[i].get("folder") or "Cell")+" / "+names[i])
+            pic=pics[pick]
+            name=names[pick]
+            key="photo45"+hashlib.sha256(str((cell,pic.get("folder"),name,pic.get("size"))).encode()).hexdigest()[:16]
+            prior=old if name==old.get("source") else {}
+            zoom=st.slider("Zoom",1.,6.,float(prior.get("zoom",1.6)),.1,key=key+"z")
+            x=st.slider("Horizontal center (%)",0,100,int(prior.get("x",50)),key=key+"x")
+            y=st.slider("Vertical center (%)",0,100,int(prior.get("y",50)),key=key+"y")
+            s["_portrait45"]=dict(source=name,zoom=zoom,x=x,y=y)
+            candidates=[r for r in rows if cells_text(r.get("video_source_name"))==name and cells_text(r.get("video_scale_um_per_px"))]
+            if any(r is target for r in candidates):
+                candidates=[target]
+            elif len({cells_text(r.get("video_scale_um_per_px")) for r in candidates})>1:
+                candidates=[]
+            scale=0.
+            if pic["kind"]=="video" and names.count(name)==1 and candidates:
+                val=pd.to_numeric(candidates[0].get("video_scale_um_per_px"),errors="coerce")
+                if pd.notna(val) and np.isfinite(val) and val>0: scale=float(val)
+            w=width45(store,cell,pic)
+            w=st.number_input("Original frame width (px)",0,value=max(0,w),key=key+"w")
+            scale=st.number_input("Calibration (µm/px)",0.,value=scale,format="%.7f",step=.001,key=key+"s")
+            st.caption("Use the original uncropped frame. Manual calibration applies to this preview only.")
+        try: src=str(cells_picture_src(cell,pic,height=760))
+        except Exception: src=""
+        with box.container():
+            if src.startswith(("https://","data:image/")):
+                bar=""
+                if w>0 and scale>0:
+                    span=w*scale/zoom
+                    base=10**math.floor(math.log10(span/4))
+                    size=max(n*base for n in (1,2,5) if n*base<=span/4+1e-12)
+                    bar=f'<div style="position:absolute;bottom:8px;left:10px;color:white;background:#101924cc;padding:4px 0;text-align:center;font:600 12px sans-serif;white-space:nowrap;width:{100*size/span}%;border-bottom:4px solid white">{size:g} µm</div>'
+                boxhtml=f'<div style="background:#112232;position:relative;overflow:hidden;aspect-ratio:1.15;border-radius:10px"><img alt="Cell preview" src="{html.escape(src,quote=True)}" style="position:absolute;max-width:none;width:{zoom*100}%;height:auto;left:50%;top:50%;transform:translate(-{x}%,-{y}%)">{bar}</div>'
+                st.markdown(boxhtml,unsafe_allow_html=True)
+                st.caption(name if bar else name+" · Set width and calibration in Image and scale for a scale bar.")
+            else: st.caption("Preview unavailable. Try another image.")
+    else:
+        st.caption("Add a photo or video in Manage to see the cell here.")
+    for column,field in zip(st.columns(2),("length","width")):
+        value,unit,sd=cells_value_of(mine,field)
+        label=field.title()
+        if field=="length" and value is None:
+            value,unit,sd=cells_value_of(mine,"relaxed")
+            label="Relaxed length"
+            if value is None:
+                value=pd.to_numeric(target.get("video_reference_length"),errors="coerce")
+                unit=cells_text(target.get("video_length_unit"))
+                label="Reference length"
+        column.caption(label)
+        column.write(cells_summary_number(value,sd,"{:.1f}",unit) or "—")
+    st.button("View measurements",key="measure45"+cell,on_click=section45,args=(cell,"Measurements"),**STRETCH)
+    return name
+
+
+def section45(cell,page):
+    st.session_state["section45_"+cell]=page
+
+
+def curve45(cell,name):
+    if cells_to_force_tab(cell,name):
+        app_open_tab("📈 Single force curve")
+
+
+def inventory45(cell,mine,files,pics,rows,details,roles):
+    s=st.session_state
+    catalog={f["name"]:f for f in files}
+    for f in pics: catalog.setdefault(f["name"],f)
+    for name in roles: catalog.setdefault(name,{"name":name})
+    records={}
+    for doc in (s.get("_afm22_cache",{}).get(cell),details_index23(details,cell),s.get("_afm22_pending",{}).get(cell)):
+        for name,r in (doc or {}).get("files",{}).items():
+            f=catalog.get(name)
+            if f and r.get("identity")==[str(f.get(k) or "") for k in ("size","id","eTag","lastModifiedDateTime")]:
+                records[name]=r["fields"]
+    by_id={cells_text(r.get("item_id")):r for r in rows if r.get("kind")=="beats" and cells_text(r.get("item_id"))}
+    beats={}
+    tests={}
+    def filename(r):
+        return cells_text(r.get("file")).replace(chr(92),"/").split("/")[-1].casefold()
+    for r in by_id.values():
+        if filename(r): beats.setdefault(filename(r),r)
+    for r in normal_saved_rows(mine):
+        linked=by_id.get(cells_text(r.get("normal_analysis_id")),{})
+        source=filename(linked) or filename(r)
+        if source: tests.setdefault(source,r)
+    table=cell_file_inventory(list(catalog.values()),rows,s.get("_cells_tags_"+cell) or {},records).to_dict("records")
+    table.sort(key=lambda t:t["File name"] not in roles)
+    return table,beats,tests
+
+
+def file_list45(cell,mine,files,pics,rows,details,roles):
+    table,beats,tests=inventory45(cell,mine,files,pics,rows,details,roles)
+    raw={f["name"] for f in files}
+    sources={p["name"]:p for p in pics}
+    header,link=st.columns([3,1])
+    header.markdown(f"#### Cell files · {len(table)}")
+    link.button("All file tools",key="files45"+cell,on_click=section45,args=(cell,"Files"),**STRETCH)
+    if not table:
+        st.caption("No files yet. Use All file tools to add a recording.")
+        return
+    choices=["All","In overview","Missing beats","Missing test"]
+    focus=st.segmented_control("Show files",choices,default="All",key="focus45"+cell,label_visibility="collapsed")
+    if focus=="In overview":
+        table=[t for t in table if t["File name"] in roles]
+    elif focus in ("Missing beats","Missing test"):
+        done=beats if focus=="Missing beats" else tests
+        table=[t for t in table if t["File name"] in raw and t["File name"].lower().endswith(CELLS_READABLE)
+               and t["File name"].casefold() not in done]
+        st.caption("Includes readable signals without a saved result. Some force curves may not need beat analysis.")
+    if not table:
+        st.caption("No matching files.")
+        return
+    if len(table)>12:
+        query=st.text_input("Find a file",key="search45"+cell).casefold().strip()
+        table=[t for t in table if query in t["File name"].casefold()]
+        if not table:
+            st.caption("No matching files.")
+            return
+        page=st.selectbox("Files",range((len(table)+11)//12),key="page45"+cell+str(len(table)),
+            format_func=lambda i:f"{12*i+1}–{min(12*i+12,len(table))} of {len(table)}")
+        table=table[page*12:page*12+12]
+    widths=[2.5,2.4,2.6,1]
+    for c,t in zip(st.columns(widths),("File · role","Recording details","Normality · comments","Open")):
+        c.markdown("**"+t+"**")
+    for row in table:
+        name=row["File name"]
+        key="file45_"+cell+"_"+name
+        lower=name.casefold()
+        beat=beats.get(lower)
+        result=tests.get(lower)
+        source=("beats",beat["item_id"]) if beat else ("file",name)
+        readable=name in raw and lower.endswith(CELLS_READABLE)
+        pic=sources.get(name)
+        a,b,c,d=st.columns(widths,vertical_alignment="center")
+        with a.popover(name):
+            st.text(name)
+            if readable:
+                st.button("Open raw signal",key=key+"raw",on_click=cells_files_to_beats,args=(cell,[name]))
+                st.button("Open force curve",key=key+"curve",on_click=curve45,args=(cell,name))
+            if beat or readable:
+                st.button("Run normality test",key=key+"test",on_click=normal_open,args=(cell,source))
+            if result:
+                st.caption(normal_summary(result))
+                st.caption(cells_text(result.get("saved_at")))
+            url=(pic or next((f for f in files if f["name"]==name),{})).get("url")
+            if url and url.startswith("https://"): st.link_button("Open in OneDrive",url)
+            for label,value in row.items():
+                if label!="File name" and cells_text(value): st.text(label+"  "+cells_text(value))
+        if name in roles: a.caption(" · ".join(roles[name]))
+        if not pic and name not in raw: a.caption("Saved reference only")
+        info=[]
+        for k,unit in (("Points/line"," pts/line"),("Lines"," lines"),("Scan rate (Hz)"," Hz"),("Setpoint",""),("Defl InvOLS (nm/V)"," nm/V"),("Saved InvOLS (nm/V)"," nm/V saved")):
+            val=cells_text(row.get(k))
+            if k in ("Points/line","Lines") and val.endswith(".0"): val=val[:-2]
+            if val: info.append(("Setpoint " if k=="Setpoint" else "")+val+unit)
+        b.caption(row["File detail"]+" · Analyzed "+row["Analyzed"])
+        if info: b.write(" · ".join(info))
+        elif lower.endswith(".ibw") and readable:
+            b.button("Read details in Files",key=key+"info",on_click=section45,args=(cell,"Files"))
+        if result:
+            c.write(normal_summary(result))
+            comment=next((cells_text(result.get(k)) for k in ("normal_comment","comment","normal_label","notes") if cells_text(result.get(k))),"")
+            if comment: c.caption(comment)
+        elif readable or beat:
+            c.button("Run test",key=key+"run",on_click=normal_open,args=(cell,source))
+        else: c.caption("—")
+        if beat:
+            d.button("💓",key=key+"open",on_click=cells_open,args=(cell,"beats",beat["item_id"]),help="Reopen saved beats")
+        elif readable:
+            d.button("♡",key=key+"open",on_click=cells_files_to_beats,args=(cell,[name]),help="Start beat analysis")
+        elif pic and pic.get("kind")=="video":
+            d.button("▶",key=key+"video",on_click=video_from_cell,args=(cell,name,pic.get("folder","")),help="Open video")
+        elif pic:
+            d.button("View",key=key+"view",on_click=st.session_state.update,args=({"picture45_"+cell:pics.index(pic)},))
+
+
+def overview45(store,cell,mine,files,rows,overlays,details):
+    cfg,roles,entries=timeline45(rows,overlays)
+    try:
+        pics=[p for p in (db_pictures([cell]).get(cell) or []) if p.get("kind") in ("image","video")]
+    except Exception:
+        pics=[]
+        st.caption("Gallery unavailable. Refresh to retry.")
+    left,right=st.columns([2.15,1],gap="medium")
+    with right:
+        name=portrait45(store,cell,pics,rows,mine,cfg,entries)
+        if name: roles.setdefault(name,[]).append("Cell image")
+    with left:
+        if len(entries)>=2 or any(k.startswith("force_motion/") for k in entries) or cfg:
+            fm24_panel(cell,rows+overlays,"cell",overview=True)
+        else:
+            st.caption("Add a video analysis and force recordings to compare them here.")
+        if not cfg or len(entries)<2:
+            st.button("Open Force & Motion",key="open45"+cell,on_click=app_open_tab,args=("🤝 Force and motion",))
+    st.divider()
+    file_list45(cell,mine,files,pics,rows,details,roles)
+
+
 def cells_one(store, items):
     """🧫 One cell: its card, its pictures, everything saved in it (each
     opened again on its tab), its fitted moduli and its raw files; more of
     each added here or from any tab. -> the cell ('' for none)."""
     s = st.session_state
-    st.button("← Back to Cell Library", key="cells_back_library",
-              on_click=lambda: s.update(cells_mode=CELLS_MODES[0]))
     p1, p3 = st.columns([3, 1.2], vertical_alignment="bottom")
     with p1:
         cell = db_cell_picker("cells")
@@ -60041,6 +60388,8 @@ def cells_one(store, items):
                             raise ValueError("Cell no longer exists.")
                         current = {"cell": cell}
                     current.update(cell=cell, name=new_name.strip())
+                    cells_remember(store,"edit",[cell],"Cell name")
+                    s.pop("_cells_history",None)
                     store.save_cell_info(current)
                     db_cards(refresh=True)
                     s[f"cellcard_name_{cell}"] = new_name.strip()
@@ -60059,7 +60408,10 @@ def cells_one(store, items):
              f"Passage {card['passage']}" if card.get("passage") else ""]
     if any(about):
         st.caption(" · ".join(a for a in about if a))
-    if not mine.empty:
+    page=st.segmented_control("Cell view",["Overview","Measurements","Files","Manage"],
+            key="section45_"+cell,default="Overview" if "section45_"+cell not in s else None,
+            label_visibility="collapsed") or "Overview"
+    if page=="Manage" and not mine.empty:
         st.button("▶️ Pick up where I left off", key="cellsb_resume",
                   type="primary", on_click=cells_resume, args=(cell,),
                   help="The latest analysis saved from each tab put back "
@@ -60079,6 +60431,22 @@ def cells_one(store, items):
     analyses = [r for r in rows if str(r.get("kind")) not in CELLS_PLOTS
                 and str(r.get("kind")) not in ("test", "data")]
     plots = [r for r in rows if str(r.get("kind")) in CELLS_PLOTS]
+    if page=="Overview":
+        overview45(store,cell,mine,files,rows,overlay_rows,details_rows)
+        return cell
+    if page=="Measurements":
+        cells_at_a_glance(store, cell, card, mine)
+        cells_width_panel(cell)
+        cells_normal_panel(store,cell,mine,files)
+        if st.toggle("Show recording and saved contraction profile", value=not any("timeline25" in str(r.get("fm_overlay24","")) for r in overlay_rows), key=f"afm_video_preview_{cell}"):
+            cells_video_overview(cell, mine)
+        if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
+            classic_history_panel(cell,mine,f"cell_history_{cell}")
+        return cell
+    if page=="Files":
+        cells_files_panel(cell,files,rows+details_rows)
+        cells_send_box(cell,rows,files)
+        return cell
     cells_delete_box(cell)
     if is_admin():
         st.button("Check unfinished file moves", key=f"afm_check_file_move_{cell}",
@@ -60103,21 +60471,6 @@ def cells_one(store, items):
         if str(r.get("kind")) == "figure" and of_item not in ("", "nan"):
             filed.setdefault(of_item, []).append(str(r.get("name") or ""))
     with st.container():
-        fm24_panel(cell,rows+overlay_rows,"cell")
-        st.markdown("#### Cell image and video data")
-        if any("timeline25" in str(row.get("fm_overlay24","")) for row in overlay_rows):
-            with st.expander("Cell measurements and video details"):
-                cells_at_a_glance(store, cell, card, mine)
-        else:
-            cells_at_a_glance(store, cell, card, mine)
-        cells_width_panel(cell)
-        cells_normal_panel(store,cell,mine,files)
-        if st.toggle("Show recording and saved contraction profile", value=not any("timeline25" in str(r.get("fm_overlay24","")) for r in overlay_rows), key=f"afm_video_preview_{cell}"):
-            cells_video_overview(cell, mine)
-        if st.toggle("Saved video analyses and comparison",key=f"afm_video_runs_{cell}",value=False):
-            classic_history_panel(cell,mine,f"cell_history_{cell}")
-        with st.container(border=True):
-            cells_files_panel(cell, files, rows+details_rows)
         cells_workspace_panel(store, cell, rows)
         with st.expander("Manage saved analyses and plots"):
             cells_items_panel(cell, analyses, "Analyses", "analyses", "No analyses yet.", filed=filed)
@@ -60167,6 +60520,8 @@ def cells_read_again():
     s.pop("_cells_localthumb", None)
     s.pop("_cells_picbytes", None)
     s.pop("_db_pics", None)
+    s.pop("_dimensions45",None)
+    s.pop("_fm24_traces",None)
     s.pop("_cells_fitted", None)
     s.pop("_cells_video_preview", None)
     s.pop("_cells_video_tables", None)
@@ -60411,9 +60766,7 @@ def cells_tab():
                          label_visibility="collapsed")
     s["_cells_mode_last"] = s["cells_mode"]
     afm_visit()
-    m2.button("🔄 Read again", key="cellsb_refresh", on_click=cells_read_again,
-              **STRETCH, help="Read the database again (after saving from "
-                              "another window, say).")
+    review_bar45()
     if old_folders and is_admin():
         m3.button("🧩 Find older saves", key="cellsb_oldfolders",
                   on_click=db_find_old_items, **STRETCH,
@@ -64374,9 +64727,6 @@ def fdb_button():
                          "is saved." if connected else
                          "not connected: how to connect.")):
         FDB_DIALOG()
-    st.button("🔄", key="fdb_refresh_all", on_click=app_refresh_all,
-              help="Read everything saved again, from OneDrive (what was "
-                   "made in another window or on another computer).")
 
 
 def app_refresh_all():
@@ -64384,7 +64734,7 @@ def app_refresh_all():
     the cards, pictures, figures and files; then the whole app."""
     s = st.session_state
     cells_read_again()
-    for key in ("_cells_figs", "_pub_files", "_pub_tables", "_db_mended"):
+    for key in ("_dimensions45","_nb_experiments","_cells_figs", "_pub_files", "_pub_tables", "_db_mended"):
         s.pop(key, None)
     holder = od_holder()
     if holder is not None:
