@@ -34640,6 +34640,61 @@ with tab_explore:
 
 # ==================================================== TAB 3: video analysis ==
 
+# Defined here, not with the other 56 helpers further down, because the
+# call below runs while this file is being read: app.py execs the whole
+# file, and opening a video with Cell Tracking selected reached this
+# call 26,000 lines before the def existed, for a bare NameError.
+def restore56(path,details):
+    s=st.session_state
+    if not s.get("_restore56") or rp is None:return
+    try:
+        source=rp.origin_for(path,s.get("_afm_video_origin"))
+    except Exception:return
+    request=s.pop("_restore56")
+    if source!=request[0]:return
+    try:
+        settings=request[1]
+        if settings is None:
+            items=db_items()
+            if items is None or "cell" not in items:return
+            mine=items[items["cell"].astype(str)==str(source["cell"])]
+            runs=sorted(classic_run_rows(mine,source),key=saved55,reverse=True)
+            matched=next((row for row in runs if cells_text(row.get("video_source_name"))==source["name"]
+                          and cells_text(row.get("video_source_folder"))==source["folder"]),None)
+            if not matched:return
+            import json
+            meta=json.loads(cells_item_file(cell_store(),source["cell"],"data",matched["item_id"],"settings.json"))
+            if meta.get("source")!=source:return
+            settings=meta["settings"]
+        if settings.get("box_params") is None:return
+        geo=geometry56(settings,int(details["width"]),int(details["height"]))
+        frame=int(settings["start_frame"])
+        last=int(settings["end_frame"])
+        if not 0<=frame<int(details["frame_count"]) or last<frame:return
+        um=float(settings.get("um_per_px") or 0)
+        diameter=float(settings.get("probe_diameter_um") or 0)
+        if not np.isfinite([um,diameter]).all():return
+    except Exception:
+        st.caption("Saved selection unavailable. Check the sphere and outline before tracking.")
+        return
+    if request[1] is None and s.get("classic_au_result") is not None:
+        # An older loaded trace must not cover the new selection at the reference frame.
+        s["vs_mode"]=MENU_CELL
+        s["vs_cell"]=CELL_DETECT
+    sphere_set(*geo["probe52"],frame_no=frame)
+    s.update(vw_frame=frame,au_start=frame,au_end=min(last,int(details["frame_count"])-1),
+             sp_frame=frame,au_use_sphere=True,classic_cell_box=True,vs_show_sphere=True,vs_show_contour=True,
+             au_outline=geo["outline56"],au_outline_src="drawn",au_outline_pick=None,
+             _afm_outline_frame=frame,_afm_outline_video=(path,video_signature()),
+             _box56=(path,frame,geo["box56"]),_afm_box_scope=None)
+    for key in ("sp_edge","_sp_click","sp_centre_only"):s.pop(key,None)
+    if diameter>0:s["sp_um"]=diameter
+    if um>0 and not np.isclose(um,diameter/(2*geo["probe52"][2]),rtol=1e-7,atol=0):
+        s.update(au_scale_src="typed",au_um_typed=um,_au_scale_auto=False)
+    elif diameter>0:s.update(au_scale_src="sphere",_au_scale_auto=False)
+    st.caption(f"Saved sphere and cell outline restored at frame {frame}.")
+
+
 with tab_motion:
     section("Video — track the cell, or clip the recording")
     app_fragment(video_cell_loader)()
@@ -60532,57 +60587,6 @@ def geometry56(settings,w,h):
     a=np.deg2rad(angle)
     return dict(center=[x,y],axis=[float(np.cos(a)),float(np.sin(a))],length=length,width=width,
                 probe52=sphere.tolist(),corner56=radius/width,box56=box.tolist(),outline56=outline)
-
-
-def restore56(path,details):
-    s=st.session_state
-    if not s.get("_restore56") or rp is None:return
-    try:
-        source=rp.origin_for(path,s.get("_afm_video_origin"))
-    except Exception:return
-    request=s.pop("_restore56")
-    if source!=request[0]:return
-    try:
-        settings=request[1]
-        if settings is None:
-            items=db_items()
-            if items is None or "cell" not in items:return
-            mine=items[items["cell"].astype(str)==str(source["cell"])]
-            runs=sorted(classic_run_rows(mine,source),key=saved55,reverse=True)
-            matched=next((row for row in runs if cells_text(row.get("video_source_name"))==source["name"]
-                          and cells_text(row.get("video_source_folder"))==source["folder"]),None)
-            if not matched:return
-            import json
-            meta=json.loads(cells_item_file(cell_store(),source["cell"],"data",matched["item_id"],"settings.json"))
-            if meta.get("source")!=source:return
-            settings=meta["settings"]
-        if settings.get("box_params") is None:return
-        geo=geometry56(settings,int(details["width"]),int(details["height"]))
-        frame=int(settings["start_frame"])
-        last=int(settings["end_frame"])
-        if not 0<=frame<int(details["frame_count"]) or last<frame:return
-        um=float(settings.get("um_per_px") or 0)
-        diameter=float(settings.get("probe_diameter_um") or 0)
-        if not np.isfinite([um,diameter]).all():return
-    except Exception:
-        st.caption("Saved selection unavailable. Check the sphere and outline before tracking.")
-        return
-    if request[1] is None and s.get("classic_au_result") is not None:
-        # An older loaded trace must not cover the new selection at the reference frame.
-        s["vs_mode"]=MENU_CELL
-        s["vs_cell"]=CELL_DETECT
-    sphere_set(*geo["probe52"],frame_no=frame)
-    s.update(vw_frame=frame,au_start=frame,au_end=min(last,int(details["frame_count"])-1),
-             sp_frame=frame,au_use_sphere=True,classic_cell_box=True,vs_show_sphere=True,vs_show_contour=True,
-             au_outline=geo["outline56"],au_outline_src="drawn",au_outline_pick=None,
-             _afm_outline_frame=frame,_afm_outline_video=(path,video_signature()),
-             _box56=(path,frame,geo["box56"]),_afm_box_scope=None)
-    for key in ("sp_edge","_sp_click","sp_centre_only"):s.pop(key,None)
-    if diameter>0:s["sp_um"]=diameter
-    if um>0 and not np.isclose(um,diameter/(2*geo["probe52"][2]),rtol=1e-7,atol=0):
-        s.update(au_scale_src="typed",au_um_typed=um,_au_scale_auto=False)
-    elif diameter>0:s.update(au_scale_src="sphere",_au_scale_auto=False)
-    st.caption(f"Saved sphere and cell outline restored at frame {frame}.")
 
 
 def axes60_valid(values,box):
