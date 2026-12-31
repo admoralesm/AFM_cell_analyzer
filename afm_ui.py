@@ -65424,7 +65424,14 @@ FDB_CSS = """<style>
   z-index: 999990; width: auto !important;}
 .st-key-fdb_open button {border-radius: 999px; padding: 0.5rem 1.05rem;
   box-shadow: 0 3px 14px rgba(0, 0, 0, 0.25); font-weight: 600;}
-.st-key-fdb_open button [data-testid="stIconMaterial"] {color:#eb4765;font-size:1.6rem;}
+.st-key-activity58 {
+  position:fixed !important; right:1.1rem; bottom:8.1rem; z-index:999989;
+  box-sizing:border-box; width:min(29rem,calc(100vw - 2.2rem)) !important;
+  max-height:calc(100dvh - 13rem); overflow:auto; overscroll-behavior:contain;
+  background:var(--background-color,Canvas); color:var(--text-color,CanvasText);
+  padding:1rem; border-radius:1rem; box-shadow:0 6px 32px #10273330;
+}
+@media (max-height:510px){.st-key-activity58{bottom:1rem;max-height:90dvh;z-index:999991;}}
 .st-key-fdb_refresh_all {position: fixed; right: 1.1rem; bottom: 7.6rem;
   z-index: 999990; width: auto !important;}
 .st-key-fdb_refresh_all button {border-radius: 999px; padding: 0.4rem 0.8rem;
@@ -65785,17 +65792,6 @@ def fdb_small_part(cell, kind, icon, title):
                   on_click=app_open_tab, args=("🗂 Cells",))
 
 
-def fdb_dismissed():
-    """
-    The menu closed: the whole app run again. That brings the open tab up
-    to date (a cell chosen in the menu shows there too) and takes the menu
-    off the page: Streamlit keeps a dialog apart from the fragments, so
-    rerunning only the open tab (quicker) or the menu's button left it
-    there, closed, to open again by itself when another tab was opened.
-    """
-    st.rerun()
-
-
 _PULSE_END57=("Completed","Failed","Cancelled")
 
 
@@ -65945,31 +65941,23 @@ def suggestions57():
     st.caption("Local machine learning groups sections by their typical rate of change. These are visual checks only. No samples are removed and no data is sent to an AI service.")
 
 
-def hub57():
-    section=st.radio("Analysis tools",["Progress","Suggestions","Database"],horizontal=True,label_visibility="collapsed",key="pulse_section57")
-    if section=="Database":fdb_body()
-    elif section=="Suggestions":suggestions57()
-    elif hasattr(st,"fragment"):st.fragment(run_every=6)(progress57)()
-    else:progress57()
+def toggle58():
+    s=st.session_state
+    s["_heart58"]=not s.get("_heart58",False)
+    s["_section58"]="Progress"
+    if s.pop("_database58",False):
+        s["_switch58"]=True
 
 
-def fdb_dialog_maker():
-    """st.dialog for the menu (fdb_dismissed when it closes). None
-    without dialogs."""
-    maker = getattr(st, "dialog", None)
-    if maker is None:
-        return None
-    try:
-        return maker("Analysis activity", width="large",
-                     on_dismiss=fdb_dismissed)(hub57)
-    except TypeError:
-        return maker("Analysis activity", width="large")(hub57)
+def section58():
+    s=st.session_state
+    database=s.get("_section58")=="Database"
+    if database!=s.get("_database58",False):
+        s["_database58"]=database
+        s["_switch58"]=True
 
 
-FDB_DIALOG = fdb_dialog_maker()
-
-
-def fdb_button():
+def heart_label58():
     jobs=jobs57()
     focus=primary57(jobs)
     label="Activity"
@@ -65979,9 +65967,31 @@ def fdb_button():
         elif status in ("Processing","Processing frames") and total and done<total:
             label=f"{min(99,round(100*max(0,done)/total))}%"
         else:label={"Completed":"Done","Returning result":"Returning","Saving to cell":"Saving","Final calculations":"Finishing","Processing":"Processing"}.get(status,status)
-    if st.button(label,key="fdb_open",icon=":material/cardiology:",help="Video progress, suggestions and database"):
-        st.session_state.pop("pulse_section57",None)
-        FDB_DIALOG()
+    return label
+
+
+def fdb_button():
+    s=st.session_state
+    if s.pop("_switch58",False):st.rerun()
+    try:
+        label=heart_label58()
+    except Exception:
+        label="Activity"
+    st.button("💓 "+label,key="fdb_open",on_click=toggle58)
+    if not s.get("_heart58"):return
+    with st.container(key="activity58",border=True):
+        head,close=st.columns([3,1],vertical_alignment="center")
+        head.markdown("**Analysis activity**")
+        close.button("Close",key="close58",on_click=toggle58)
+        section=st.radio("Analysis tools",["Progress","Suggestions","Database"],horizontal=True,
+                         label_visibility="collapsed",key="_section58",on_change=section58)
+        try:
+            if section=="Database":fdb_body()
+            elif section=="Suggestions":suggestions57()
+            else:progress57()
+        except Exception:
+            st.warning("This section is temporarily unavailable. Close the panel or try again.")
+            st.button("Retry",key="retry58")
 
 
 def app_refresh_all():
@@ -65999,10 +66009,11 @@ def app_refresh_all():
     st.rerun()
 
 
-if FDB_DIALOG is not None:
-    st.markdown(FDB_CSS, unsafe_allow_html=True)
-    if hasattr(st,"fragment"):st.fragment(run_every=6)(fdb_button)()
-    else:fdb_button()
+st.markdown(FDB_CSS, unsafe_allow_html=True)
+if hasattr(st,"fragment"):
+    st.fragment(run_every=None if st.session_state.get("_database58") else 8)(fdb_button)()
+else:
+    fdb_button()
 
 
 # ------------------------------------------------ settings kept offstage --
