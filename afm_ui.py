@@ -17190,6 +17190,14 @@ def profile48_encode(raw):
     if not np.isfinite([width,length]).all() or center.shape!=(2,) or axis.shape!=(2,) or not (0<=center[0]<w and 0<=center[1]<h and min(length,width)>0):
         raise ValueError("Invalid cell coordinates")
     meta=dict(center=center.tolist(),axis=axis.tolist(),length=length,width=width,w=w,h=h)
+    if raw.get("um_per_px") is not None and np.isfinite(raw["um_per_px"]):
+        meta["scale52"]=float(raw["um_per_px"])
+    probe=raw.get("probe")
+    if isinstance(probe,dict):
+        try:
+            circle=[*map(float,probe["center"]),float(probe["radius"])]
+            if len(circle)==3 and np.isfinite(circle).all() and circle[2]>=2: meta["probe52"]=circle
+        except (KeyError,TypeError,ValueError): pass
     buf=io.BytesIO()
     Image.fromarray(frame).save(buf,format="PNG")
     return json.dumps(meta,allow_nan=False),buf.getvalue()
@@ -52297,6 +52305,26 @@ def fm24_trace(cell,entry,motion):
         signal_unit=""
         if k=="raw41":
             df,signal_unit=fm41_raw(store,cell,item)
+        elif k=="beats":
+            selection={}
+            try:
+                df=table("data.csv")
+            except Exception as exc:
+                if not isinstance(exc,FileNotFoundError) and not onedrive_store._missing(exc): raise
+                rec=store.load_item(cell,k,item) or {}
+                parts=rec.get("parts") or []
+                if not parts: raise
+                target=fm24_text(rec.get("file")) or fm24_text(r.get("file"))
+                matches=[p for p in parts if target and fm24_text(p.get("file"))==target]
+                if len(matches)!=1:
+                    raise ValueError("Select a single saved signal from this beat analysis.")
+                folder=fm24_text(matches[0].get("folder"))
+                if not folder or folder in (".","..") or any(c in folder for c in ("/",chr(92),"%")):
+                    raise ValueError("Invalid signal folder.")
+                df=table(folder+"/data.csv")
+                selection=matches[0].get("settings") or {}
+            if len(df.columns)>2 and not selection:
+                selection=(store.load_item(cell,k,item) or {}).get("settings") or {}
         elif k=="afm":
             rec=store.load_item(cell,k,item) or {}
             plots=rec.get("plots") or []
@@ -52312,17 +52340,23 @@ def fm24_trace(cell,entry,motion):
         if len(df.columns)<2:
             raise ValueError("This recording needs a time and force column.")
         tx,yc=df.columns[:2]
+        if k=="beats" and selection.get("x") in df and selection.get("y") in df:
+            tx,yc=selection["x"],selection["y"]
         if k=="force_motion" and not modern:
             rec=store.load_item(cell,k,item) or {}
             settings=rec.get("force_settings") or {}
             if settings.get("x") in df and settings.get("y") in df:
                 tx,yc=settings["x"],settings["y"]
-        factor=bta.seconds_per(bta.unit_of(tx))
+        import re
+        def unit52(name):
+            match=re.search(r"(?:\[|_)([a-zA-Zµμ]+)\]?$",str(name).strip())
+            return bta.unit_of(name) or (match.group(1) if match else "")
+        factor=bta.seconds_per(unit52(tx))
         if not factor and str(tx).lower() in ("time_s","t_s","time","s","time (s)"):
             factor=1.
         if not factor:
             raise ValueError("The first axis needs a time unit in seconds or milliseconds.")
-        unit=signal_unit or bta.unit_of(yc) or str(yc)
+        unit=(signal_unit or unit52(yc) or str(yc)).replace("μ","µ")
         polarity=1
     t=pd.to_numeric(df[tx],errors="coerce").to_numpy(float)*factor
     y=pd.to_numeric(df[yc],errors="coerce").to_numpy(float)
@@ -53829,9 +53863,10 @@ def fm47_select(cell,entries,forces,videos,original):
     return draft
 
 
-def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False,plot_slot=None):
+def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=False,plot_slot=None,save_slot52=None):
     import hashlib,json,uuid
     state=st.session_state
+    if save_slot52 is None: save_slot52=st.empty()
     if state.pop(prefix+"done",False):
         st.success("Timeline saved to this cell.")
     saved=saved.get("timeline25",{})
@@ -53872,7 +53907,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     middle30=st.empty() if profile else compression_slot
     if profile:
         with action33.container():
-            choose33,save33,open33=st.columns([1.2,1,1.3])
+            choose33,open33=st.columns([1.2,1.3])
         order=sorted(force_ids[:2],key=lambda k:(fm24_text(entries[k][1].get("file")),fm24_text(entries[k][1].get("saved_at"))))
         if saved.get("video") not in video_ids or any(saved.get(k) not in force_ids for k in ("first","last")):
             saved={}
@@ -53888,14 +53923,28 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
             st.warning("AFM 3 is unavailable. Select a replacement in Force & Motion.")
             open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,saved))
             return
-        try:
-            video=fm24_trace(cell,entries[v],True)
-            forces=[fm24_trace(cell,entries[k],False) for k in (first,last,third,fourth) if k]
-            if any(f[2]!=forces[0][2] for f in forces):
-                raise ValueError("Units")
-        except Exception:
-            st.info("Choose compatible recordings in the dropdowns below. AFM signals must share units." if overview else "Choose compatible recordings in Force & Motion.")
-            open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,{}))
+        forces=[]
+        for index52,k52 in enumerate((v,first,last,third,fourth)):
+            if not k52: continue
+            try:
+                trace52=fm24_trace(cell,entries[k52],index52==0)
+                if index52: forces.append(trace52)
+                else: video=trace52
+            except Exception as exc:
+                label52="AFM "+str(index52) if index52 else "Video 1"
+                reason52="Could not read the saved signal. Check OneDrive and retry."
+                if isinstance(exc,ValueError) and str(exc).startswith(("No length channel","No calibrated force","This recording needs","The first axis","No recognized force","Fewer than four","Select a single saved")):
+                    reason52=str(exc)
+                elif "429" in str(exc): reason52="OneDrive is busy. Retry after the cooldown."
+                elif isinstance(exc,FileNotFoundError) or "404" in str(exc): reason52="Saved signal file unavailable. Check the original analysis."
+                with chart.container():
+                    st.warning(label52+" · "+entries[k52][2]+" — "+reason52)
+                    st.button("Retry loading recordings",key=prefix+"retry52")
+                open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,saved))
+                return
+        if any(f[2]!=forces[0][2] for f in forces):
+            chart.warning("Different AFM units. "+", ".join(f"AFM {i+1} ({f[2]})" for i,f in enumerate(forces))+". Choose matching signals in Load plot files.")
+            open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,saved))
             return
         root=prefix+hashlib.sha256(str((v,first,last,third,fourth)).encode()).hexdigest()[:16]
         if overview:
@@ -54163,7 +54212,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
                 compression28=compression28[0],compressions42=compression28,portrait28=portrait28,peaks29=peaks29,visual30=visual30,drag31=drag31)
     if profile:
         open33.button("Open in Force & Motion",key=prefix+"open33",on_click=fm33_open,args=(cell,config))
-    if (save33 if profile else st).button("Save timeline to cell",disabled=not usable,key=prefix+"save"):
+    if save_slot52.button("Save timeline to cell",type="primary",disabled=not usable,key=prefix+"save"):
         record={"source":"AFM and video timeline","results":{"fm_overlay24":json.dumps(dict(timeline25=config))}}
         try:
             db_save_item("data",lambda *_:(record,{}),cell,"AFM and video timeline","",
@@ -54178,7 +54227,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     return config
 
 
-def fm24_panel(cell,rows,scope,overview=False):
+def fm24_panel(cell,rows,scope,overview=False,legacy52=False):
     import hashlib,json,uuid
     entries=fm24_list(rows)
     if scope=="tab" or any("raw41/" in str(row.get("fm_overlay24","")) for row in rows):
@@ -54194,6 +54243,8 @@ def fm24_panel(cell,rows,scope,overview=False):
     if not pairs and len(entries)-len(raw_ids)<2 and not (videos and len(forces+raw_ids)>=2):
         return
     prefix="overlay24_"+scope+"_"+str(cell)+"_"
+    if legacy52:
+        prefix+="legacy52_"+hashlib.sha256(str([r.get("fm_overlay24") for r in rows if fm24_text(r.get("fm_overlay24"))]).encode()).hexdigest()[:12]+"_"
     state=st.session_state
     saved={}
     timeline={}
@@ -54210,7 +54261,7 @@ def fm24_panel(cell,rows,scope,overview=False):
                     break
             except Exception:
                 continue
-    if len(forces+pairs+raw_ids)>=2 and videos+pairs:
+    if not legacy52 and len(forces+pairs+raw_ids)>=2 and videos+pairs:
         layout="Force & Motion timeline" if scope=="cell" else st.radio("Layout",["Force & Motion timeline","Other comparisons"],
                         horizontal=True,key=prefix+"layout25")
         if layout=="Force & Motion timeline":
@@ -60361,7 +60412,17 @@ def profile48_load(store,cell,row):
                 if str(source["cell"])!=str(cell) or source["sha256"]!=row.get("video_source_hash"):
                     raise ValueError("Reference belongs to another recording")
                 meta,image=profile48_encode(bundle["raw"])
-            cache[key]=(json.loads(meta),image)
+            geo=json.loads(meta)
+            if "probe52" not in geo or not cells_text(row.get("video_probe_diameter_um")):
+                try:
+                    settings=json.loads(cells_item_file(store,cell,"data",item,"settings.json"))["settings"]
+                    hint=np.asarray(settings.get("probe_hint"),float)
+                    if hint.shape==(3,) and np.isfinite(hint).all() and hint[2]>=2:
+                        geo.setdefault("probe52",hint.tolist())
+                    geo["diameter52"]=settings.get("probe_diameter_um")
+                    geo.setdefault("scale52",settings.get("um_per_px"))
+                except Exception: pass
+            cache[key]=(geo,image)
         except Exception:
             cache[key]=None
         while len(cache)>4: cache.pop(next(iter(cache)))
@@ -60536,9 +60597,9 @@ def sources48(entries,rows,overlays,cfg,files):
 
 
 
-AXES_HTML49='<!doctype html><meta charset="utf-8">\n<style>\n*{box-sizing:border-box} body{margin:0;font:14px system-ui;color:#223849} canvas{display:block;width:100%;aspect-ratio:1.15;border-radius:12px;touch-action:none;cursor:crosshair}\n.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0}button{border:1px solid #b6c8d7;background:white;color:#184364;padding:6px 10px;border-radius:8px;cursor:pointer;font:inherit}button:disabled{opacity:.55;cursor:default}\n#run{width:100%;background:#155c9f;color:white;font-weight:600;padding:10px}#msg{font-size:12px;line-height:1.45;margin:6px 0}\n#dims{display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap;padding:8px 0;font-weight:600}label{display:flex;gap:3px;align-items:center}\n@media(prefers-color-scheme:dark){body{color:#e4edf8}}\n</style>\n<canvas id="cv" width="920" height="800" aria-label="Adjust cell length, width and center"></canvas>\n<div id="dims"></div>\n<div class="row"><label for="tilt">Blue tilt</label><input id="tilt" type="range" style="flex:1;min-width:70px" min="-60" max="60" step=".5" value="0"><output id="deg">0°</output></div>\n<div class="row"><button id="square">Perpendicular</button><button id="align">Align box to blue</button></div>\n<div id="explain" style="font-size:12px"></div>\n<div class="row"><label><input type="checkbox" id="tri">Triangle</label><label><input type="checkbox" id="box" checked>Outline</label><button id="reset">Reset</button></div>\n<button id="run" disabled>Update measurements &amp; tracking</button>\n<div id="msg"></div>\n<script>\nconst $=id=>document.getElementById(id),cv=$(\'cv\'),c=cv.getContext(\'2d\'),img=new Image()\nconst send=(type,obj)=>parent.postMessage({isStreamlitMessage:true,type,...obj},\'*\')\nlet model,g,initial,p,drag=null,points=[],factor=1,off=[0,0],pending=false\nconst add=(a,b)=>[a[0]+b[0],a[1]+b[1]],mul=(a,t)=>[a[0]*t,a[1]*t],sub=(a,b)=>add(a,mul(b,-1)),len=a=>Math.hypot(...a)\nfunction handles([x,y,L,W,a,b=0]){\n let u=[Math.cos(a),Math.sin(a)],v=[-Math.sin(a+b)/Math.cos(b),Math.cos(a+b)/Math.cos(b)],center=[x,y]\n return [add(center,mul(u,-L/2)),add(center,mul(u,L/2)),add(center,mul(v,-W/2)),add(center,mul(v,W/2)),center]\n}\nfunction adjust(start,i,q){\n let h=handles(start),[x,y,L,W,a,b=0]=start\n if(i===4)return [q[0],q[1],L,W,a,b]\n if(i<2){\n  const pivot=h[1-i],delta=mul(sub(q,pivot),i?1:-1)\n  if(len(delta)<Math.max(16,W))return start\n  return [...mul(add(pivot,q),.5),len(delta),W,Math.atan2(delta[1],delta[0]),b]\n }\n let d=sub(q,[x,y]),w=2*Math.abs(-Math.sin(a)*d[0]+Math.cos(a)*d[1])\n const along=d[0]*Math.cos(a)+d[1]*Math.sin(a),normal=-d[0]*Math.sin(a)+d[1]*Math.cos(a)\n if(Math.abs(normal)<1)return start\n return [x,y,L,Math.max(6,Math.min(L,w)),a,Math.min(Math.PI/3,Math.max(-Math.PI/3,Math.atan(-along/normal)))]\n}\nfunction draw(){\n if(!p||!img.naturalWidth)return\n let [x,y,L,W,a]=p\n factor=920*model.zoom/g.w\n off=[460-factor*g.w*model.x/100,400-factor*g.h*model.y/100]\n let screen=q=>add(mul(q,factor),off)\n c.fillStyle=\'#192634\';c.fillRect(0,0,920,800);c.drawImage(img,...off,g.w*factor,g.h*factor)\n points=handles(p).map(screen)\n if($(\'box\').checked){\n  c.save();c.translate(...points[4]);c.rotate(a);c.strokeStyle=\'#72ffcd\';c.lineWidth=3;c.beginPath()\n  c.roundRect(-L*factor/2,-W*factor/2,L*factor,W*factor,W*factor*.25);c.stroke();c.restore()\n }\n if($(\'tri\').checked){\n  c.beginPath();c.moveTo(...points[0]);c.lineTo(...points[1]);c.lineTo(...points[2]);c.closePath()\n  c.fillStyle=\'#ffa73830\';c.fill();c.strokeStyle=\'#ff8624\';c.lineWidth=4;c.setLineDash([10,8]);c.stroke();c.setLineDash([])\n }\n for(const i of [0,2]){\n  c.beginPath();c.moveTo(...points[i]);c.lineTo(...points[i+1]);c.setLineDash([15,10])\n  c.strokeStyle=\'#17293d\';c.lineWidth=7;c.stroke();c.lineWidth=4;c.strokeStyle=i?\'#52eaff\':\'#ffe450\';c.stroke();c.setLineDash([])\n }\n points.forEach((q,i)=>{c.fillStyle=i===4?\'white\':i<2?\'#ffe450\':\'#52eaff\';c.beginPath();c.arc(...q,13,0,2*Math.PI);c.fill();c.strokeStyle=\'#132943\';c.lineWidth=4;c.stroke()})\n const unit=model.scale?\' µm\':\' px\',fmt=v=>(v*(model.scale||1)).toFixed(2)+unit\n $(\'dims\').textContent=\'Length \'+fmt(L)+\'   ·   Width \'+fmt(W)\n if(model.scale){\n  let max=230*model.scale/factor,b=10**Math.floor(Math.log10(max)),n=[5,2,1].find(z=>z*b<=max)*b\n  let w=n*factor/model.scale\n  c.fillStyle=\'#0b1927bc\';c.fillRect(16,687,Math.max(w+24,176),96);c.fillStyle=\'white\';c.font=\'bold 32px system-ui\';c.fillText(Number(n.toPrecision(3))+\' µm\',28,735);c.fillRect(28,754,w,8)\n }\n const tilt=p[5]||0\n $(\'tilt\').value=tilt*180/Math.PI\n $(\'deg\').textContent=(tilt*180/Math.PI).toFixed(1)+\'°\'\n $(\'explain\').textContent=Math.abs(tilt)>.0001?\'Blue span \'+fmt(W/Math.cos(tilt))+\' · Tracking uses perpendicular width. Align box to blue to rotate the tracking area.\':\'Blue is perpendicular to yellow.\'\n const changed=p.slice(0,5).some((v,i)=>Math.abs(v-initial[i])>1e-6)\n $(\'run\').disabled=pending||model.busy||!changed\n $(\'msg\').textContent=pending||model.busy?\'Tracking request in progress.\':changed?\'Preview only. The Mac worker saves a new run. Triangle is a visual guide.\':\'Drag yellow ends to resize or rotate, blue ends for width, white to move.\'\n}\nfunction pos(e){let r=cv.getBoundingClientRect();return [(e.clientX-r.left)*920/r.width,(e.clientY-r.top)*800/r.height]}\ncv.onpointerdown=e=>{\n if(!points.length||pending||model.busy)return\n const q=pos(e),ds=points.map(h=>len(sub(h,q))),i=ds.indexOf(Math.min(...ds))\n if(ds[i]>Math.max(25,16*920/cv.clientWidth))return\n drag={i,from:p.slice(),offset:sub(points[i],q)};cv.setPointerCapture(e.pointerId)\n}\ncv.onpointermove=e=>{if(drag){p=adjust(drag.from,drag.i,mul(sub(add(pos(e),drag.offset),off),1/factor));draw()}}\ncv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>drag=null\n$(\'tilt\').oninput=()=>{if(p){p[5]=Number($(\'tilt\').value)*Math.PI/180;draw()}}\n$(\'square\').onclick=()=>{if(p){p[5]=0;draw()}}\n$(\'align\').onclick=()=>{if(p){\n const width=p[3]/Math.cos(p[5])\n if(width>p[2]){$(\'msg\').textContent=\'Shorten the blue span first.\';return}\n p[3]=width;p[4]+=p[5];p[5]=0;draw()\n}}\n$(\'reset\').onclick=()=>{p=initial.slice();draw()}\n$(\'tri\').onchange=$(\'box\').onchange=draw\n$(\'run\').onclick=()=>{\n if($(\'run\').disabled)return\n pending=true;draw()\n const [x,y,L,W,a]=p\n send(\'streamlit:setComponentValue\',{value:{nonce:Date.now()+\'-\'+Math.random(),box:[x,y,L,W,(a*180/Math.PI+360)%180,W*.25]},dataType:\'json\'})\n}\nimg.onload=draw\nwindow.addEventListener(\'message\',e=>{\n if(e.source!==parent||e.data.type!==\'streamlit:render\')return\n const m=e.data.args.model\n if(!model||model.run!==m.run){\n  g=m.geometry;initial=[...g.center,g.length,g.width,Math.atan2(...g.axis.slice().reverse()),0];p=initial.slice();points=[];img.src=m.src\n }\n model=m;pending=false;draw()\n})\nnew ResizeObserver(()=>send(\'streamlit:setFrameHeight\',{height:document.body.offsetHeight+10})).observe(document.body)\nsend(\'streamlit:componentReady\',{apiVersion:1})\n</script>\n'
+AXES_HTML49='<!doctype html><meta charset="utf-8">\n<style>\n*{box-sizing:border-box} body{margin:0;font:14px system-ui;color:#223849} canvas{display:block;width:100%;aspect-ratio:1.15;border-radius:12px;touch-action:none;cursor:crosshair}\n.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0}button{border:1px solid #b6c8d7;background:white;color:#184364;padding:6px 10px;border-radius:8px;cursor:pointer;font:inherit}button:disabled{opacity:.55;cursor:default}\n#run{width:100%;background:#155c9f;color:white;font-weight:600;padding:10px}#msg{font-size:12px;line-height:1.45;margin:6px 0}\n#dims{display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap;padding:8px 0;font-weight:600}label{display:flex;gap:3px;align-items:center}\n@media(prefers-color-scheme:dark){body{color:#e4edf8}}\n</style>\n<canvas id="cv" width="920" height="800" aria-label="Adjust cell length, width and center"></canvas>\n<div id="dims"></div>\n<div id="readout" style="font-weight:600"></div>\n<div class="row"><button id="place">Place sphere</button><button id="fit">Fit both</button><button id="view">My zoom</button></div>\n<div style="font-size:12px">Drag the pink center to move the sphere and its rim to resize. Match the bead edge, excluding the halo.</div>\n<div class="row"><label>Known Ø (µm) <input id="diam" type="number" min="0" step="any" style="width:76px;font:inherit"></label><label><input id="cal" type="checkbox">Use sphere for scale</label></div>\n<div id="scaleinfo"></div>\n<label class="row"><input type="checkbox" id="confirm">Sphere and green cell outline verified</label>\n<div class="row"><label for="tilt">Blue tilt</label><input id="tilt" type="range" style="flex:1;min-width:70px" min="-60" max="60" step=".5" value="0"><output id="deg">0°</output></div>\n<div class="row"><button id="square">Perpendicular</button><button id="align">Align box to blue</button></div>\n<div id="explain" style="font-size:12px"></div>\n<div class="row"><label><input type="checkbox" id="tri">Triangle</label><label><input type="checkbox" id="box" checked>Outline</label><button id="reset">Reset</button></div>\n<button id="run" disabled>Update optical tracking</button>\n<div id="msg"></div>\n<script>\nconst $=id=>document.getElementById(id),cv=$(\'cv\'),c=cv.getContext(\'2d\'),img=new Image()\nconst send=(type,obj)=>parent.postMessage({isStreamlitMessage:true,type,...obj},\'*\')\nlet model,g,initial,p,drag=null,points=[],factor=1,off=[0,0],pending=false\nconst add=(a,b)=>[a[0]+b[0],a[1]+b[1]],mul=(a,t)=>[a[0]*t,a[1]*t],sub=(a,b)=>add(a,mul(b,-1)),len=a=>Math.hypot(...a)\nfunction handles([x,y,L,W,a,b=0]){\n let u=[Math.cos(a),Math.sin(a)],v=[-Math.sin(a+b)/Math.cos(b),Math.cos(a+b)/Math.cos(b)],center=[x,y]\n return [add(center,mul(u,-L/2)),add(center,mul(u,L/2)),add(center,mul(v,-W/2)),add(center,mul(v,W/2)),center]\n}\nfunction adjust(start,i,q){\n let h=handles(start),[x,y,L,W,a,b=0]=start\n if(i===4)return [q[0],q[1],L,W,a,b]\n if(i<2){\n  const pivot=h[1-i],delta=mul(sub(q,pivot),i?1:-1)\n  if(len(delta)<Math.max(16,W))return start\n  return [...mul(add(pivot,q),.5),len(delta),W,Math.atan2(delta[1],delta[0]),b]\n }\n let d=sub(q,[x,y]),w=2*Math.abs(-Math.sin(a)*d[0]+Math.cos(a)*d[1])\n const along=d[0]*Math.cos(a)+d[1]*Math.sin(a),normal=-d[0]*Math.sin(a)+d[1]*Math.cos(a)\n if(Math.abs(normal)<1)return start\n return [x,y,L,Math.max(6,Math.min(L,w)),a,Math.min(Math.PI/3,Math.max(-Math.PI/3,Math.atan(-along/normal)))]\n}\nlet ring,seed,fit=true,place=false\nfunction reset52(){\n ring=seed.slice();place=false;fit=true;drag=null\n $(\'cal\').checked=!model.scale;$(\'diam\').value=model.diameter||\'\';$(\'confirm\').checked=false\n}\nfunction change52(){ $(\'confirm\').checked=false;draw() }\nfunction draw(){\n if(!p||!img.naturalWidth)return\n let [x,y,L,W,a]=p\n factor=920*model.zoom/g.w\n off=[460-factor*g.w*model.x/100,400-factor*g.h*model.y/100]\n if(fit&&!drag){\n  const [a,b,r]=ring, bounds=handles(p).concat([[a-r,b-r],[a+r,b+r]])\n  let xs=bounds.map(t=>t[0]),ys=bounds.map(t=>t[1])\n  let l=Math.min(...xs),t=Math.min(...ys),u=Math.max(...xs),d=Math.max(...ys)\n  factor=Math.min(factor,800/(u-l),605/(d-t))\n  off=[460-factor*(l+u)/2,350-factor*(t+d)/2]\n }\n let screen=q=>add(mul(q,factor),off)\n c.fillStyle=\'#192634\';c.fillRect(0,0,920,800);c.drawImage(img,...off,g.w*factor,g.h*factor)\n points=handles(p).map(screen)\n if($(\'box\').checked){\n  c.save();c.translate(...points[4]);c.rotate(a);c.strokeStyle=\'#72ffcd\';c.lineWidth=3;c.beginPath()\n  c.roundRect(-L*factor/2,-W*factor/2,L*factor,W*factor,W*factor*.25);c.stroke();c.restore()\n }\n if($(\'tri\').checked){\n  c.beginPath();c.moveTo(...points[0]);c.lineTo(...points[1]);c.lineTo(...points[2]);c.closePath()\n  c.fillStyle=\'#ffa73830\';c.fill();c.strokeStyle=\'#ff8624\';c.lineWidth=4;c.setLineDash([10,8]);c.stroke();c.setLineDash([])\n }\n for(const i of [0,2]){\n  c.beginPath();c.moveTo(...points[i]);c.lineTo(...points[i+1]);c.setLineDash([15,10])\n  c.strokeStyle=\'#17293d\';c.lineWidth=7;c.stroke();c.lineWidth=4;c.strokeStyle=i?\'#52eaff\':\'#ffe450\';c.stroke();c.setLineDash([])\n }\n points.forEach((q,i)=>{c.fillStyle=i===4?\'white\':i<2?\'#ffe450\':\'#52eaff\';c.beginPath();c.arc(...q,13,0,2*Math.PI);c.fill();c.strokeStyle=\'#132943\';c.lineWidth=4;c.stroke()})\n const [sx,sy,sr]=ring,center=screen(ring),radius=sr*factor\n points.push(center,add(center,[0,-radius]))\n c.beginPath();c.arc(...center,radius,0,Math.PI*2)\n c.strokeStyle=\'#321029\';c.lineWidth=8;c.stroke();c.strokeStyle=\'#ff79b4\';c.lineWidth=5;c.stroke()\n for(let q of points.slice(5)){\n  c.beginPath();c.arc(...q,13,0,Math.PI*2);c.fillStyle=\'#ff79b4\';c.fill();c.strokeStyle=\'#321029\';c.lineWidth=4;c.stroke()\n }\n const D=Number($(\'diam\').value),recal=$(\'cal\').checked\n const scale=recal?(D>0&&Number.isFinite(D)?D/(2*sr):0):model.scale\n $(\'readout\').textContent=\'Sphere Ø \'+(2*sr).toFixed(1)+\' px\'+(scale?\' · \'+(2*sr*scale).toFixed(2)+\' µm\':\'\')\n $(\'scaleinfo\').textContent=scale?(recal?\'Sphere scale \':\'Saved scale \')+scale.toPrecision(5)+\' µm/px\'+(!recal&&D>0&&Math.abs(2*sr*scale/D-1)>.05?\' · Check diameter difference over 5%\':\'\'):\'Enter the known sphere diameter and enable sphere scale.\'\n const unit=scale?\' µm\':\' px\',fmt=v=>(v*(scale||1)).toFixed(2)+unit\n $(\'dims\').textContent=\'Length \'+fmt(L)+\'   ·   Width \'+fmt(W)\n if(scale){\n  let max=230*scale/factor,b=10**Math.floor(Math.log10(max)),n=[5,2,1].find(z=>z*b<=max)*b\n  let w=n*factor/scale\n  c.fillStyle=\'#0b1927bc\';c.fillRect(16,687,Math.max(w+24,176),96);c.fillStyle=\'white\';c.font=\'bold 32px system-ui\';c.fillText(Number(n.toPrecision(3))+\' µm\',28,735);c.fillRect(28,754,w,8)\n }\n const tilt=p[5]||0\n $(\'tilt\').value=tilt*180/Math.PI\n $(\'deg\').textContent=(tilt*180/Math.PI).toFixed(1)+\'°\'\n $(\'explain\').textContent=Math.abs(tilt)>.0001?\'Blue span \'+fmt(W/Math.cos(tilt))+\' · Tracking uses perpendicular width. Align box to blue to rotate the tracking area.\':\'Blue is perpendicular to yellow.\'\n const inside=sx>=sr&&sy>=sr&&sx+sr<=g.w-1&&sy+sr<=g.h-1&&sr>=2\n const visible=center[0]>=radius&&center[0]+radius<=920&&center[1]>=radius&&center[1]+radius<=800&&points.slice(0,5).every(([x,y])=>x>=0&&y>=0&&x<=920&&y<=800)\n const why=pending||model.busy?\'Tracking request in progress.\':place?\'Click the sphere center on the image.\':!inside?\'Keep the full sphere inside the recording.\':!visible?\'Click Fit both to check the sphere and cell.\':!scale?\'Set a scale first.\':!$(\'box\').checked?\'Show the outline before updating.\':!$(\'confirm\').checked?(g.probe52?\'Check the circle and outline, then confirm.\':\'Estimated circle. Position it on the bead and confirm.\'):\'A new run will use the pink sphere and green outline.\'\n $(\'run\').disabled=!!(pending||model.busy||place||!inside||!visible||!scale||!$(\'box\').checked||!$(\'confirm\').checked)\n $(\'msg\').textContent=why\n}\nfunction pos(e){let r=cv.getBoundingClientRect();return [(e.clientX-r.left)*920/r.width,(e.clientY-r.top)*800/r.height]}\ncv.onpointerdown=e=>{\n if(!points.length||pending||model.busy)return\n const q=pos(e),ds=points.map(h=>len(sub(h,q))),i=ds.indexOf(Math.min(...ds))\n if(place){ring=[...mul(sub(q,off),1/factor),ring[2]];place=false;fit=false;change52();return}\n if(i>=5&&ds[i]<=30||ds[i]>30&&Math.abs(ds[5]-ring[2]*factor)<24){\n  fit=false;drag={sphere:true,move:ds[5]<ring[2]*factor*.55,start:ring.slice(),q};cv.setPointerCapture(e.pointerId);return\n }\n if(i>=5)return\n if(ds[i]>Math.max(25,16*920/cv.clientWidth))return\n fit=false;drag={i,from:p.slice(),offset:sub(points[i],q)};cv.setPointerCapture(e.pointerId)\n}\ncv.onpointermove=e=>{if(drag){\n if(drag.sphere){\n  const q=pos(e),b=drag.start\n  ring=drag.move?[...add(b,mul(sub(q,drag.q),1/factor)),b[2]]:[b[0],b[1],Math.max(2,len(sub(q,points[5]))/factor)]\n  change52();return\n }\n p=adjust(drag.from,drag.i,mul(sub(add(pos(e),drag.offset),off),1/factor));change52()}}\ncv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>drag=null\n$(\'tilt\').oninput=()=>{if(p){p[5]=Number($(\'tilt\').value)*Math.PI/180;change52()}}\n$(\'square\').onclick=()=>{if(p){p[5]=0;change52()}}\n$(\'align\').onclick=()=>{if(p){\n const width=p[3]/Math.cos(p[5])\n if(width>p[2]){$(\'msg\').textContent=\'Shorten the blue span first.\';return}\n p[3]=width;p[4]+=p[5];p[5]=0;change52()\n}}\n$(\'reset\').onclick=()=>{p=initial.slice();reset52();draw()}\n$(\'box\').onchange=$(\'cal\').onchange=$(\'diam\').oninput=change52\n$(\'confirm\').onchange=$(\'tri\').onchange=draw\n$(\'fit\').onclick=()=>{fit=true;place=false;draw()}\n$(\'view\').onclick=()=>{fit=false;place=false;draw()}\n$(\'place\').onclick=()=>{fit=false;place=true;change52()}\n$(\'run\').onclick=()=>{\n if($(\'run\').disabled)return\n pending=true;draw()\n const [x,y,L,W,a]=p\n send(\'streamlit:setComponentValue\',{value:{verified:true,probe:ring,diameter:$(\'cal\').checked?Number($(\'diam\').value):null,nonce:Date.now()+\'-\'+Math.random(),box:[x,y,L,W,(a*180/Math.PI+360)%180,W*.25]},dataType:\'json\'})\n}\nimg.onload=draw\nwindow.addEventListener(\'message\',e=>{\n if(e.source!==parent||e.data.type!==\'streamlit:render\')return\n const m=e.data.args.model\n if(!model||model.run!==m.run){\n  model=m;g=m.geometry\n  let r=Math.max(2,Math.min(g.w/4,g.h/4,m.scale&&m.diameter?m.diameter/(2*m.scale):g.length/6))\n  seed=g.probe52||[Math.min(g.w-r-1,Math.max(r,g.center[0]-2*r)),Math.min(g.h-r-1,Math.max(r,g.center[1])),r]\n  reset52();initial=[...g.center,g.length,g.width,Math.atan2(...g.axis.slice().reverse()),0];p=initial.slice();points=[];img.src=m.src\n }\n if(model && (model.zoom!==m.zoom||model.x!==m.x||model.y!==m.y))fit=false;model=m;pending=false;draw()\n})\nnew ResizeObserver(()=>send(\'streamlit:setFrameHeight\',{height:document.body.offsetHeight+10})).observe(document.body)\nsend(\'streamlit:componentReady\',{apiVersion:1})\n</script>\n'
 
-def axis49_submit(cell,row,geo,coords):
+def axis49_submit(cell,row,geo,coords,probe,diameter=None):
     import json
     from paired_tracking import rounded_box
     if not afm_cell_tracking_relay_ready():
@@ -60562,6 +60623,22 @@ def axis49_submit(cell,row,geo,coords):
     settings={k:old.get(k) for k in ("start_frame","end_frame","um_per_px","probe_diameter_um","probe_hint")}
     if settings["start_frame"] is None or settings["end_frame"] is None:
         raise ValueError("The saved frame range is missing. Open the recording in Video.")
+    circle=np.asarray(probe,float)
+    if circle.shape!=(3,) or not np.isfinite(circle).all():
+        raise ValueError("Select a valid sphere.")
+    cx,cy,r=circle
+    if not 2<=r<=min(cx,cy,geo["w"]-1-cx,geo["h"]-1-cy):
+        raise ValueError("Fit the circle inside the original video.")
+    settings["probe_hint"]=circle.tolist()
+    if diameter is not None:
+        diameter=float(diameter)
+        if not np.isfinite(diameter) or diameter<=0: raise ValueError("Check the sphere diameter.")
+        settings["probe_diameter_um"]=diameter
+        settings["um_per_px"]=float(diameter/(2*r))
+    else:
+        settings["um_per_px"]=float(geo.get("saved_scale52") or 0)
+    if not np.isfinite(settings["um_per_px"]) or settings["um_per_px"]<=0:
+        raise ValueError("Verify the optical scale first.")
     settings.update(cell_outline=outline,box_params=box.tolist(),hint_xy=box[:2].tolist(),
                     adaptive_tracking=True,standard_tracking=True)
     job=rp.Relay(store).submit("classic_automatic",source,settings,source["name"],None,
@@ -60580,7 +60657,8 @@ def axis49_accept(widget,cell,row,geo):
     try:
         if s.get("db_cell")!=cell: raise ValueError("Reopen the cell before editing.")
         if s.get("_axis49job_"+cell): raise ValueError("Wait for this cell's previous tracking run.")
-        job=axis49_submit(cell,row,geo,event["box"])
+        if event.get("verified") is not True: raise ValueError("Verify the sphere and cell outline first.")
+        job=axis49_submit(cell,row,geo,event["box"],event.get("probe"),event.get("diameter"))
         s["_axis49job_"+cell]=(job,str(row["item_id"]))
         s.pop(widget+"_err",None)
     except (ValueError,RuntimeError) as exc:
@@ -60664,7 +60742,11 @@ def axis49_editor(cell,row,profile,key,zoom,x,y):
     geo,body=profile
     widget="edit49"+key
     scale=pd.to_numeric(row.get("video_scale_um_per_px"),errors="coerce")
-    model=dict(run=widget,geometry=geo,src="data:image/png;base64,"+base64.b64encode(body).decode("ascii"),
+    if not (np.isfinite(scale) and scale>0): scale=pd.to_numeric(geo.get("scale52"),errors="coerce")
+    diameter=pd.to_numeric(row.get("video_probe_diameter_um"),errors="coerce")
+    if not (np.isfinite(diameter) and diameter>0): diameter=pd.to_numeric(geo.get("diameter52"),errors="coerce")
+    geo=dict(geo,saved_scale52=float(scale) if np.isfinite(scale) and scale>0 else 0.)
+    model=dict(run=widget,geometry=geo,diameter=float(diameter) if np.isfinite(diameter) and diameter>0 else 0.,src="data:image/png;base64,"+base64.b64encode(body).decode("ascii"),
                zoom=zoom,x=x,y=y,scale=float(scale) if np.isfinite(scale) and scale>0 else 0.,
                busy=bool(s.get("_axis49job_"+cell)))
     register(AXES_HTML49)(key=widget,model=model,default=None,
@@ -60766,7 +60848,7 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
             if profile and guides:
                 try:
                     axis49_editor(cell,target,profile,key,zoom,x,y)
-                    st.caption(name+" · Reference geometry · Uses saved calibration")
+                    st.caption(name+" · Reference geometry · Preview before updating")
                 except (RuntimeError,ImportError,AttributeError,OSError):
                     st.image(profile48_render(profile,zoom,x,y,guides),**STRETCH)
                     st.caption("Axis editing unavailable. Check afm_drag_component.py.")
@@ -61043,7 +61125,24 @@ def raw_panel51(cell,files,pics,entries,roles,selectable):
 
 
 def overview45(store,cell,mine,files,rows,overlays,details):
-    cfg,roles,entries=timeline45(rows,overlays)
+    import json,hashlib
+    choices52=[]
+    for record52 in sorted(overlays,key=lambda r:cells_text(r.get("saved_at")),reverse=True):
+        try:
+            doc52=json.loads(record52.get("fm_overlay24") or "{}")
+            if isinstance(doc52,dict) and (doc52.get("timeline25") or doc52.get("runs")):
+                choices52.append((record52,bool(doc52.get("timeline25"))))
+        except (ValueError,TypeError): pass
+    index52=0
+    if len(choices52)>1:
+        version52=hashlib.sha256(str([(r.get("item_id"),r.get("saved_at")) for r,_ in choices52]).encode()).hexdigest()[:12]
+        index52=st.selectbox("Saved graphs",range(len(choices52)),format_func=lambda i:
+            str(i+1)+" · "+("Timeline" if choices52[i][1] else "Comparison")+" · "+cells_text(choices52[i][0].get("saved_at"))[:19]+" · "+cells_text(choices52[i][0].get("name")),
+            key="graph52"+str(cell)+version52)
+    selected52=[choices52[index52][0]] if choices52 else []
+    legacy52=bool(choices52 and not choices52[index52][1])
+    cfg,roles,entries=timeline45(rows,selected52)
+    if legacy52: cfg,roles={},{}
     if st.session_state.get("_axis49result_"+cell):
         cfg=axis49_result(cell,entries,cfg)
     try:
@@ -61062,11 +61161,13 @@ def overview45(store,cell,mine,files,rows,overlays,details):
         fm41_sources(cell,entries,"cell")
         forces.extend(k for k,e in entries.items() if e[0]=="raw41")
     raw_slot51=None
-    full=bool(videos and len(forces)>=2)
+    full=bool(not legacy52 and videos and len(forces)>=2)
     if full:
         with analysis_col:
+            save_slot52=st.empty()
             plot_slot=st.empty()
-            cfg=fm47_select(cell,entries,forces,videos,cfg)
+            with st.expander("Load plot files · AFM, video and compression",expanded=False):
+                cfg=fm47_select(cell,entries,forces,videos,cfg)
             raw_slot51=st.container()
         full=bool(cfg.get("first") and cfg.get("last") and cfg.get("video"))
         if full and (cfg["video"] not in videos or any(cfg[k] not in forces for k in ("first","last"))):
@@ -61078,13 +61179,13 @@ def overview45(store,cell,mine,files,rows,overlays,details):
         if name: roles.setdefault(name,[]).append("Cell image")
     with analysis_col:
         if full:
-            current=fm25_panel(cell,entries,forces,videos,{"timeline25":cfg},"timeline25_overlay24_cell_"+str(cell)+"_","cell",True,plot_slot=plot_slot)
+            current=fm25_panel(cell,entries,forces,videos,{"timeline25":cfg},"timeline25_overlay24_cell_"+str(cell)+"_","cell",True,plot_slot=plot_slot,save_slot52=save_slot52)
             if current:
                 cfg=current
                 roles=roles47(current,entries)
                 if name: roles.setdefault(name,[]).append("Cell image")
         elif (saved_count+len(videos)-len(pairs)>=2 or pairs) and not cfg:
-            fm24_panel(cell,rows+overlays,"cell",overview=True)
+            fm24_panel(cell,rows+selected52,"cell",overview=True,legacy52=True)
         else:
             st.caption("Add a video analysis and force recordings to compare them here.")
         if not full:
@@ -61092,7 +61193,22 @@ def overview45(store,cell,mine,files,rows,overlays,details):
     if raw_slot51 is None:
         raw_slot51=analysis_col.container()
     with raw_slot51:
-        raw_panel51(cell,files,pics,entries,roles,bool(videos and len(forces)>=2))
+        with st.expander("Load and analyze raw files",expanded=False):
+            raw_panel51(cell,files,pics,entries,roles,bool(videos and len(forces)>=2))
+        known={f["name"].casefold() for f in list(files)+list(pics)}
+        catalog=list(files)
+        for record in rows:
+            for field in ("file","video_source_name"):
+                filename=cells_text(record.get(field)).replace(chr(92),"/").split("/")[-1]
+                if filename and filename.casefold() not in known:
+                    known.add(filename.casefold())
+                    catalog.append({"name":filename})
+        table,_,_=inventory45(cell,mine,catalog,pics,rows,details,roles)
+        analyzed=[r for r in table if r["Analyzed"]=="Yes"]
+        st.markdown(f"**Analyzed files · {len(analyzed)}**")
+        if analyzed:
+            columns=["File name","Defl InvOLS (nm/V)","Saved InvOLS (nm/V)","Points/line","Lines","Scan rate (Hz)","Setpoint","File detail"]
+            st.dataframe(pd.DataFrame(analyzed).reindex(columns=columns),hide_index=True,**STRETCH)
     with sources_slot:
         sources48(entries,rows,overlays,cfg,files)
     st.divider()
