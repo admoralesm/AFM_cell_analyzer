@@ -7,20 +7,6 @@ font = "sans serif"
 
 [client]
 showErrorDetails = true
-maxMessageSize = 200
-
-[runner]
-# Keep this. app.py is 56,000 lines, and Streamlit's "magic" re-parses
-# and rewrites the whole file's syntax tree on every rerun so that a
-# bare expression on a line by itself gets displayed. Measured on this
-# app it was 6.9 s of a 7.7 s rerun under a profiler: four fifths of
-# every interaction spent parsing the file rather than doing anything.
-# Off, a rerun goes from 2.64 s to 0.61 s, start-up from 4.0 s to 1.7 s,
-# and about 70 MB is saved.
-#
-# Nothing here relies on magic: every output goes through an explicit
-# st.* call, and the whole file was checked for bare expressions.
-magicEnabled = false
 
 [logger]
 level = "info"
