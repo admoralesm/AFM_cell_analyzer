@@ -60304,7 +60304,7 @@ def undo45():
 
 def review_bar45():
     s=st.session_state
-    back,undo,space,prev,where,nxt=st.columns([1,1,3,0.7,1,0.7],vertical_alignment="center")
+    back,undo,space=st.columns([1,1,5.8],vertical_alignment="center")
     back.button("← Back",key="back45",on_click=afm_go_back,**STRETCH)
     if undo.button("↶ Undo",key="undo45",help="Restore list filters or review saved card changes.",**STRETCH):
         s["_showundo45"]=not s.get("_showundo45")
@@ -60316,21 +60316,37 @@ def review_bar45():
             st.caption("Undo covers list settings and recorded card changes only. Files and analysis results stay in place.")
     if s.get("cells_mode")!=CELLS_MODES[1]:
         return
+    space.button("All cells",key="return45",on_click=lambda:s.update(cells_mode=CELLS_MODES[0]))
+
+
+def cell_heading53(cell, title):
     known=list(map(str,db_cells()))
     valid=set(known)
-    order=[c for c in s.get("_order45",known) if c in valid]
-    cell=str(s.get("db_cell") or "")
-    space.button("All cells",key="return45",on_click=lambda:s.update(cells_mode=CELLS_MODES[0]))
+    order=[c for c in st.session_state.get("_order45",known) if c in valid]
     if cell not in order:
-        where.caption("Outside list" if cell else "Select a cell")
+        st.subheader(title)
+        st.caption("Outside list")
         return
     i=order.index(cell)
-    where.markdown(f"**{i+1} / {len(order)}**")
-    for col,step,label,title in ((prev,-1,"←","Previous cell"),(nxt,1,"→","Next cell")):
+    def step_button(target,step,label,help_text):
         j=i+step
         ok=0<=j<len(order)
-        col.button(label,key="step45"+str(step),help=title,disabled=not ok,on_click=cells_open_card,
-                   args=(order[j] if ok else cell,),**STRETCH)
+        target.button(label,key="step45"+str(step),help=help_text,disabled=not ok,
+                      on_click=cells_open_card,args=(order[j] if ok else cell,))
+    count=f"**{i+1} / {len(order)}**"
+    if tuple(map(int,st.__version__.split(".")[:2])) >= (1,69):
+        with st.container(horizontal=True,vertical_alignment="center",gap="small"):
+            st.subheader(title,width="content")
+            with st.container(horizontal=True,width="content",vertical_alignment="center",gap="small"):
+                step_button(st,-1,"←","Previous cell")
+                st.markdown(count,width="content")
+                step_button(st,1,"→","Next cell")
+    else:
+        name,prev,where,nxt,_=st.columns([3,1,1.5,1,3],vertical_alignment="center")
+        name.subheader(title)
+        step_button(prev,-1,"←","Previous cell")
+        where.markdown(count)
+        step_button(nxt,1,"→","Next cell")
 
 
 def origin45(row):
@@ -61253,7 +61269,8 @@ def cells_one(store, items):
     card = db_card(cell)
     named = str(card.get("name") or "").strip()
     heading, edit = st.columns([4, 1], vertical_alignment="center")
-    heading.subheader(named or cell)
+    with heading:
+        cell_heading53(cell,named or cell)
     heading.caption(f"Cell ID: {cell}")
     if is_admin():
         edit_key = f"_afm_edit_header_{cell}"
