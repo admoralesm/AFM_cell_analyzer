@@ -65591,17 +65591,20 @@ with tab_pub:
 # cell. The same database as 🗂 Cells and the 🗄 boxes; keys fdb_*.
 
 FDB_CSS = """<style>
-.st-key-fdb_open {position: fixed; right: 1.1rem; bottom: 4.4rem;
+/* The refresh and the heart ride in one fixed dock rather than being
+   placed separately. Separately, the refresh had to be given a corner of
+   its own, and the bottom right corner is already spoken for: the host's
+   own Manage app control sits there, and on a short window the activity
+   panel drops to 1rem and covers it too, so the button went missing
+   exactly when the window was resized. In the dock the two cannot be
+   separated: whatever reaches one reaches both. */
+.st-key-fdb_dock {position: fixed; right: 1.1rem; bottom: 4.4rem;
   z-index: 999990; width: auto !important;}
-.st-key-fdb_open button {border-radius: 999px; padding: 0.5rem 1.05rem;
-  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.25); font-weight: 600;}
-/* Sits in the corner under the heart, so the activity panel, which opens
-   upward from 8.1rem, never covers it. Below the panel's z-index, so on a
-   short screen the panel wins rather than overlapping it. */
-.st-key-fdb_reload {position: fixed; right: 1.1rem; bottom: 1.1rem;
-  z-index: 999988; width: auto !important;}
-.st-key-fdb_reload button {border-radius: 999px; padding: 0.5rem 0.8rem;
-  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.25); font-weight: 600;}
+.st-key-fdb_dock button {border-radius: 999px; font-weight: 600;
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.25);}
+.st-key-fdb_open, .st-key-fdb_reload {width: auto !important;}
+.st-key-fdb_open button {padding: 0.5rem 1.05rem;}
+.st-key-fdb_reload button {padding: 0.5rem 0.8rem;}
 .st-key-activity58 {
   position:fixed !important; right:1.1rem; bottom:8.1rem; z-index:999989;
   box-sizing:border-box; width:min(29rem,calc(100vw - 2.2rem)) !important;
@@ -65610,10 +65613,6 @@ FDB_CSS = """<style>
   padding:1rem; border-radius:1rem; box-shadow:0 6px 32px #10273330;
 }
 @media (max-height:510px){.st-key-activity58{bottom:1rem;max-height:90dvh;z-index:999991;}}
-.st-key-fdb_refresh_all {position: fixed; right: 1.1rem; bottom: 7.6rem;
-  z-index: 999990; width: auto !important;}
-.st-key-fdb_refresh_all button {border-radius: 999px; padding: 0.4rem 0.8rem;
-  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.2);}
 </style>"""
 
 
@@ -66155,9 +66154,11 @@ def fdb_button():
         label=heart_label58()
     except Exception:
         label="Activity"
-    st.button("💓 "+label,key="fdb_open",on_click=toggle58)
-    st.button("🔄",key="fdb_reload",on_click=app_refresh_all,
-              help="Read everything again from OneDrive and draw the app again")
+    with st.container(key="fdb_dock",horizontal=True,gap="small",
+                      vertical_alignment="center"):
+        st.button("🔄",key="fdb_reload",on_click=app_refresh_all,
+                  help="Read everything again from OneDrive and draw the app again")
+        st.button("💓 "+label,key="fdb_open",on_click=toggle58)
     if not s.get("_heart58"):return
     with st.container(key="activity58",border=True):
         head,close=st.columns([3,1],vertical_alignment="center")
