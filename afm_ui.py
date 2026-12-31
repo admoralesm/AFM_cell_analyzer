@@ -53225,7 +53225,25 @@ def drag_register(html,name):
     something to finish later rather than an app that will not open.
     """
     global _DRAG_NAMED
-    from afm_drag_component import register
+    import afm_drag_component as mod
+    # app.py reads this file off disk and execs it every run, so an edit
+    # here takes hold on the next rerun. An imported module does not work
+    # that way: it stays in sys.modules until the process restarts. So a
+    # new afm_drag_component.py could sit on disk, uploaded and right,
+    # while the app went on running the copy already in memory, and every
+    # fix to it looked like it had done nothing at all. Picked up here
+    # instead, by the file's own timestamp, so the two files take hold
+    # the same way and a reboot is not needed to make one of them count.
+    try:
+        stamp=os.stat(mod.__file__).st_mtime_ns
+        if getattr(mod,"_AFM_LOADED_AT",None)!=stamp:
+            import importlib
+            mod=importlib.reload(mod)
+            mod._AFM_LOADED_AT=stamp
+            _DRAG_NAMED=None
+    except (OSError,TypeError,AttributeError,ImportError):
+        pass
+    register=mod.register
     if _DRAG_NAMED is None:
         import inspect
         try: _DRAG_NAMED=len(inspect.signature(register).parameters)>=2
