@@ -14016,12 +14016,17 @@ def db_cell_video_id(where):
         db_cell_made(where, db_video_id())
 
 
-def db_cell_picker(where):
+def db_cell_picker(where,review_order=None):
     """The cell everything is saved in, the same on every tab."""
     s = st.session_state
     current = str(s.get("db_cell") or "")
     options = sorted(set(db_cells()) | ({current} if current else set()),
                      key=str.lower) + ([DB_NEW_CELL] if is_admin() else [""])
+    if review_order is not None:
+        options=list(review_order)
+        if where=="cells" and s.get("_review59")=="all":
+            if current and current not in options:options.append(current)
+            options.append(DB_NEW_CELL if is_admin() else "")
     s[f"dbc_{where}"] = current or (DB_NEW_CELL if is_admin() else "")
     st.selectbox("Cell", options, key=f"dbc_{where}",
                  on_change=db_cell_chosen, args=(where,),
@@ -60329,6 +60334,7 @@ def grid45(frame,key,admin):
 def remember45(shown):
     s=st.session_state
     s["_order45"]=shown["Cell"].astype(str).tolist()
+    s.pop("_review59",None)
     keys=("cells_find","cells_sort","cells_view","cells_loading_filter","afm_experiment_filter")
     now={k:s[k] for k in s if str(k).startswith("afm_bio_filter_") or k in keys}
     old=s.get("_browse45")
@@ -60365,10 +60371,66 @@ def review_bar45():
     space.button("All cells",key="return45",on_click=lambda:s.update(cells_mode=CELLS_MODES[0]))
 
 
-def cell_heading53(cell, title):
-    known=list(map(str,db_cells()))
-    valid=set(known)
-    order=[c for c in st.session_state.get("_order45",known) if c in valid]
+def choose_experiment59(groups):
+    s=st.session_state
+    choice=s.get("experiment59","all")
+    group=groups.get(choice,[])
+    if not group:return
+    s["_review59"]=choice
+    current=str(s.get("db_cell") or "")
+    if current not in group:
+        cells_open_card(group[0])
+
+
+def experiment59(store):
+    s=st.session_state
+    catalog=cells_catalog()
+    samples=dict(zip(catalog["Cell"].astype(str),catalog["Sample"].fillna("").astype(str)))
+    order=list(dict.fromkeys(c for c in s.get("_order45",[]) if c in samples))
+    ids=sorted(samples,key=str.casefold)
+    if len(order)==len(ids):ids=order
+    if not ids:
+        s["_review59"]="all"
+        st.selectbox("Experiment",["All cells (0)"],disabled=True)
+        return None
+    try:
+        if "_nb_experiments" not in s:
+            s["_nb_experiments"]=db_browse(store,"load_experiments")
+        titles=active_experiments(s["_nb_experiments"])
+    except Exception:titles={}
+    groups={"all":ids}
+    labels={"all":"All cells"}
+    for eid in sorted(set(samples.values()),reverse=True):
+        key="exp:"+eid
+        members=[c for c in ids if samples[c]==eid]
+        if len(order)==len(members) and set(order)==set(members):members=order
+        groups[key]=members
+        title=cells_text(titles.get(eid,{}).get("title"))
+        labels[key]=("Unassigned" if not eid else eid if not title or title==eid else title+" · "+eid)
+    current=str(s.get("db_cell") or "")
+    choice=s.get("_review59")
+    if order and len(order)<len(ids):
+        default="exp:"+samples[order[0]]
+        if set(groups[default])!=set(order):
+            groups["filtered"]=order
+            labels["filtered"]="Filtered list"
+            default="filtered"
+    else:default="all"
+    if choice not in groups:choice=default
+    if current not in groups[choice]:choice="all"
+    s["_review59"]=choice
+    s["experiment59"]=choice
+    st.selectbox("Experiment",list(groups),format_func=lambda k:f"{labels[k]} ({len(groups[k])})",
+                 key="experiment59",on_change=choose_experiment59,args=(groups,))
+    return groups[choice]
+
+
+def cell_heading53(cell, title,review_order=None):
+    order=list(review_order) if review_order is not None else list(map(str,db_cells()))
+    if review_order is None:
+        previous=st.session_state.get("_order45",[])
+        if len(previous)==len(order) and set(previous)==set(order):order=previous
+        else:order=sorted(order,key=str.casefold)
     if cell not in order:
         st.subheader(title)
         st.caption("Outside list")
@@ -60617,7 +60679,7 @@ def recover50(store,cell,rows,target):
     if cells_text(target.get("kind"))!="data":return data
     cache=st.session_state.setdefault("_measure50",{})
     key=(cell,item,cells_text(target.get("saved_at")))
-    if any(absent(k) for k in ("video_source_name","video_relaxed_length","video_contracted_length","video_measured_contractions","video_length_unit","video_relaxed_length_sd","video_contracted_length_sd")):
+    if any(absent(k) for k in ("video_source_name","video_relaxed_length","video_contracted_length","video_measured_contractions","video_length_unit","video_relaxed_length_sd","video_contracted_length_sd","video_shortening_pct","video_shortening_pct_sd")):
         if key not in cache and store is not None:
             try:
                 rec=store.load_item(cell,"data",item) or {}
@@ -60629,6 +60691,13 @@ def recover50(store,cell,rows,target):
         for k,v in cache.get(key,{}).items():
             if absent(k) and cells_text(v):data[k]=v
     for row in [data]+[r for r in rows if cells_text(r.get("of_item"))==item and r.get("kind")=="value"]:
+        if cells_text(row.get("unit_shortening_pct"))=="%" and cells_text(row.get("value_shortening_pct")):
+            if absent("video_shortening_pct"):
+                data["video_shortening_pct"]=row["value_shortening_pct"]
+                data["video_shortening_pct_sd"]=row.get("sd_shortening_pct")
+            elif absent("video_shortening_pct_sd") and pd.to_numeric(row["value_shortening_pct"],errors="coerce")==pd.to_numeric(data["video_shortening_pct"],errors="coerce"):
+                data["video_shortening_pct_sd"]=row.get("sd_shortening_pct")
+            if absent("video_measured_contractions"):data["video_measured_contractions"]=row.get("measured_count48")
         for field in ("relaxed","contracted"):
             k="video_"+field+"_length"
             u=cells_text(row.get("unit_"+field))
@@ -60679,6 +60748,19 @@ def summary48(mine,target,profile):
                 if "saved_at" in matching: matching=matching.sort_values("saved_at")
                 n=matching.iloc[-1].get("measured_count48")
             display(field.title()+" length",val,sd,n,u,"beats")
+    if has_video:
+        mean59=number(target.get("video_shortening_pct"))
+        if mean59 is not None:
+            display("Cell shortening",mean59,number(target.get("video_shortening_pct_sd")),
+                    target.get("video_measured_contractions"),"%","beats")
+        else:
+            st.caption("Shortening (%) unavailable for this run.")
+    else:
+        val,u,sd=cells_value_of(mine,"shortening_pct")
+        if val is not None and u=="%":
+            matches=mine[pd.to_numeric(mine["value_shortening_pct"],errors="coerce").notna()]
+            if "saved_at" in matches:matches=matches.sort_values("saved_at")
+            display("Cell shortening",val,sd,matches.iloc[-1].get("measured_count48"),"%","beats")
     val,u,sd=cells_value_of(mine,"width")
     if val is not None:
         subset=mine[pd.to_numeric(mine["value_width"],errors="coerce").notna()]
@@ -60693,7 +60775,7 @@ def summary48(mine,target,profile):
     else:
         st.markdown("**Width**　—")
     with st.expander("About these measurements"):
-        st.caption("Lengths use the paired baseline and peak measurements of valid contractions in this recording. Width uses saved readings for this cell when available. The dashed guides show the reference outline’s long axis and maximum transverse extent.")
+        st.caption("Lengths use the paired baseline and peak measurements of valid contractions in this recording. Shortening summarizes beat amplitudes as percentages of reference length. The SD describes variation between beats. Width uses saved readings for this cell when available. The dashed guides show the reference outline’s long axis and maximum transverse extent.")
         st.caption("95% Student t intervals estimate the mean assuming independent observations. Correlated beats can make these intervals too narrow. These are within-cell summaries, not population intervals.")
         ref=number(target.get("video_reference_length"))
         if ref is not None: st.caption(f"Reference length {ref:.2f} {unit}")
@@ -61413,9 +61495,11 @@ def cells_one(store, items):
     opened again on its tab), its fitted moduli and its raw files; more of
     each added here or from any tab. -> the cell ('' for none)."""
     s = st.session_state
-    p1, p3 = st.columns([3, 1.2], vertical_alignment="bottom")
+    experiment_col,p1,p3=st.columns([1.45,1.8,1.2],vertical_alignment="bottom")
+    with experiment_col:
+        review_order=experiment59(store)
     with p1:
-        cell = db_cell_picker("cells")
+        cell=db_cell_picker("cells",review_order)
     if not cell:
         st.caption("Name the new cell: anything you like, usually its "
                    "video's name or a date and a number (📅 gives today's "
@@ -61447,7 +61531,7 @@ def cells_one(store, items):
     named = str(card.get("name") or "").strip()
     heading, edit = st.columns([4, 1], vertical_alignment="center")
     with heading:
-        cell_heading53(cell,named or cell)
+        cell_heading53(cell,named or cell,review_order)
     heading.caption(f"Cell ID: {cell}")
     if is_admin():
         edit_key = f"_afm_edit_header_{cell}"
