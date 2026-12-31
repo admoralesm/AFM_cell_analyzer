@@ -11,6 +11,14 @@ showErrorDetails = true
 [logger]
 level = "info"
 
+[global]
+# "Cached ForwardMsg MISS": the browser asked for a message the server had
+# already dropped. Anything over 10 kB is sent once and referred to by its
+# hash afterwards, and this panel's model is well over that, so the force
+# and motion canvas lives on those references. Two runs is a short life for
+# them here; twelve costs a little memory and spares the reconnects.
+maxCachedMessageAge = 12
+
 [server]
 port = 8501
 headless = true
