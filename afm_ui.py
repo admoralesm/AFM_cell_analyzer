@@ -61213,7 +61213,18 @@ def portrait45(store,cell,pics,rows,mine,cfg,entries):
                     boxhtml=boxhtml.replace(f"width:{zoom*100}%;height:auto;", "width:100%;height:auto;").replace(f"translate(-{x}%,-{y}%)","translate(-50%,-50%)")
                 st.markdown(boxhtml,unsafe_allow_html=True)
                 if pic.get("kind")=="video" and not profile:
-                    st.caption("Thumbnail only · no matching reference frame for axis guides.")
+                    # Saying "no matching reference frame" told nobody what to
+                    # do about it. Two separate things are missing here and
+                    # each is fixed somewhere else, so name both.
+                    st.info("**This recording has not been measured yet**, so what you see is its "
+                            "thumbnail.\n\n"
+                            "· The outline, the dashed length and width guides and "
+                            "**Update and save optical tracking** all read a measurement run. "
+                            "Measure this video once on the **🎬 Video: clip and analyze** tab and "
+                            "they appear here, for this run and every later one.\n\n"
+                            "· The **scale bar** is separate and you can have it now: open "
+                            "**Image and scale** just above and fill in *Original frame width (px)* "
+                            "and *Calibration (µm/px)*.")
                 st.caption(name if bar else name+" · Set width and calibration in Image and scale for a scale bar.")
             else: st.caption("Preview unavailable. Try another image.")
     else:
