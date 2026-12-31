@@ -14020,15 +14020,18 @@ def db_cell_picker(where,review_order=None):
     """The cell everything is saved in, the same on every tab."""
     s = st.session_state
     current = str(s.get("db_cell") or "")
-    options = sorted(set(db_cells()) | ({current} if current else set()),
-                     key=str.lower) + ([DB_NEW_CELL] if is_admin() else [""])
-    if review_order is not None:
+    names=s.get("_names68",{}) if review_order is not None else {}
+    if review_order is None:
+        options = sorted(set(db_cells()) | ({current} if current else set()),
+                         key=str.lower) + ([DB_NEW_CELL] if is_admin() else [""])
+    else:
         options=list(review_order)
         if where=="cells" and s.get("_review59")=="all":
             if current and current not in options:options.append(current)
             options.append(DB_NEW_CELL if is_admin() else "")
     s[f"dbc_{where}"] = current or (DB_NEW_CELL if is_admin() else "")
     st.selectbox("Cell", options, key=f"dbc_{where}",
+                 format_func=lambda c:f"{names[c]} · {c}" if names.get(c,"").strip() else str(c),
                  on_change=db_cell_chosen, args=(where,),
                  help="Everything saved goes into this cell's folder. It is "
                       "the same cell on every tab until you change it.")
@@ -52499,6 +52502,7 @@ def fm24_trace(cell,entry,motion):
     key=("v26",cell,k,item,fm24_text(r.get("saved_at")),motion)
     cache=st.session_state.setdefault("_fm24_traces",{})
     if key in cache:
+        cache[key]=cache.pop(key)  # keep recently visited recordings hot
         return cache[key]
     store=cell_store()
     def table(filename):
@@ -52621,7 +52625,7 @@ def fm24_trace(cell,entry,motion):
             sarco=np.insert(sarco,gaps+1,np.nan)
     result=(t,y,unit,polarity,str(yc),sarco)
     cache[key]=result
-    while len(cache)>16 or (len(cache)>1 and sum(sum(x.nbytes for x in a if isinstance(x,np.ndarray)) for a in cache.values())>64000000):
+    while len(cache)>66 or (len(cache)>1 and sum(sum(x.nbytes for x in a if isinstance(x,np.ndarray)) for a in cache.values())>64000000):
         cache.pop(next(iter(cache)))
     return result
 
@@ -52916,9 +52920,9 @@ def fm25_segments(video,forces,split,starts):
     return result
 
 
-def fm25_plot(video,forces,split,starts,flip,names):
+def fm25_plot(video,forces,split,starts,flip,names,segments=None):
     from plotly.subplots import make_subplots
-    segments=fm25_segments(video,forces,split,starts)
+    if segments is None:segments=fm25_segments(video,forces,split,starts)
     fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.055,row_heights=[.5,.5])
     for i,(t,y,_) in enumerate(segments):
         color=("#225fa3","#c85520","#6948bc","#996010","#b62f71","#246871","#44518f","#857423","#b23c34")[i]
@@ -53052,13 +53056,13 @@ def fm33_open(cell,config):
     app_open_tab("🤝 Force and motion")
 
 
-def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig,overview=False):
+def fm28_compression(cell,entries,v,first,last,saved,base,segments,end,layers,overview=False):
     options=[k for k,e in entries.items() if e[0] in ("force","beats","raw41") and k not in (first,last)]
     try:
-        tags=cells_tags(cell) if options else {}
+        tags=cells_tags(cell) if options and not overview else {}
     except Exception:
         tags={}
-    filenames={k:fm33_file(cell,entries[k]) for k in options}
+    filenames={} if overview else {k:fm33_file(cell,entries[k]) for k in options}
     def option_label(k):
         if not k:
             return "No compression curve"
@@ -53107,7 +53111,7 @@ def fm28_compression(cell,entries,v,first,last,saved,base,segments,fig,overview=
             tabs=st.tabs([f"Press {i+1}" for i,k in selections])
             for tab,(i,chosen) in zip(tabs,selections):
                 with tab:
-                    item,ok=fm42_one(cell,entries,v,previous[i] or {},base,segments,fig,i,chosen,profiles,lanes)
+                    item,ok=fm42_one(cell,entries,v,previous[i] or {},base,segments,end,layers,i,chosen,profiles,lanes)
                     ready=ready and ok
                     if ok:
                         profiles[i]=item
@@ -53130,7 +53134,7 @@ def fm42_key(base,i,source):
     return base+"press42_"+str(i)+"_"+hashlib.sha256(source.encode()).hexdigest()[:12]
 
 
-def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
+def fm42_one(cell,entries,v,old,base,segments,end,layers,i,chosen,profiles,lanes):
     key=fm42_key(base,i,chosen)
     color=("#962a80","#007687","#c04564","#5752ac","#ad4922","#87446b")[i]
     title=f"Press {i+1}"
@@ -53142,7 +53146,7 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
         gap=st.selectbox("Place compression between",list(range(len(segments)-1)),
             index=min(previous,len(segments)-2),format_func=lambda i:f"AFM {i+1} and AFM {i+2}",key=key+"compgap41")
     if len(segments)==1:
-        lo,hi=0.,float(fig.layout.xaxis.range[1])
+        lo,hi=0.,end
     else:
         lo,hi=float(segments[gap][0][-1]),float(segments[gap+1][0][0])
     try:
@@ -53158,7 +53162,6 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
     bounds=[lo,*occupied,hi]
     left,right=max(zip(bounds,bounds[1:]),key=lambda pair:pair[1]-pair[0])
     center=(left+right)/2
-    end=float(fig.layout.xaxis.range[1])
     padding=max(1.,float(np.ptp(shifted))/2)
     searchlo,searchhi=max(0.,lo-padding),min(end,hi+padding)
     prev=old if old.get("source")==chosen and old.get("gap41",0)==gap else {}
@@ -53188,6 +53191,20 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
     if t[0]<0 or t[-1]>end:
         st.caption("Parts of this curve extend outside the video window.")
     lanes.setdefault(u,len(lanes))
+    layers.append((t,curve,anchor,peak,title,color,u))
+    st.caption(f"Compression {t[0]:.3f}–{t[-1]:.3f} s · peak {curve[1][peak]:.4g} {u}")
+    if st.checkbox("Magnify compression curve",key=key+"magnify"):
+        tx,yy=fm24_thin(t,curve[1])
+        detail=go.Figure(go.Scattergl(x=tx,y=yy,mode="lines",line=dict(color=color,width=2)))
+        detail.add_vline(x=anchor,line_dash="dot",line_color=color)
+        detail.update_layout(height=260,margin=dict(l=8,r=8,t=12,b=10),template="plotly_white",
+            xaxis_title="Estimated video time (s)",yaxis_title="Compression ("+u+")")
+        st.plotly_chart(detail,key=key+"detail",**STRETCH)
+    return dict(source=chosen,anchor=anchor,gap41=gap,estimated=True),True
+
+
+def draw_press68(fig,lanes,t,curve,anchor,peak,title,color,u):
+    lanes.setdefault(u,len(lanes))
     count=len(lanes)
     bottom=.36 if count==1 else .27
     top=1-bottom
@@ -53204,14 +53221,6 @@ def fm42_one(cell,entries,v,old,base,segments,fig,i,chosen,profiles,lanes):
                   line=dict(color=color,width=2.4),hovertemplate="%{x:.4f} s · %{y:.4g} "+u+"<extra>"+title+"</extra>"))
     fig.add_trace(go.Scatter(x=[anchor],y=[curve[1][peak]],xaxis="x",yaxis=axis,mode="markers",marker=dict(color=color,size=7),showlegend=False,
                  hovertemplate="Estimated peak · %{x:.3f} s · %{y:.4g} "+u+"<extra>"+title+"</extra>"))
-    st.caption(f"Compression {t[0]:.3f}–{t[-1]:.3f} s · peak {curve[1][peak]:.4g} {u}")
-    if st.checkbox("Magnify compression curve",key=key+"magnify"):
-        detail=go.Figure(go.Scattergl(x=tx,y=yy,mode="lines",line=dict(color=color,width=2)))
-        detail.add_vline(x=anchor,line_dash="dot",line_color=color)
-        detail.update_layout(height=260,margin=dict(l=8,r=8,t=12,b=10),template="plotly_white",
-            xaxis_title="Estimated video time (s)",yaxis_title="Compression ("+u+")")
-        st.plotly_chart(detail,key=key+"detail",**STRETCH)
-    return dict(source=chosen,anchor=anchor,gap41=gap,estimated=True),True
 
 
 def fm29_detect(t,y,spacing,pct):
@@ -54509,13 +54518,14 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
         st.caption(f"Reference · Sarcomere shortening from video · {np.isfinite(sarco).mean():.1%} valid samples")
     else:
         st.caption("Reference · Whole-cell motion. Individual sarcomere spacing is not used.")
-    fig,segments=fm25_plot(video,forces,split,starts,flip,[f"AFM {i+1}" for i in range(len(forces))])
-    fm41_decorate(fig,raw41,settle41,starts)
+    segments=fm25_segments(video,forces,split,starts)
+    end68=fm38_end(video,forces,starts)
+    layers68=[]
     portrait28=state.get("_portrait45",saved.get("portrait28",{})) if overview else saved.get("portrait28",{})
     if profile_slot28 is not None:
         portrait28=fm28_portrait(cell,entries,v,saved,base,profile_slot28)
     with middle30.container():
-        compression28,ready28=fm28_compression(cell,{k:e for k,e in entries.items() if k not in (third,fourth,fifth,sixth,seventh,eighth,ninth)},v,first,last,saved,base,segments,fig,overview)
+        compression28,ready28=fm28_compression(cell,{k:e for k,e in entries.items() if k not in (third,fourth,fifth,sixth,seventh,eighth,ninth)},v,first,last,saved,base,segments,end68,layers68,overview)
     if not ready28:
         st.warning("Compression could not be placed. Check the compression settings before saving.")
     for i,p in enumerate(compression28):
@@ -54525,6 +54535,13 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     display41=[a if p["mode"]=="Gray out" else b for a,b,p in zip(raw41,forces,settle41)]
     axes43=fm43_controls(axis_box,base,saved,cell,entries,compression28,display41,video,flip,fm38_end(video,forces,starts))
     drag31=fm31_editor(drag_box31,cell,entries,video,display41,split,starts,flip,base,saved,compression28,ready28,scope=="cell",join38,keys40,settle41,axes43,v)
+    # The interactive overview already renders all traces. Build Plotly only
+    # for the standard view, fallback or the dedicated analysis tab.
+    if scope!="cell" or not drag31["active"]:
+        fig,_=fm25_plot(video,forces,split,starts,flip,[f"AFM {i+1}" for i in range(len(forces))],segments)
+        fm41_decorate(fig,raw41,settle41,starts)
+        lanes68={}
+        for layer in layers68:draw_press68(fig,lanes68,*layer)
     if scope=="cell":
         if not drag31["active"]:
             fm43_plot(fig,axes43)
@@ -56578,6 +56595,7 @@ def cells_trash_confirm37(ids, profile=False):
     s.pop("_afm_bulk_pending",None)
     s.pop("_cells_del",None)
     s.pop("_cells_url",None)
+    s.pop("_folder68",None)
     for k in ("_cells_editor_ver","_afm_grid_generation"):
         s[k]=int(s.get(k,0) or 0)+1
     try:
@@ -56892,7 +56910,7 @@ def cells_after_merge(other, keep, got):
         if str(key).startswith(("cellcard_", "_cells_files_")):
             s.pop(key, None)
     for key in ("_cells_catalog", "_db_pics", "_cells_figs", "_workspace_figures",
-                "_cells_localthumb", "_cells_picbytes", "_cells_url",
+                "_cells_localthumb", "_cells_picbytes", "_cells_url", "_folder68",
                 "_cells_video_preview", "_cells_video_tables",
                 "_cells_merge_pair", "_cells_retry_merge", "_cells_merge_report",
                 "_afm_bulk_pending"):
@@ -60832,7 +60850,32 @@ def choose_experiment59(groups):
         cells_open_card(group[0])
 
 
-def experiment59(store):
+def review_key68(value, roman=True):
+    import re
+    name=" ".join(value.casefold().split())
+    # A canonical final Roman numeral is a sequence number, e.g. VCM ix.
+    if roman:
+        prefix,_,last=name.rpartition(" ")
+        if last and re.fullmatch(r"(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})",last):
+            total=prev=0
+            for char in reversed(last):
+                n={"i":1,"v":5,"x":10,"l":50,"c":100}[char]
+                total+=-n if n<prev else n
+                prev=n
+            name=(prefix+" "+str(total)).strip()
+    return tuple(int(x) if i%2 else x for i,x in enumerate(re.split(r"(\d+)",name)))
+
+
+def review_sort68(ids,names,mode):
+    if mode=="List order":return ids
+    ordered=sorted(ids,key=lambda c:(review_key68(c,False),c))
+    if mode=="Cell ID":return ordered
+    named=[c for c in ordered if names.get(c,"").strip()]
+    named.sort(key=lambda c:review_key68(names[c]),reverse=mode=="Cell name Z–A")
+    return named+[c for c in ordered if not names.get(c,"").strip()]
+
+
+def experiment59(store,sort_col):
     s=st.session_state
     catalog=cells_catalog()
     samples=dict(zip(catalog["Cell"].astype(str),catalog["Sample"].fillna("").astype(str)))
@@ -60848,6 +60891,12 @@ def experiment59(store):
             s["_nb_experiments"]=db_browse(store,"load_experiments")
         titles=active_experiments(s["_nb_experiments"])
     except Exception:titles={}
+    names=dict(zip(catalog["Cell"].astype(str),catalog["Name"].fillna("").astype(str)))
+    s["_names68"]=names
+    modes=["List order","Cell name A–Z","Cell name Z–A","Cell ID"]
+    if "order68" not in s:s["order68"]=s.get("_order68",modes[0])
+    mode=sort_col.selectbox("Browse by",modes,key="order68")
+    s["_order68"]=mode
     groups={"all":ids}
     labels={"all":"All cells"}
     for eid in sorted(set(samples.values()),reverse=True):
@@ -60866,6 +60915,7 @@ def experiment59(store):
             labels["filtered"]="Filtered list"
             default="filtered"
     else:default="all"
+    groups={k:review_sort68(members,names,mode) for k,members in groups.items()}
     if choice not in groups:choice=default
     if current not in groups[choice]:choice="all"
     s["_review59"]=choice
@@ -62131,9 +62181,9 @@ def cells_one(store, items):
     opened again on its tab), its fitted moduli and its raw files; more of
     each added here or from any tab. -> the cell ('' for none)."""
     s = st.session_state
-    experiment_col,p1,p3=st.columns([1.45,1.8,1.2],vertical_alignment="bottom")
+    experiment_col,sort_col,p1,p3=st.columns([1.35,1.1,1.85,1.15],vertical_alignment="bottom")
     with experiment_col:
-        review_order=experiment59(store)
+        review_order=experiment59(store,sort_col)
     with p1:
         cell=db_cell_picker("cells",review_order)
     if not cell:
@@ -62143,8 +62193,16 @@ def cells_one(store, items):
                    "in its card and add its files.")
         return ""
     try:
-        if s.get("_cells_url", (None,))[0] != cell:
-            s["_cells_url"] = (cell, db_browse(store, "cell_url", cell))
+        # Revisit recent folder links without another OneDrive round trip.
+        from time import monotonic
+        folders=s.setdefault("_folder68",{})
+        stamp,url=folders.get(cell,(0,None))
+        if not url or monotonic()-stamp>180:
+            url=db_browse(store,"cell_url",cell)
+            if url:
+                folders[cell]=(monotonic(),url)
+                while len(folders)>24:folders.pop(next(iter(folders)))
+        s["_cells_url"]=(cell,url)
         if s["_cells_url"][1]:
             p3.link_button("↗ The cell's folder", s["_cells_url"][1],
                            **STRETCH)
@@ -62332,6 +62390,8 @@ def cells_read_again():
     s.pop("_profile48",None)
     s.pop("_measure50",None)
     s.pop("_render48",None)
+    s.pop("_folder68",None)
+    s.pop("_cells_url",None)
     s.pop("_fm24_traces",None)
     s.pop("_cells_fitted", None)
     s.pop("_cells_video_preview", None)
