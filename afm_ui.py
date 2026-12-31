@@ -53603,7 +53603,16 @@ def fm31_editor(slot,cell,entries,video,forces,split,starts,flip,base,saved,comp
             clips.extend([None]*(3-len(clips)))
             traces.extend([presses[0],clips[0],extra,clips[1],clips[2],four,*presses[1:]])
             token=hashlib.sha256(str((base,source,split,axes["time/s"],tuple(keys),s.get(base+"fourthsource"))).encode()).hexdigest()[:16]
-            widget=base+"canvas31"+token
+            # The token is deliberately not in this key. In the key, every
+            # change to it made a different widget, so Streamlit threw the
+            # canvas away and built a new one: a new iframe, a new fetch of
+            # the page and the whole handshake again, in the middle of the
+            # work. That is the moment the panel went blank, or said it was
+            # having trouble loading the component. The page already takes
+            # a new token in its stride, resetting the view from it on the
+            # next render, and a message left over from the old one is
+            # thrown away by the token check in fm31_accept.
+            widget=base+"canvas31"
             view=list(s.get(base+token+"view31",[0.,end,0]))
             if view[0]==0 and view[1]<end:
                 view[1]=end
@@ -66246,6 +66255,23 @@ if hasattr(st,"fragment"):
     st.fragment(run_every=None if st.session_state.get("_database58") else 8)(fdb_button)()
 else:
     fdb_button()
+
+
+# ----------------------------------------------- panels the browser may ask for --
+# Streamlit only knows a component exists once declare_component has run,
+# and that happens inside the script, when the panel itself is drawn. A
+# page left open while the app restarts asks for its component again at
+# once, and if the tab that panel lives on has not been drawn yet in the
+# new process the answer is 404 and the panel sits there saying it is
+# having trouble loading the component. Declared here instead, on every
+# run and whatever tab is open, so the gap closes on the first rerun
+# rather than when the user happens to open that tab.
+for _html, _panel in ((FM31_HTML, "fm31"), (TABLE50, "table50"),
+                      (AXES_HTML49, "axes49")):
+    try:
+        drag_register(_html, _panel)
+    except Exception:
+        pass
 
 
 # ------------------------------------------------ settings kept offstage --
