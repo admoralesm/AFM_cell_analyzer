@@ -54043,7 +54043,14 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     settlebox=st.empty() if not profile else None
     compression_slot=st.empty() if not profile else None
     axis_box=st.empty() if not profile else None
-    drag_box31=st.empty() if scope!="cell" else None
+    # A container, not an st.empty(). An empty replaces everything inside
+    # it on every run, so the canvas's iframe was thrown away and built
+    # again after every move: measured in the browser, the panel drops to
+    # no height and no drawing for about a second and a half each time,
+    # and the new iframe has to fetch the page and do the handshake again
+    # before anything comes back. That is the blank after moving a trace.
+    # A container keeps its place and lets Streamlit update what is in it.
+    drag_box31=st.container() if scope!="cell" else None
     visual_box=st.empty()
     profile_slot28=None
     if profile and saved and not overview:
@@ -54053,7 +54060,11 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     else:
         chart=plot_slot if plot_slot is not None else st.empty()
 
-    drag_box31=chart if scope=="cell" else drag_box31
+    # Likewise here: the canvas used to be drawn straight into chart, which
+    # is an st.empty(). It gets its own container in the same place instead.
+    # The two never show at once, the canvas when drag31 is active and the
+    # plot otherwise, so leaving chart unwritten leaves nothing behind.
+    drag_box31=st.container() if scope=="cell" else drag_box31
     if profile:
         axis_box=st.empty()
     action33=st.empty()
