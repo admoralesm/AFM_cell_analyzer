@@ -53217,7 +53217,7 @@ FM31_HTML='<!doctype html><html><head><meta charset="utf-8"><style>\n*{box-sizin
 
 def fm31_component():
     from afm_drag_component import register
-    return register(FM31_HTML)
+    return register(FM31_HTML,"fm31")
 
 
 def fm31_accept(widget,base,anchor,token,end,split,durations,keys,join):
@@ -53826,7 +53826,7 @@ def file_picker50(cell,entries,groups,numbers,key):
         catalog.append(dict(id="#"+str(numbers[k]),key=k,file=file or name or description,
                             kind={"raw41":"Raw","force_motion":"Pair"}.get(kind,kind.title()),
                             active=active,slots=slots,date=date,details="\n".join(filter(None,lines))))
-    event=register(TABLE50)(key="picker50_"+str(cell),rows=catalog,default=None)
+    event=register(TABLE50,"table50")(key="picker50_"+str(cell),rows=catalog,default=None)
     if isinstance(event,dict) and event.get("nonce") and event["nonce"]!=st.session_state.get(key+"table50"):
         st.session_state[key+"table50"]=event["nonce"]
         if any(r["key"]==event.get("key") and event.get("slot") in r["slots"] for r in catalog):
@@ -60382,7 +60382,7 @@ def grid45(frame,key,admin):
     if token not in html or "for(let r of view)" not in html:
         return cell_workspace.browse_grid(frame,key,admin)
     html=html.replace(token,token+"sequence:view.map(x=>String(x.Cell)),")
-    return register(html)(rows=json.loads(frame.to_json(orient="records")),columns=list(frame.columns),
+    return register(html,"grid45")(rows=json.loads(frame.to_json(orient="records")),columns=list(frame.columns),
                           admin=admin,key=key,default=None)
 
 
@@ -61092,7 +61092,7 @@ def axis49_editor(cell,row,profile,key,zoom,x,y,cfg,entries):
         at=f" · starts at {start:.3f} s" if start is not None else ""
         st.markdown(f"**Updates Video {slot+1}**"+at)
     st.caption(label55(row))
-    register(AXES_HTML49)(key=widget,model=model,default=None,
+    register(AXES_HTML49,"axes49")(key=widget,model=model,default=None,
                on_change=lambda:axis49_accept(widget,cell,row,geo))
     if s.get(widget+"_err"):st.warning(s[widget+"_err"])
 
@@ -61304,7 +61304,7 @@ def file_list45(cell,mine,files,pics,rows,details,roles):
             records.append(dict(id="F"+str(i+1).zfill(3),key=name,file=name,kind=r["File detail"],
                         date=cells_text(data.get("lastModifiedDateTime"))[:19],active=roles.get(name,[]),
                         slots=[],details="\n".join(filter(None,info))))
-        register(TABLE50)(key="allfiles50_"+cell,rows=records,readonly=True,default=None)
+        register(TABLE50,"table50")(key="allfiles50_"+cell,rows=records,readonly=True,default=None)
         return
     if focus=="In overview":
         table=[t for t in table if t["File name"] in roles]
