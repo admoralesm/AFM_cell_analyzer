@@ -48100,6 +48100,107 @@ def xc_pairs(points, column, a_name, b_name):
             second.loc[both].to_numpy(float))
 
 
+def xc_centre63(detail):
+    """Which middle to lead with, and which test's p goes with it.
+
+    A paired test asks about the change in each cell, so the shape that
+    decides this is the shape of those changes, not of either group on
+    its own. Where the changes do not scatter in the ordinary way, the
+    mean is pulled about by the far-out ones and the honest middle is
+    the median, which is also what the signed-rank test is about. Where
+    they do, the mean and the paired t-test are the sharper pair.
+    """
+    shape = detail.get("differences_shapiro_p")
+    ordinary = shape == shape and shape is not None and shape >= 0.05
+    if ordinary:
+        return ("paired t-test", float(detail["paired_t_p"]), "mean",
+                float(detail["mean_change"]), float(detail["sd_change"]))
+    return ("Wilcoxon signed-rank", float(detail["wilcoxon_p"]), "median",
+            float(detail["median_change"]), None)
+
+
+def xc_keep_test(detail):
+    """Save a paired comparison to every cell that is in it, so each
+    cell's own summary can show the comparison it took part in."""
+    s = st.session_state
+    cells = [str(c) for c in (detail.get("cells") or []) if str(c).strip()]
+    if not cells:
+        return
+    if cell_store() is None:
+        st.caption("Connect a cell store to save this comparison.")
+        return
+    named, p, centre, change, spread = xc_centre63(detail)
+    shape = detail.get("differences_shapiro_p")
+    with st.expander(f"💾 Save this comparison to its {len(cells)} cells"):
+        st.caption(
+            f"Each cell's summary will show it: {detail['before']} against "
+            f"{detail['after']}, {named} {xc_p(p)}, {centre} change "
+            f"{bta.pretty(change, 3)}, n = {detail['n']}.")
+        if shape == shape and shape is not None:
+            st.caption(
+                f"The changes themselves were tested for shape: Shapiro–Wilk "
+                f"p={shape:.3g}, so the {centre} is the fair middle here and "
+                f"{named} is the test quoted with it.")
+        note = st.text_input("Comment (optional)", key="xc_keep_note63")
+        if not st.button(f"Save to {len(cells)} cells", key="xc_keep_go63",
+                         type="primary"):
+            return
+        import uuid
+        results = {"compare_p": float(p), "compare_test": named,
+                   "compare_centre": centre, "compare_change": float(change),
+                   "compare_n": int(detail["n"]),
+                   "compare_what": detail["column"],
+                   "compare_before": detail["before"],
+                   "compare_after": detail["after"],
+                   "compare_mean_before": detail["mean_before"],
+                   "compare_sd_before": detail["sd_before"],
+                   "compare_mean_after": detail["mean_after"],
+                   "compare_sd_after": detail["sd_after"],
+                   "compare_mean_change": detail["mean_change"],
+                   "compare_sd_change": detail["sd_change"],
+                   "compare_median_change": detail["median_change"],
+                   "compare_q1_change": detail["q1_change"],
+                   "compare_q3_change": detail["q3_change"],
+                   "compare_wilcoxon_p": detail["wilcoxon_p"],
+                   "compare_paired_t_p": detail["paired_t_p"],
+                   "compare_shapiro_p": (float(shape) if shape == shape
+                                         and shape is not None else None),
+                   "compare_higher_after": detail["higher_after"],
+                   "compare_comment": note.strip()}
+        if spread is not None:
+            results["compare_spread"] = float(spread)
+        msg = (f"{detail['column']} · {detail['before']} → {detail['after']} · "
+               f"{named} {xc_p(p)} · {centre} change "
+               f"{bta.pretty(change, 3)} · n = {detail['n']} "
+               f"{detail.get('unit') or 'cells'}")
+        record = {"what": "Paired comparison", "source": "Across cells",
+                  "recording": f"{detail['before']} against {detail['after']}",
+                  "results": results, "measures": [results],
+                  "scope": (f"Every {detail.get('unit') or 'cell'} with a value "
+                            "in both groups, one value each"),
+                  "cells": cells}
+        files = db_test_files(record, msg)
+        stamp = uuid.uuid4().hex
+        done, failed = 0, []
+        with st.status(f"Saving to {len(cells)} cells…", expanded=True) as box:
+            for cell in cells:
+                try:
+                    db_save_item("test", lambda *_: (record, files), cell,
+                                 "Paired comparison · " + detail["column"], msg,
+                                 str(s.get("db_analyst") or ""),
+                                 item_id="compare " + stamp)
+                    done += 1
+                    box.write(f"{cell} ✓")
+                except Exception as exc:
+                    failed.append(f"{cell}: {exc}")
+            box.update(label=f"Saved to {done} of {len(cells)} cells",
+                       state="complete" if not failed else "error")
+        if failed:
+            st.warning("Not saved: " + " · ".join(failed[:4]))
+        db_touch()
+        s.pop("_cells_catalog", None)
+
+
 def xc_hedges(a, b):
     """Hedges' g: how far apart two groups are in standard deviations,
     with the correction for few values. Positive: the second is larger."""
@@ -48148,7 +48249,7 @@ def xc_holm(pvalues):
     return out
 
 
-def xc_test(points, column, unit="cells"):
+def xc_test(points, column, unit="cells", detail=None):
     """
     Whether the groups differ, in words, with what a paper reports: the
     test, its p, how many values and of how many, and how far apart the
@@ -48196,6 +48297,35 @@ def xc_test(points, column, unit="cells"):
                         f"{bta.pretty(float(np.std(pb, ddof=1)), 2)} "
                         f"(mean ± SD, n = {len(both)} {unit}, paired "
                         f"Wilcoxon signed-rank test, {xc_p(signed)})")
+                if detail is not None:
+                    # The numbers behind the words, for saving to the cells
+                    # that were compared. Shapiro is run on the differences
+                    # and not on either group: a paired test asks about the
+                    # change in each cell, so the shape that matters is the
+                    # shape of those changes. It decides which middle the
+                    # saved line leads with, the mean or the median.
+                    diff = np.asarray(pb, float) - np.asarray(pa, float)
+                    try:
+                        shape_p = (float(stats.shapiro(diff).pvalue)
+                                   if diff.size >= 3 else float("nan"))
+                    except ValueError:
+                        shape_p = float("nan")
+                    detail.update(
+                        kind="paired", column=str(column), unit=str(unit),
+                        cells=[str(c) for c in both],
+                        before=str(a_name), after=str(b_name), n=int(len(both)),
+                        mean_before=float(np.mean(pa)),
+                        sd_before=float(np.std(pa, ddof=1)),
+                        mean_after=float(np.mean(pb)),
+                        sd_after=float(np.std(pb, ddof=1)),
+                        mean_change=float(np.mean(diff)),
+                        sd_change=float(np.std(diff, ddof=1)),
+                        median_change=float(np.median(diff)),
+                        q1_change=float(np.percentile(diff, 25)),
+                        q3_change=float(np.percentile(diff, 75)),
+                        higher_after=rise, wilcoxon_p=float(signed),
+                        paired_t_p=float(paired_t),
+                        differences_shapiro_p=shape_p)
                 return words, line
             try:
                 mw = stats.mannwhitneyu(a, b, alternative="two-sided").pvalue
@@ -56839,6 +56969,22 @@ def normal_saved_rows(mine):
     return valid.to_dict("records")
 
 
+def compare_saved_rows(mine):
+    """A cell's saved paired comparisons, newest first.
+
+    Saved from Across cells onto every cell that was in the comparison,
+    so a cell can show the comparison it took part in without going
+    looking for it.
+    """
+    if mine is None or mine.empty or "compare_p" not in set(mine):
+        return []
+    p=pd.to_numeric(mine["compare_p"],errors="coerce")
+    valid=mine[(p>=0)&(p<=1)&np.isfinite(p)]
+    if "saved_at" in valid:
+        valid=valid.sort_values("saved_at",ascending=False,kind="stable")
+    return valid.to_dict("records")
+
+
 def normal_summary(row):
     if not row:
         return "Not saved"
@@ -58245,9 +58391,14 @@ def cells_pictures_box(cell):
                   on_click=cells_add_pictures, args=(cell,), **STRETCH)
 
 
-def cells_add_files(cell):
+def cells_add_files(cell, key=None):
+    """Add the files waiting in an uploader to ``cell``.
+
+    ``key`` names which uploader, so the same adding can be offered in
+    more than one place; left out, it is the one on the Files page.
+    """
     s = st.session_state
-    ups = s.get(f"cellsf_{int(s.get('_cells_upver', 0) or 0)}") or []
+    ups = s.get(key or f"cellsf_{int(s.get('_cells_upver', 0) or 0)}") or []
     store = cell_store()
     if not ups or store is None or not cell:
         return
@@ -60880,6 +61031,27 @@ def summary48(mine,target,profile):
                 if "saved_at" in matching: matching=matching.sort_values("saved_at")
                 n=matching.iloc[-1].get("measured_count48")
             display(field.title()+" length",val,sd,n,u,"beats")
+    # How much shorter, as a distance, before the same thing as a per cent.
+    # Taken beat by beat, each beat's own relaxed length minus its own
+    # contracted length, so the spread is of real differences and not of
+    # two means subtracted, which would not know how the beats pair up.
+    if has_video:
+        change=number(target.get("video_shortening_length"))
+        change_sd=number(target.get("video_shortening_length_sd"))
+        if change is None:
+            relaxed,contracted=(number(target.get("video_relaxed_length")),
+                                number(target.get("video_contracted_length")))
+            if relaxed is not None and contracted is not None:
+                change,change_sd=relaxed-contracted,None
+        if change is not None:
+            display("Length change",change,change_sd,
+                    target.get("video_measured_contractions"),unit,"beats")
+    else:
+        val,u,sd=cells_value_of(mine,"shortening")
+        if val is not None:
+            rows48=mine[pd.to_numeric(mine["value_shortening"],errors="coerce").notna()]
+            if "saved_at" in rows48:rows48=rows48.sort_values("saved_at")
+            display("Length change",val,sd,rows48.iloc[-1].get("measured_count48"),u,"beats")
     if has_video:
         mean59=number(target.get("video_shortening_pct"))
         if mean59 is not None:
@@ -60906,6 +61078,64 @@ def summary48(mine,target,profile):
         st.caption("Single outline estimate · no 95% CI")
     else:
         st.markdown("**Width**　—")
+    # The normality check, where the numbers above are summarised, belongs
+    # beside them: a mean ± SD and a 95% CI lean on a shape, and whether
+    # this cell's beats have it is the thing that says whether to read
+    # them that way or reach for the median and a rank test.
+    checks48=normal_saved_rows(mine)
+    if checks48:
+        newest=checks48[0]
+        st.markdown(f"**Normality**　{normal_summary(newest)}")
+        said48=[]
+        tested=pd.to_numeric(newest.get("normal_n"),errors="coerce")
+        if pd.notna(tested): said48.append(f"{int(tested)} beats tested")
+        stat=pd.to_numeric(newest.get("normal_W"),errors="coerce")
+        if pd.notna(stat): said48.append(f"W = {float(stat):.4g}")
+        when48=cells_text(newest.get("saved_at"))[:16]
+        if when48: said48.append(when48)
+        if len(checks48)>1: said48.append(f"newest of {len(checks48)} saved")
+        if said48: st.caption(" · ".join(said48))
+        if note48:=cells_text(newest.get("normal_comment")):
+            st.caption(note48)
+    else:
+        st.markdown("**Normality**　—")
+        st.caption("Save a Shapiro–Wilk check in 💓 Beat analysis to show it here")
+    # The comparison this cell took part in, read the way its own changes
+    # came out: the median and the signed-rank test where they do not
+    # scatter in the ordinary way, the mean and the paired t-test where
+    # they do. Both p-values are kept, so either can be quoted.
+    comp48=compare_saved_rows(mine)
+    if comp48:
+        newest=comp48[0]
+        centre=cells_text(newest.get("compare_centre")) or "mean"
+        change=pd.to_numeric(newest.get("compare_change"),errors="coerce")
+        p48=pd.to_numeric(newest.get("compare_p"),errors="coerce")
+        what=cells_text(newest.get("compare_what")) or "measure"
+        st.markdown(f"**{what}, before and after**　{cells_text(newest.get('compare_before'))}"
+                    f" → {cells_text(newest.get('compare_after'))}")
+        bits=[]
+        if pd.notna(p48):
+            bits.append(f"{cells_text(newest.get('compare_test')) or 'test'} {xc_p(float(p48))}")
+        if pd.notna(change):
+            bits.append(f"{centre} change {bta.pretty(float(change),3)}")
+        n48=pd.to_numeric(newest.get("compare_n"),errors="coerce")
+        if pd.notna(n48): bits.append(f"n = {int(n48)} paired")
+        if bits: st.caption(" · ".join(bits))
+        sides=[]
+        for side in ("before","after"):
+            m=pd.to_numeric(newest.get("compare_mean_"+side),errors="coerce")
+            sd=pd.to_numeric(newest.get("compare_sd_"+side),errors="coerce")
+            if pd.notna(m):
+                sides.append(f"{cells_text(newest.get('compare_'+side)) or side} "
+                             f"{bta.pretty(float(m),3)}"
+                             +(f" ± {bta.pretty(float(sd),2)}" if pd.notna(sd) else ""))
+        if sides: st.caption(" against ".join(sides)+" (mean ± SD)")
+        shape48=pd.to_numeric(newest.get("compare_shapiro_p"),errors="coerce")
+        if pd.notna(shape48):
+            st.caption(f"The changes themselves: Shapiro–Wilk p={float(shape48):.3g}, "
+                       f"which is why the {centre} is quoted")
+        if note63:=cells_text(newest.get("compare_comment")):
+            st.caption(note63)
     with st.expander("About these measurements"):
         st.caption("Lengths use the paired baseline and peak measurements of valid contractions in this recording. Shortening summarizes beat amplitudes as percentages of reference length. The SD describes variation between beats. Width uses saved readings for this cell when available. The dashed guides show the reference outline’s long axis and maximum transverse extent.")
         st.caption("95% Student t intervals estimate the mean assuming independent observations. Correlated beats can make these intervals too narrow. These are within-cell summaries, not population intervals.")
@@ -61341,8 +61571,22 @@ def file_list45(cell,mine,files,pics,rows,details,roles):
     header,link=st.columns([3,1])
     header.markdown(f"#### Cell files · {len(table)}")
     link.button("All file tools",key="files45"+cell,on_click=section45,args=(cell,"Files"),**STRETCH)
+    # Adding a recording used to mean leaving this panel for All file
+    # tools and opening an expander there, which is a long way round from
+    # the list of the cell's own files. The same adding is offered here,
+    # on its own uploader so the one on the Files page is untouched.
+    with st.expander("➕ Add files to this cell"):
+        upkey45=f"filesadd45_{cell}_{int(st.session_state.get('_cells_upver',0) or 0)}"
+        st.file_uploader("Choose one or several",accept_multiple_files=True,key=upkey45,
+                         help="The recordings themselves: AFM .ibw, CSV, TXT, a video, "
+                              "anything else kept with the cell. A file of the same name "
+                              "takes the old one's place.")
+        st.button("⬆️ Add them",key="filesaddgo45_"+cell,on_click=cells_add_files,
+                  args=(cell,upkey45),**STRETCH)
+        st.caption("They land in the cell's Files folder and appear in the list above. "
+                   "Tagging, moving and deleting are in All file tools.")
     if not table:
-        st.caption("No files yet. Use All file tools to add a recording.")
+        st.caption("No files yet. Add one above, or use All file tools.")
         return
     choices=["All","In overview","Missing beats","Missing test","File IDs"]
     focus=st.segmented_control("Show files",choices,default="All",key="focus45"+cell,label_visibility="collapsed")
@@ -62960,7 +63204,9 @@ def xc_tab():
     st.markdown(f"**{cells_md(column)}, by group**" if group
                 else f"**{cells_md(column)}**")
     st.dataframe(xc_neat(summary), hide_index=True, **STRETCH)
-    test, line = xc_test(points, column) if group else ("", "")
+    detail63 = {}
+    test, line = (xc_test(points, column, detail=detail63) if group
+                  else ("", ""))
     if test:
         st.markdown("🧪 " + test)
         st.caption("Each dot counts as one independent value. When cells "
@@ -62971,6 +63217,8 @@ def xc_tab():
             st.caption("Copy it with the icon at its top right, then say it "
                        "in your own words. Check that the test fits your "
                        "design before you report it.")
+        if detail63.get("kind") == "paired":
+            xc_keep_test(detail63)
     t1, t2 = st.columns(2)
     t1.download_button("💾 This table (CSV)",
                        summary.to_csv(index=False).encode("utf-8"),
