@@ -234,12 +234,55 @@ class EndPair:
                 return (a+b)/2,vector/length,length,min(score,confidence),4
         return None
 
+    def _visible_pair(self,img):
+        """Match two clear caps independently, including their outer edges.
+
+        A narrow box can exclude nearly all texture at a tapered tip.
+        Require support from the reference boundary and cell interior
+        in addition to the larger patch. Never infer one end from the other.
+        """
+        if not self.rims:return None
+        from adaptive_object_tracking import _similarity
+        offsets=[]
+        scores=[]
+        pad=max(16,round(.19*self.L))
+        for k,t in enumerate(self.templates):
+            origin=self.origin[k]+self.shift[k]
+            hits=_peak_candidates(self.cv,img,t,origin,pad,2)
+            if not hits:return None
+            x,y,q=hits[0]
+            if q<.66 or (len(hits)>1 and hits[1][2]>q-.055):return None
+            offset=np.array([x,y])-self.origin[k]
+            if np.max(np.abs(offset-self.shift[k]))>=pad-1:return None
+            tile=_crop(img,x,y,*t.shape)
+            if tile is None or np.mean(tile<.45)>.035:return None
+            rim=self._rim_score(img,k,offset)
+            if rim<.44:return None
+            m=self.masks[k]>0
+            inside=_similarity(t[m],tile[m])
+            if inside<.40 and (inside<.24 or rim<.64 or q<.69):return None
+            offsets.append(offset)
+            scores.append(q)
+        a,b=offsets
+        v=self.axis*self.L+b-a
+        length=np.linalg.norm(v)
+        if not .68*self.L<length<1.22*self.L or v@self.axis<.93*length:return None
+        if abs(length/self.L-1)>.13 and min(scores)<.82:return None
+        if not self._consistent(a,b,min(scores)):return None
+        state=2 if self.lost else 1
+        self._commit(a,b)
+        self.lost=0
+        self.partial=False
+        return (a+b)/2,v/length,length,min(scores),state
+
     def step(self,img):
         self.settle=max(0,self.settle-1)
         if self.partial:
             hit=self._recover(img,False)
             if hit is not None:return hit
 
+        clear=self._visible_pair(img)
+        if clear is not None:return clear
         pads=[max(45,3*self.r)]
         if not self.lost:
             pads.insert(0,max(8,int(.7*self.r)))
@@ -278,6 +321,10 @@ class EndPair:
                     elif not self.lost and change>max(8,.09*self.L):continue
                     if not self._consistent(a,b,min(sa,sb)):continue
                     if not self._check_outline(img,a,b):continue
+                    # A large differential shift needs independent evidence
+                    # at both caps rather than a repeated interior feature.
+                    if self.rims and abs(length/self.L-1)>.13:
+                        if min(self._rim_score(img,0,a),self._rim_score(img,1,b))<.67:continue
                     score=sa+sb-.012*change
                     if best is None or score>best[0]:best=(score,a,b,min(sa,sb),vector/length,length)
             if best is not None:

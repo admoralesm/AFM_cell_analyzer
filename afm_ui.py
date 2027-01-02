@@ -54120,6 +54120,61 @@ def assign50(groups,selection):
     return None
 
 
+def status72(t,y):
+    ok=np.isfinite(y)
+    ids=np.flatnonzero(ok)
+    if not len(ids):return "No valid samples",["No measurable values in this signal."]
+    start=float(t[0])
+    last=float(t[ids[-1]])-start
+    end=float(t[-1])-start
+    line=f"{len(ids):,}/{len(t):,} valid samples · last valid {last:.1f} s of {end:.1f} s"
+    notes=[]
+    if end-last>=2:
+        notes.append(f"No valid signal after {last:.1f} s. The saved time axis continues to {end:.1f} s.")
+    return line,notes
+
+
+def preview72(cell,cfg,index,source):
+    import copy
+    draft=copy.deepcopy(cfg)
+    if index==0:draft["video"]=source
+    else:
+        node=draft["continuation38"]
+        for _ in range(index-1):node=node["third"]
+        node["id"]=source
+    for field in ("peaks29","visual30","portrait28"):draft.pop(field,None)
+    key="replace47_"+str(cell)+"_"
+    state=st.session_state
+    state[key+"draft"]=draft
+    state[key+"epoch"]=state.get(key+"epoch",0)+1
+    state["_focus55_"+cell]=source[6:]
+
+
+def review72(cell,entries,cfg,n,source):
+    if entries[source][0]!="video":return
+    row=entries[source][1]
+    if not fm24_text(row.get("video_source_hash")):return
+    def frame(r,side):
+        val=fm24_text(r.get("video_requested_"+side)) or fm24_text(r.get("video_"+side+"_frame"))
+        return pd.to_numeric(val,errors="coerce")
+    limits=[frame(row,side) for side in ("start","end")]
+    if not np.isfinite(limits).all():return
+    newer=[]
+    for k,(kind,other,_) in entries.items():
+        if kind!="video" or k==source or not k.startswith("video/"):continue
+        if any(fm24_text(other.get(f))!=fm24_text(row.get(f)) for f in
+               ("video_source_hash","video_source_name","video_source_folder")):continue
+        if [frame(other,side) for side in ("start","end")]!=limits:continue
+        if not pd.to_numeric(other.get("video_valid_frames"),errors="coerce")>=4:continue
+        if saved55(other)>saved55(row):newer.append(k)
+    if not newer:return
+    latest=max(newer,key=lambda k:saved55(entries[k][1]))
+    st.info(f"Video {n} shows an older analysis. Newer run available · "+label55(entries[latest][1]))
+    if latest not in [k for k,_ in slots55(cfg)]:
+        st.button(f"Preview latest run for Video {n}",key=f"latest72_{cell}_{n}_{latest}",
+                  on_click=preview72,args=(cell,cfg,n-1,latest))
+
+
 def fm47_select(cell,entries,forces,videos,original):
     import hashlib,json
     s=st.session_state
@@ -54311,6 +54366,7 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
     # is an st.empty(). It gets its own container in the same place instead.
     # The two never show at once, the canvas when drag31 is active and the
     # plot otherwise, so leaving chart unwritten leaves nothing behind.
+    signal72=st.container() if overview and profile else None
     drag_box31=st.container() if scope=="cell" else drag_box31
     if profile:
         axis_box=st.empty()
@@ -54372,7 +54428,19 @@ def fm25_panel(cell,entries,force_ids,video_ids,saved,prefix,scope,overview=Fals
         cuts=boundaries62(end,durations,saved)
         split=cuts[1] if last else end/2
         sarco=video[5]
-        direct=sarco is not None and choose33.toggle("Sarcomere shortening",value=saved.get("reference","sarco")=="sarco",key=root+"sarco33")
+        chooser72=signal72 if signal72 is not None else choose33
+        direct=sarco is not None and chooser72.toggle("Sarcomere shortening",value=saved.get("reference","cell")=="sarco",key=root+"sarco33")
+        if signal72 is not None:
+            selected72=sarco if direct else video[1]
+            line72,notes72=status72(vt,selected72)
+            channel72="Sarcomere shortening" if direct else "Whole-cell motion" if entries[v][0]=="video" else "Saved motion"
+            signal72.caption(channel72+" · "+line72)
+            if not join38 and entries[v][0]=="video":
+                signal72.caption("Plotted run · "+label55(entries[v][1]))
+            for note72 in notes72:signal72.warning(note72)
+            if sarco is not None:
+                other72="Whole-cell motion" if direct else "Sarcomere shortening"
+                signal72.caption(other72+" available · "+status72(vt,video[1] if direct else sarco)[0])
         if direct:
             video=(vt,sarco,"%",1,"Sarcomere shortening")
         ref="sarco" if direct else "cell"
@@ -62152,6 +62220,7 @@ def overview45(store,cell,mine,files,rows,overlays,details):
                         if source55 in entries:
                             at55=f"{start55:.3f} s" if start55 is not None else "Queued"
                             st.caption(f"Video {n} · {at55} · "+label55(entries[source55][1]))
+                            review72(cell,entries,current,n,source55)
                 roles=roles47(current,entries)
                 if name: roles.setdefault(name,[]).append("Cell image")
         elif (saved_count+len(videos)-len(pairs)>=2 or pairs) and not cfg:

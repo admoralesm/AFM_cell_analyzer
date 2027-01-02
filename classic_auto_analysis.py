@@ -1874,6 +1874,17 @@ class AutoCellAnalysis:
             if pair is not None and len(cdx)>1:
                 ids36=frames_idx-start_frame
                 travel36=np.hypot(np.diff(cdx,prepend=cdx[0]),np.diff(cdy,prepend=cdy[0]))
+                if box_params is not None:
+                    # A shortening beat can move the midpoint substantially
+                    # while the two ends travel in opposite directions.
+                    # Use only their shared displacement for stage detection.
+                    mid73=np.column_stack((cdx,cdy))
+                    half73=directions[ids36]*(distances[ids36,None]*.5)
+                    da73=np.diff(mid73-half73,axis=0)
+                    db73=np.diff(mid73+half73,axis=0)
+                    both73=np.minimum(np.linalg.norm(da73,axis=1),np.linalg.norm(db73,axis=1))
+                    travel36[1:]=np.where((da73*db73).sum(axis=1)>0,both73,0.)
+                    travel36[1:][cell_states[:-1]==0]=np.inf
                 moving36=(travel36>max(3.,.02*pair.L)) | (cell_states==0)
                 near36=cv2.dilate(moving36.astype("uint8")[:,None],
                                 np.ones((13,1),np.uint8)).ravel()>0
