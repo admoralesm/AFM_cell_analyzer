@@ -42,6 +42,7 @@ class EndPair:
         # Keep a narrow band on both sides of each reference tip for
         # validation only. Interior striations may repeat along the cell.
         self.last_search=None
+        self.support_masks=[]
         self.rims=[]
         if self.ready and self.masks is not None:
             radius=max(2,round(self.r*.35))
@@ -49,6 +50,9 @@ class EndPair:
             for t,m in zip(self.templates,self.masks):
                 band=cv.dilate(m,kernel)!=cv.erode(m,kernel)
                 self.rims.append(band & (t>.40))
+                # Mask the cell interior once. Recompute visible pixels at
+                # each offset so the beam cannot define the hidden tip.
+                self.support_masks.append(m.astype("float32"))
 
     def _rim_score(self,img,k,shift):
         t=self.templates[k]
@@ -156,7 +160,7 @@ class EndPair:
         x,y=lt
         roi=img[y:int(center[1]+h+pad),x:int(center[0]+w+pad)]
         if roi.shape[0]<h or roi.shape[1]<w or roi.min()>.35:return None
-        m=np.ones_like(t) if self.masks is None else self.masks[k].astype('float32')
+        m=np.ones_like(t) if self.masks is None else self.support_masks[k]
         v=(roi>.34).astype('float32')
         z=roi*v
         def dot(a,b):
@@ -205,17 +209,24 @@ class EndPair:
                 tile=_crop(img,x,y,*t.shape)
                 if tile is None or np.mean(tile<.47)>.1:continue
                 anchor=np.array([x,y])-self.origin[k]
-                if not self._supported(img,1-k,anchor):continue
+                # Before a contraction the two ends need not share a shift.
+                # Check the covered end at its own match, not the anchor.
+                if not self.rims and not self._supported(img,1-k,anchor):continue
                 found=self._partial(img,1-k,anchor)
                 if found is None:continue
                 other,score=found
-                if not self._supported(img,1-k,other):continue
+                if not self._supported(img,1-k,other) and (not self.rims or score<.62):continue
                 a,b=(anchor,other) if k==0 else (other,anchor)
                 vector=self.axis*self.L+b-a
                 length=np.linalg.norm(vector)
                 if not .77*self.L<length<1.10*self.L:continue
                 if not self._consistent(a,b,min(score,confidence)):continue
-                if not self._check_outline(img,a,b,True):continue
+                if self.rims:
+                    # Test the unoccluded tip independently. A partly covered tip
+                    # cannot be required to show the entire perimeter.
+                    if confidence<.80 and self._rim_score(img,k,anchor)<.33:continue
+                    if abs(length/self.L-1)>.105:
+                        if score<.73 or not self._check_outline(img,a,b,True):continue
                 self.anchor=k
                 self._commit(a,b)
                 self.lost=0
