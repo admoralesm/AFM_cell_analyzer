@@ -1,6 +1,6 @@
 """Localize both ends independently to avoid locking the cell to a crossing probe."""
 import numpy as np
-from adaptive_object_tracking import _peak_candidates,_crop
+from adaptive_object_tracking import _peak_candidates,_crop,_similarity
 
 class EndPair:
     def __init__(self,cv,ref,cell):
@@ -38,6 +38,84 @@ class EndPair:
                 gy=cv.Sobel(t,cv.CV_32F,0,1)
                 weight=gx*gx+gy*gy
                 self.edges.append(weight/max(float(weight.sum()),1e-8))
+
+        # Keep a narrow band on both sides of each reference tip for
+        # validation only. Interior striations may repeat along the cell.
+        self.last_search=None
+        self.rims=[]
+        if self.ready and self.masks is not None:
+            radius=max(2,round(self.r*.35))
+            kernel=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,)*2)
+            for t,m in zip(self.templates,self.masks):
+                band=cv.dilate(m,kernel)!=cv.erode(m,kernel)
+                self.rims.append(band & (t>.40))
+
+    def _rim_score(self,img,k,shift):
+        t=self.templates[k]
+        patch=_crop(img,*(self.origin[k]+shift),*t.shape)
+        if patch is None:return -1.
+        band=self.rims[k]
+        visible=band & (patch>.40)
+        if visible.sum()<max(16,.48*band.sum()):return -1.
+        inside=self.masks[k][visible]>0
+        if min(inside.sum(),(~inside).sum())<6:return -1.
+        ref=t[visible]; obs=patch[visible]
+        # An internal patch can match the texture yet lack the transition
+        # to the background that defines a cell end.
+        outside=~inside
+        contrast=float(ref[outside].mean()-ref[inside].mean())
+        if abs(contrast)>.035:
+            observed=float(obs[outside].mean()-obs[inside].mean())
+            if observed*np.sign(contrast)<.28*abs(contrast):return -1.
+        return _similarity(ref,obs)
+
+    def _check_outline(self,img,a,b,partial=False):
+        if not self.rims:return True
+        movement=np.array([a,b])-self.shift
+        change=np.linalg.norm(movement[1]-movement[0])
+        travel=np.linalg.norm(movement.mean(axis=0))
+        distortion=abs(np.linalg.norm(self.axis*self.L+b-a)-self.L)
+        if not (self.lost or self.settle or change>.055*self.L or
+                travel>max(3,.03*self.L) or distortion>.115*self.L):
+            return True
+        scores=[self._rim_score(img,k,d) for k,d in enumerate((a,b))]
+        if partial:
+            # A weak or hidden rim cannot establish a large length change.
+            return max(scores)>.58 and (min(scores)>.34 or
+                    (not self.lost and change<.035*self.L and distortion<.09*self.L))
+        return min(scores)>.40 and sum(scores)>1.03
+
+    def _relocate(self,img):
+        """Find both tips across the field after the cell leaves local search."""
+        if not self.rims:return None
+        matches=[]
+        for k,t in enumerate(self.templates):
+            hits=[]
+            for x,y,q in _peak_candidates(self.cv,img,t,self.origin[k],max(img.shape),6):
+                if q<.65:break
+                d=np.array([x,y])-self.origin[k]
+                if self._rim_score(img,k,d)<.55:continue
+                tile=_crop(img,x,y,*t.shape)
+                m=self.masks[k]>0
+                if tile is None or np.mean(tile[m]<.47)>.12:continue
+                score=_similarity(t[m],tile[m])
+                if score>.63:hits.append((d,min(score,q)))
+            if not hits:return None
+            matches.append(hits)
+        pairs=[]
+        for a,x in matches[0]:
+            for b,y in matches[1]:
+                v=self.axis*self.L+b-a
+                length=np.linalg.norm(v)
+                if not .68*self.L<length<1.22*self.L or v@self.axis<.93*length:continue
+                pairs.append((x+y,a,b,v/length,length,min(x,y)))
+        pairs.sort(key=lambda hit:hit[0],reverse=True)
+        if not pairs or (len(pairs)>1 and pairs[0][0]-pairs[1][0]<.09):return None
+        _,a,b,direction,length,q=pairs[0]
+        self._commit(a,b)
+        self.lost=0
+        self.partial=False
+        return (a+b)/2,direction,length,q,2
 
     def _supported(self,img,k,offset):
         # Evaluate visibility before optimizing: a hidden end must not slide
@@ -115,6 +193,7 @@ class EndPair:
         if da@db>0 and min(np.linalg.norm(da),np.linalg.norm(db))>max(4.,.032*self.L):
             self.settle=6
         self.shift=np.array([a,b])
+        self.last_search=None
 
     def _recover(self,img,wide):
         cv=self.cv
@@ -136,6 +215,7 @@ class EndPair:
                 length=np.linalg.norm(vector)
                 if not .77*self.L<length<1.10*self.L:continue
                 if not self._consistent(a,b,min(score,confidence)):continue
+                if not self._check_outline(img,a,b,True):continue
                 self.anchor=k
                 self._commit(a,b)
                 self.lost=0
@@ -186,6 +266,7 @@ class EndPair:
                         if change>max(8,.09*self.L) and min(sa,sb)<.68:continue
                     elif not self.lost and change>max(8,.09*self.L):continue
                     if not self._consistent(a,b,min(sa,sb)):continue
+                    if not self._check_outline(img,a,b):continue
                     score=sa+sb-.012*change
                     if best is None or score>best[0]:best=(score,a,b,min(sa,sb),vector/length,length)
             if best is not None:
@@ -195,6 +276,15 @@ class EndPair:
                 state=2 if self.lost or pad>=40 else 1
                 self.lost=0
                 return (a+b)/2,axis,length,conf,state
+        if self.rims:
+            # Retry promptly when the field changes after an occlusion,
+            # while bounding full-image searches on long stationary gaps.
+            small=self.cv.resize(img,(80,60),interpolation=self.cv.INTER_AREA)
+            changed=self.last_search is None or np.mean(np.abs(small-self.last_search)>.055)>.002
+            if self.lost%8==0 or (changed and self.lost%2==0):
+                self.last_search=small
+                wide=self._relocate(img)
+                if wide is not None:return wide
         hit=self._recover(img,self.lost%8==0)
         if hit is not None:return hit
         self.lost+=1
